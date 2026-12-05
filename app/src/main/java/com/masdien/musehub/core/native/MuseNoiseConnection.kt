@@ -1,0 +1,589 @@
+package com.masdien.musehub.core.native
+
+import java.io.ByteArrayOutputStream
+import java.io.IOException
+import java.security.SecureRandom
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.LinkedBlockingQueue
+import java.util.concurrent.TimeUnit
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import okhttp3.Response
+import okhttp3.WebSocket
+import okhttp3.WebSocketListener
+import okio.ByteString
+
+/**
+ * Koneksi Noise di atas WebSocket (M3) — port `MuseNoiseConn` +
+ * `send_request_with_id` + `read_next_event` + `unary_json` +
+ * `fetch_pending_approval` ldjx7 (`protocol_muse.rs` ~baris
+ * 859–1165).
+ *
+ * Lapisan ini TIDAK tahu soal chat: ia mengirim AppRequest dan
+ * mengembalikan event stream mentah. Parser event + deadline
+ * hidup di [MuseEventParser] / [MuseReplyStreamer].
+ *
+ * Keamanan: URL WS mengandung auth_token — tidak pernah di-log
+ * di file ini (bahkan tidak ada satu pun `Log.*`). Pesan yang
+ * gagal decode Protobuf dilewati diam-diam (ikut ldjx7) TAPI
+ * dihitung di [skippedDecodeCount] — hitungan saja, tanpa isi.
+ * (`android.util.Log` sengaja tidak dipakai: di unit test JVM
+ * stub-nya melempar, seperti yang dialami M2 dengan org.json.)
+ */
+
+/** Satu pesan WebSocket Noise yang sudah di-decode. */
+sealed class StreamEvent {
+    data class Response(
+        val streamId: Long,
+        val status: Long,
+        val body: ByteArray,
+        val endBody: Boolean,
+    ) : StreamEvent() {
+        override fun equals(other: Any?): Boolean {
+            if (this === other) return true
+            if (other !is Response) return false
+            return streamId == other.streamId && status == other.status &&
+                body.contentEquals(other.body) && endBody == other.endBody
+        }
+
+        override fun hashCode(): Int {
+            var result = streamId.hashCode()
+            result = 31 * result + status.hashCode()
+            result = 31 * result + body.contentHashCode()
+            result = 31 * result + endBody.hashCode()
+            return result
+        }
+    }
+
+    data class BodyChunk(
+        val streamId: Long,
+        val data: ByteArray,
+        val endBody: Boolean,
+    ) : StreamEvent() {
+        override fun equals(other: Any?): Boolean {
+            if (this === other) return true
+            if (other !is BodyChunk) return false
+            return streamId == other.streamId && data.contentEquals(other.data) &&
+                endBody == other.endBody
+        }
+
+        override fun hashCode(): Int {
+            var result = streamId.hashCode()
+            result = 31 * result + data.contentHashCode()
+            result = 31 * result + endBody.hashCode()
+            return result
+        }
+    }
+
+    data class Reset(
+        val streamId: Long,
+        val code: Long,
+        val reason: String,
+    ) : StreamEvent()
+}
+
+/**
+ * Soket WebSocket biner minimal — abstraksi supaya unit test bisa
+ * memakai soket palsu (antrian) tanpa jaringan asli.
+ *
+ * Kontrak: [nextBinary] mengembalikan null bila timeout habis,
+ * melempar [IOException] bila koneksi putus/gagal. Pemanggil
+ * ([MuseReplyStreamer]) mengandalkan [nextBinary] memblokir
+ * selama [timeoutMs] (waktu nyata) — implementasi palsu yang
+ * langsung mengembalikan null WAJIB memajukan jam palsu, kalau
+ * tidak streamer berputar tanpa henti.
+ */
+interface NoiseSocket {
+    /** Kirim satu pesan WS Binary; lempar IOException bila gagal. */
+    @Throws(IOException::class)
+    fun sendBinary(bytes: ByteArray)
+
+    /** Terima satu pesan WS Binary; null = timeout; IOException = putus. */
+    @Throws(IOException::class)
+    fun nextBinary(timeoutMs: Long): ByteArray?
+
+    fun close()
+}
+
+/** Pabrik soket — produksi memakai OkHttp, test memakai soket palsu. */
+fun interface NoiseSocketFactory {
+    /**
+     * Buka koneksi WS ke [url] (sudah berisi query auth).
+     * Menunggu sampai handshake WS selesai atau [connectTimeoutMs]
+     * habis; lempar [IOException] bila gagal/timeout.
+     * JANGAN log [url] — mengandung auth_token.
+     */
+    @Throws(IOException::class)
+    fun open(url: String, connectTimeoutMs: Long): NoiseSocket
+}
+
+/** [NoiseSocket] berbasis OkHttp `newWebSocket` (dependensi sudah ada dari M2). */
+class OkHttpNoiseSocketFactory(
+    private val client: OkHttpClient = defaultWsClient(),
+) : NoiseSocketFactory {
+
+    companion object {
+        /**
+         * Client khusus WS: connect 12 dtk; read timeout 0 (tidak
+         * ada — koneksi Noise idle lama antar event); write 15 dtk.
+         */
+        fun defaultWsClient(): OkHttpClient = OkHttpClient.Builder()
+            .connectTimeout(12, TimeUnit.SECONDS)
+            .readTimeout(0, TimeUnit.SECONDS)
+            .writeTimeout(15, TimeUnit.SECONDS)
+            .build()
+    }
+
+    override fun open(url: String, connectTimeoutMs: Long): NoiseSocket {
+        val socket = OkHttpNoiseSocket()
+        val request = Request.Builder().url(url).build()
+        client.newWebSocket(request, socket.listener)
+        if (!socket.awaitOpen(connectTimeoutMs)) {
+            socket.closeQuietly()
+            throw IOException("Koneksi WebSocket Noise gagal/timeout")
+        }
+        return socket
+    }
+}
+
+/** Implementasi [NoiseSocket] di atas satu `okhttp3.WebSocket`. */
+class OkHttpNoiseSocket internal constructor() : NoiseSocket {
+
+    private sealed class Item {
+        data class Bytes(val data: ByteArray) : Item()
+        data class Failure(val error: IOException) : Item()
+        object Closed : Item()
+    }
+
+    private val queue = LinkedBlockingQueue<Item>()
+    private val openLatch = CountDownLatch(1)
+
+    @Volatile
+    private var webSocket: WebSocket? = null
+
+    @Volatile
+    private var openFailed: IOException? = null
+
+    internal val listener = object : WebSocketListener() {
+        override fun onOpen(webSocket: WebSocket, response: Response) {
+            this@OkHttpNoiseSocket.webSocket = webSocket
+            openLatch.countDown()
+        }
+
+        override fun onMessage(webSocket: WebSocket, bytes: ByteString) {
+            queue.put(Item.Bytes(bytes.toByteArray()))
+        }
+
+        override fun onMessage(webSocket: WebSocket, text: String) {
+            // Pesan teks diabaikan (ikut ldjx7: hanya Binary diproses).
+        }
+
+        override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
+            webSocket.close(1000, null)
+        }
+
+        override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
+            queue.put(Item.Closed)
+        }
+
+        override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
+            openFailed = IOException("WebSocket Noise gagal", t)
+            openLatch.countDown()
+            queue.put(Item.Failure(openFailed!!))
+        }
+    }
+
+    /** Tunggu onOpen sampai [timeoutMs]; false = timeout/gagal. */
+    fun awaitOpen(timeoutMs: Long): Boolean {
+        val opened = openLatch.await(timeoutMs, TimeUnit.MILLISECONDS)
+        return opened && openFailed == null && webSocket != null
+    }
+
+    override fun sendBinary(bytes: ByteArray) {
+        val ws = webSocket ?: throw IOException("WebSocket Noise belum terbuka")
+        if (!ws.send(ByteString.of(bytes))) {
+            throw IOException("WebSocket Noise gagal mengirim frame")
+        }
+    }
+
+    override fun nextBinary(timeoutMs: Long): ByteArray? {
+        val item = queue.poll(timeoutMs, TimeUnit.MILLISECONDS) ?: return null
+        return when (item) {
+            is Item.Bytes -> item.data
+            is Item.Failure -> throw item.error
+            Item.Closed -> throw IOException("WebSocket Noise ditutup server")
+        }
+    }
+
+    override fun close() {
+        closeQuietly()
+    }
+
+    internal fun closeQuietly() {
+        try {
+            webSocket?.close(1000, null)
+        } catch (e: Exception) {
+            // Diabaikan — penutupan best-effort.
+        }
+    }
+}
+
+/**
+ * Penyangga baris JSON dari stream subscribe — port
+ * `push_sub_bytes()` ldjx7: byte dipecah per `\n`; baris kosong
+ * dibuang; bila sisa buffer tanpa newline ternyata satu JSON
+ * utuh (diakhiri `}`), langsung diantrikan.
+ */
+class SubLineBuffer {
+    private val buf = StringBuilder()
+    private val queued = ArrayDeque<String>()
+
+    fun push(bytes: ByteArray) {
+        if (bytes.isEmpty()) return
+        buf.append(String(bytes, Charsets.UTF_8))
+        while (true) {
+            val pos = buf.indexOf('\n')
+            if (pos < 0) break
+            val line = buf.substring(0, pos + 1)
+            buf.delete(0, pos + 1)
+            val trimmed = line.trim()
+            if (trimmed.isNotEmpty()) queued.addLast(trimmed)
+        }
+        val tail = buf.toString().trim()
+        if (tail.isNotEmpty() && tail.endsWith('}') && isJsonObject(tail)) {
+            buf.clear()
+            queued.addLast(tail)
+        }
+    }
+
+    fun poll(): String? = queued.removeFirstOrNull()
+
+    fun queuedCount(): Int = queued.size
+
+    private fun isJsonObject(s: String): Boolean = try {
+        org.json.JSONObject(s)
+        true
+    } catch (e: Exception) {
+        false
+    }
+}
+
+/**
+ * Saluran baca-tulis yang dipakai [MuseReplyStreamer]: event Noise
+ * mentah + antrean baris JSON subscribe + cek approval.
+ * [MuseNoiseConnection] adalah implementasi nyatanya; test memakai
+ * palsu yang mengembalikan event skrip + memajukan jam palsu.
+ */
+interface NoiseReplyChannel {
+    /** Baca satu event; null = timeout; IOException = putus/fatal. */
+    @Throws(IOException::class)
+    fun readNextEvent(timeoutMs: Long): StreamEvent?
+
+    /** Dorong body/data event ke penyangga baris subscribe. */
+    fun pushSubBytes(bytes: ByteArray)
+
+    /** Ambil satu baris JSON subscribe yang sudah lengkap, bila ada. */
+    fun pollQueuedLine(): String?
+
+    /** Cek approval pending via Sentinel; null bila tidak ada/gagal. */
+    fun fetchPendingApproval(ignoredIds: Set<String>): DirectApprovalRequest?
+}
+
+/** Hasil `unary_json`: status HTTP + body mentah sebagai teks. */
+data class UnaryJsonResult(val status: Int, val bodyText: String)
+
+/**
+ * Koneksi Noise: kirim AppRequest (chunk + enkripsi) dan baca event.
+ * Dibuat SETELAH handshake selesai ([MuseNoiseClient] yang
+ * melakukan handshake); [sendTransport]/[recvTransport] berasal
+ * dari `NoiseHandshake.split()` — nonce mulai 0/0 di kedua arah.
+ */
+open class MuseNoiseConnection(
+    protected val socket: NoiseSocket,
+    private val sendTransport: StatelessTransport,
+    private val recvTransport: StatelessTransport,
+    protected val clock: MuseClock = SystemMuseClock,
+) : NoiseReplyChannel {
+
+    companion object {
+        /** Stream subscribe selalu id 1 (ldjx7). */
+        const val SUBSCRIBE_STREAM_ID = 1L
+
+        /** Timeout `GET /approvals` (ldjx7: 8 detik). */
+        const val APPROVALS_TIMEOUT_MS = 8_000L
+
+        /** Timeout `POST /approvals/{id}/decide` (ldjx7: 15 detik). */
+        const val DECIDE_TIMEOUT_MS = 15_000L
+
+        private val secureRandom = SecureRandom()
+    }
+
+    private val assembler = ChunkAssembler()
+    private val subLines = SubLineBuffer()
+
+    /** Stream id berikutnya; mulai 2 (1 dipakai subscribe). */
+    private var nextStreamId: Long = 2L
+
+    /**
+     * Jumlah frame yang dilewati diam-diam karena gagal decode
+     * Protobuf (chunk / amplop / frame) — hitungan saja, tanpa isi.
+     */
+    var skippedDecodeCount: Int = 0
+        private set
+
+    fun allocStreamId(): Long {
+        val id = nextStreamId
+        nextStreamId = nextStreamId.saturatingAdd(1)
+        return id
+    }
+
+    /**
+     * Kirim satu AppRequest: bangun amplop → potong chunk →
+     * enkripsi tiap chunk (nonce naik 1 per chunk) → satu pesan
+     * WS Binary per chunk. [chunkIdSupplier] bisa disuntik di test
+     * supaya chunk_id deterministik.
+     */
+    @Throws(IOException::class, NoiseException::class)
+    open fun sendRequest(
+        streamId: Long,
+        service: Int,
+        verb: String,
+        path: String,
+        body: ByteArray,
+        chunkIdSupplier: () -> Long = { secureRandom.nextLong() },
+    ) {
+        val appBytes = encodeAppRequest(
+            AppRequest(
+                verb = verb,
+                path = path,
+                headers = buildAppRequestHeaders(verb, body),
+                body = body,
+            ),
+        )
+        val frameBytes = encodeServiceFrame(
+            ServiceFrame(streamId, appBytes, null, null, null),
+        )
+        val serviceReq = encodeServiceRequest(service, frameBytes)
+        val chunkId = chunkIdSupplier()
+        for (chunk in splitIntoChunks(serviceReq, chunkId)) {
+            val plain = encodeNoiseChunk(chunk)
+            val cipher = try {
+                sendTransport.encrypt(plain)
+            } catch (e: NoiseException) {
+                throw IOException("Noise gagal mengenkripsi frame", e)
+            }
+            socket.sendBinary(cipher)
+        }
+    }
+
+    /**
+     * Baca satu event. Null = timeout. IOException = koneksi
+     * putus / dekripsi gagal (fatal — pemanggil berhenti).
+     * Frame yang gagal decode dilewati diam-diam (dihitung).
+     */
+    @Throws(IOException::class)
+    override open fun readNextEvent(timeoutMs: Long): StreamEvent? {
+        val deadline = clock.nowMillis() + timeoutMs
+        while (true) {
+            val remaining = deadline - clock.nowMillis()
+            if (remaining <= 0) return null
+            val raw = socket.nextBinary(remaining) ?: return null
+            val plain = try {
+                recvTransport.decrypt(raw)
+            } catch (e: NoiseException) {
+                throw IOException("Noise gagal mendekripsi frame", e)
+            }
+            val chunk = decodeNoiseChunk(plain)
+                ?: run { skippedDecodeCount++; continue }
+            val whole = assembler.feed(chunk) ?: continue
+            val frameBytes = decodeServiceRequest(whole)?.frameBytes
+                ?: run { skippedDecodeCount++; continue }
+            val frame = decodeServiceFrame(frameBytes)
+                ?: run { skippedDecodeCount++; continue }
+            frame.response?.let {
+                return StreamEvent.Response(frame.streamId, it.status, it.body, it.endBody)
+            }
+            frame.bodyChunk?.let {
+                return StreamEvent.BodyChunk(frame.streamId, it.data, it.endBody)
+            }
+            frame.reset?.let {
+                return StreamEvent.Reset(frame.streamId, it.code, it.reason)
+            }
+            // Frame tanpa Response/BodyChunk/Reset (mis. gema
+            // AppRequest) — lewati, lanjut baca.
+        }
+    }
+
+    override fun pushSubBytes(bytes: ByteArray) {
+        subLines.push(bytes)
+    }
+
+    override fun pollQueuedLine(): String? = subLines.poll()
+
+    /**
+     * Tunggu ack subscribe (Response stream 1) sampai [timeoutMs].
+     * Dipakai `resolveApprovalAndResume` (ikut ldjx7); jalur kirim
+     * biasa TIDAK menunggu ack — langsung kirim /chat/stream.
+     */
+    fun awaitSubscribeAck(timeoutMs: Long) {
+        val deadline = clock.nowMillis() + timeoutMs
+        while (true) {
+            val remaining = deadline - clock.nowMillis()
+            if (remaining <= 0) return
+            val ev = try {
+                readNextEvent(remaining)
+            } catch (e: IOException) {
+                return
+            } ?: return
+            when (ev) {
+                is StreamEvent.Response -> {
+                    pushSubBytes(ev.body)
+                    if (ev.streamId == SUBSCRIBE_STREAM_ID) return
+                }
+                is StreamEvent.BodyChunk -> pushSubBytes(ev.data)
+                is StreamEvent.Reset -> {
+                    if (ev.streamId == SUBSCRIBE_STREAM_ID) return
+                }
+            }
+        }
+    }
+
+    /**
+     * Request-response tunggal di atas Noise (`unary_json` ldjx7):
+     * kirim dengan stream id baru, kumpulkan Response/BodyChunk
+     * stream itu sampai `end_body`; body stream lain didorong ke
+     * antrean baris subscribe. Timeout / Reset target → IOException.
+     */
+    @Throws(IOException::class)
+    open fun unaryJson(
+        service: Int,
+        verb: String,
+        path: String,
+        body: ByteArray,
+        timeoutMs: Long,
+    ): UnaryJsonResult {
+        val targetSid = allocStreamId()
+        sendRequest(targetSid, service, verb, path, body)
+        val deadline = clock.nowMillis() + timeoutMs
+        var respStatus = 200
+        val respBytes = ByteArrayOutputStream()
+        while (true) {
+            val now = clock.nowMillis()
+            if (now >= deadline) throw IOException("Noise request $path timeout")
+            val ev = readNextEvent(deadline - now)
+                ?: throw IOException("Noise request $path timeout")
+            when (ev) {
+                is StreamEvent.Response -> {
+                    if (ev.streamId == targetSid) {
+                        respStatus = ev.status.toInt()
+                        respBytes.write(ev.body)
+                        if (ev.endBody) break
+                    } else {
+                        pushSubBytes(ev.body)
+                    }
+                }
+                is StreamEvent.BodyChunk -> {
+                    if (ev.streamId == targetSid) {
+                        respBytes.write(ev.data)
+                        if (ev.endBody) break
+                    } else {
+                        pushSubBytes(ev.data)
+                    }
+                }
+                is StreamEvent.Reset -> {
+                    if (ev.streamId == targetSid) {
+                        throw IOException("Noise $path direset (${ev.code}): ${ev.reason}")
+                    }
+                }
+            }
+        }
+        return UnaryJsonResult(respStatus, respBytes.toString(Charsets.UTF_8))
+    }
+
+    /**
+     * `GET /approvals` (Sentinel): kembalikan approval pending
+     * pertama yang id-nya tidak ada di [ignoredIds]; null bila
+     * tidak ada / status bukan 2xx / jaringan gagal / body bukan
+     * JSON. Kegagalan di sini TIDAK fatal — pemanggil lanjut
+     * streaming seolah tidak ada approval.
+     */
+    override open fun fetchPendingApproval(ignoredIds: Set<String>): DirectApprovalRequest? {
+        val result = try {
+            unaryJson(SERVICE_SENTINEL, "GET", "/approvals", ByteArray(0), APPROVALS_TIMEOUT_MS)
+        } catch (e: Exception) {
+            return null
+        }
+        if (result.status !in 200..299) return null
+        for (item in findPendingApprovalItems(result.bodyText)) {
+            val status = try {
+                item.optString("status", "pending")
+            } catch (e: Exception) {
+                "pending"
+            }.lowercase().trim()
+            if (status != "pending") continue
+            val aid = try {
+                item.optString("approval_id", "").trim()
+            } catch (e: Exception) {
+                ""
+            }
+            if (aid.isEmpty() || aid in ignoredIds) continue
+            return MuseApproval.buildRequest(item, aid)
+        }
+        return null
+    }
+
+    /**
+     * `POST /approvals/{id}/decide` (Sentinel). 401/403 → NeedsAuth;
+     * status lain di luar 2xx / jaringan gagal → FallbackWebView.
+     * Keputusan [decision] dinormalisasi dulu (`allow` →
+     * `allow_once`, dst. — lihat [MuseApproval.normalizeDecision]).
+     */
+    open fun decideApproval(
+        approvalId: String,
+        decision: String,
+        expectedMessageRevision: Long? = null,
+        allowAlwaysScope: String? = null,
+    ): NativeOutcome<Unit> {
+        val cleanId = approvalId.trim()
+        if (!MuseApproval.isValidApprovalId(cleanId)) {
+            return NativeOutcome.FallbackWebView("ID approval tidak valid")
+        }
+        val cleanDecision = MuseApproval.normalizeDecision(decision)
+        val body = MuseApproval.buildDecideBody(
+            cleanId, cleanDecision, expectedMessageRevision, allowAlwaysScope,
+        )
+        val result = try {
+            unaryJson(
+                SERVICE_SENTINEL, "POST", "/approvals/$cleanId/decide",
+                body.toByteArray(Charsets.UTF_8), DECIDE_TIMEOUT_MS,
+            )
+        } catch (e: IOException) {
+            return NativeOutcome.FallbackWebView("Pengiriman keputusan approval gagal (jaringan)")
+        } catch (e: NoiseException) {
+            return NativeOutcome.FallbackWebView("Pengiriman keputusan approval gagal")
+        }
+        if (result.status == 401 || result.status == 403) {
+            return NativeOutcome.NeedsAuth("Sesi Muse kedaluwarsa (HTTP ${result.status})")
+        }
+        if (result.status !in 200..299) {
+            return NativeOutcome.FallbackWebView(
+                "Keputusan approval ditolak server (HTTP ${result.status})",
+            )
+        }
+        return NativeOutcome.Ok(Unit)
+    }
+
+    fun closeQuietly() {
+        try {
+            socket.close()
+        } catch (e: Exception) {
+            // Diabaikan — penutupan best-effort.
+        }
+    }
+
+    private fun Long.saturatingAdd(n: Long): Long {
+        val r = this + n
+        // Overflow Long hanya bila mendekati MAX — praktis tidak terjadi.
+        return if (r < this) Long.MAX_VALUE else r
+    }
+}
