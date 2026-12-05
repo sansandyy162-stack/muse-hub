@@ -27,6 +27,13 @@ import java.util.concurrent.atomic.AtomicBoolean
  *   Ini menjaga giliran tetap sekuensial (klien native + cache
  *   kredensial tidak dirancang untuk dua round paralel) dan transkrip
  *   tidak tercampur.
+ * - R1b — RECALL MEMORI + HEURISTIK KEPUTUSAN v1: prompt giliran
+ *   membawa recall memori room — leader dapat brief lengkap, anggota
+ *   lain brief terbatas peran (lihat
+ *   [RelayRoomManager.memberPromptContext]); bila balasan LEADER
+ *   mengandung baris "KEPUTUSAN: ..." maka baris itu dicatat sebagai
+ *   fakta keputusan ke memori room ([recordDecisionLines]). Tanpa
+ *   penanda itu tidak ada yang auto-dicatat.
  */
 class RelayEngine(
     private val manager: RelayRoomManager,
@@ -172,6 +179,21 @@ class RelayEngine(
                             manager.appendMessage(
                                 roomId, member.slotId, result.text, round = roundNumber,
                             )
+                            // R1b — HEURISTIK KEPUTUSAN v1 (eksplisit saja):
+                            // bila balasan LEADER mengandung baris
+                            // "KEPUTUSAN: ..." (format di
+                            // [RoomMemory.DECISION_MARKER]), tiap baris
+                            // itu dicatat sebagai fakta keputusan ke
+                            // memori room. Balasan anggota BUKAN leader
+                            // tidak dipindai. TANPA penanda ini tidak ada
+                            // yang auto-dicatat. Kegagalan pencatatan
+                            // (mis. teks pernah di-retract / tombstone)
+                            // TIDAK boleh membunuh round — dilewati.
+                            if (manager.isLeader(room, member.slotId)) {
+                                recordDecisionLines(
+                                    roomId, member.slotId, result.text,
+                                )
+                            }
                             result.approvalDenied?.let { summary ->
                                 manager.appendMessage(
                                     roomId, RelayRoom.SENDER_ADMIN,
@@ -264,6 +286,47 @@ class RelayEngine(
     }
 
     // ------------------------------------------------------------------
+    // Heuristik keputusan v1 (R1b)
+    // ------------------------------------------------------------------
+
+    /**
+     * Ambil baris-baris keputusan dari satu balasan: baris yang
+     * diawali [RoomMemory.DECISION_MARKER] ("KEPUTUSAN:", tanpa
+     * memperhatikan huruf besar-kecil), isi setelah penanda yang
+     * tidak kosong. Bukan penanda -> bukan keputusan (tidak ada
+     * auto-catat dari teks bebas).
+     */
+    fun extractDecisionLines(text: String): List<String> =
+        text.lines()
+            .map { it.trim() }
+            .filter { it.startsWith(RoomMemory.DECISION_MARKER, ignoreCase = true) }
+            .map { it.substring(RoomMemory.DECISION_MARKER.length).trim() }
+            .filter { it.isNotBlank() }
+
+    /**
+     * Catat tiap baris keputusan dari balasan leader ke memori room
+     * ([RelayRoomManager.recordDecision], sumber "KEPUTUSAN: dari
+     * balasan leader"). Kegagalan satu baris (tombstone, manager
+     * tanpa memoryStore) dilewati — round tidak boleh crash karena
+     * pencatatan memori.
+     */
+    private fun recordDecisionLines(roomId: String, leaderSlotId: String, text: String) {
+        for (line in extractDecisionLines(text)) {
+            try {
+                manager.recordDecision(
+                    roomId = roomId,
+                    text = line,
+                    source = "KEPUTUSAN: dari balasan leader",
+                    createdBy = leaderSlotId,
+                )
+            } catch (e: Exception) {
+                // Sengaja ditelan: pencatatan memori tidak boleh
+                // membunuh round (tombstone / store tidak terpasang).
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------
     // Target giliran: @mention
     // ------------------------------------------------------------------
 
@@ -324,10 +387,12 @@ class RelayEngine(
     /**
      * Prompt SATU giliran untuk akun [slotId]: konteks room +
      * pesan admin ronde ini. Jalur normal memakai
-     * [RelayRoomManager.memberPromptContext] (brief/peran + riwayat
-     * terakhir). Bila transkrip terlalu panjang ([needsRollover]),
-     * riwayat diganti ringkasan rollover
-     * ([RelayRoomManager.buildRolloverSummary]) + 5 entri terakhir —
+     * [RelayRoomManager.memberPromptContext] (brief/peran + recall
+     * memori room: lengkap untuk leader, terbatas peran untuk anggota
+     * + riwayat terakhir). Bila transkrip terlalu panjang
+     * ([needsRollover]), riwayat diganti ringkasan rollover
+     * ([RelayRoomManager.buildRolloverSummary] — kini memuat fakta
+     * memori aktif + transkrip terakhir) + 5 entri terakhir —
      * konteks tidak pernah di-reset kosong.
      */
     fun buildTurnPrompt(

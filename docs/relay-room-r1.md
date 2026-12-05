@@ -112,3 +112,18 @@ manager.setThreadUrl(room.id, slotId, "https://…")
 - Penanda lokal tidak boleh diganti penanda room lain; threadUrl yang
   sudah ada tidak boleh diganti nilai lain (naik tingkat lokal → URL
   yang terbukti diizinkan).
+
+## Tambahan R1b/R2b — leader + memori room (6 Des 2026)
+
+Lihat detail di `docs/relay-room-memory.md`. Ringkasnya:
+
+- `Room.leaderId` (nullable; room lama → `effectiveLeaderId()` =
+  anggota pertama). `createRoom(..., leaderSlotId = ...)` — default
+  anggota pertama; `RelayRoomManager.setLeader` mengganti leader kapan
+  saja tanpa kehilangan memori.
+- Memori room di file terpisah `filesDir/relay/memories.json`
+  (`RoomMemoryStore`, pola yang sama dengan `RoomStore`); memori
+  di-key by roomId. Hapus room ikut menghapus state memorinya.
+- **Catatan untuk R3:** UI saat ini menyimpan leader sementara di
+  `RoomLeaderPrefs` — API leader kini sudah ada (`createRoom` /
+  `setLeader`); R3 bisa beralih dan menghapus `RoomLeaderPrefs`.

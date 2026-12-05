@@ -90,10 +90,19 @@ val result = engine.startRound(roomId, "Lanjutkan rencananya.", maxTurns = 10)
 - **Rollover:** bila total panjang transkrip > 12.000 karakter,
   prompt giliran memakai ringkasan rollover
   (`buildRolloverSummary`) + 5 entri terakhir, bukan riwayat penuh —
-  konteks tidak pernah di-reset kosong.
+  konteks tidak pernah di-reset kosong. **R1b:** ringkasan rollover
+  kini memuat juga fakta memori aktif (pin dulu, lalu keputusan
+  terbaru) — lihat `docs/relay-room-memory.md`.
 - **Tidak ada secret di log/laporan:** pesan kegagalan hanya berisi
   pesan outcome native (sudah diredaksi di modul native — tanpa
   token/cookie/URL lengkap).
+- **R1b — recall memori + heuristik keputusan v1:** prompt giliran
+  membawa recall memori room — leader dapat brief lengkap, anggota
+  lain brief terbatas peran (`memberPromptContext`). Bila balasan
+  LEADER mengandung baris `KEPUTUSAN: ...`, baris itu dicatat sebagai
+  fakta keputusan ke memori room; tanpa penanda itu tidak ada yang
+  auto-dicatat; kegagalan pencatatan tidak membunuh round. Detail di
+  `docs/relay-room-memory.md`.
 
 ## Yang siap dipakai R3 (UI)
 

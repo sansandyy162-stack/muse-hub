@@ -187,6 +187,17 @@ object RelayRoom {
         val createdAt: Long,
         val updatedAt: Long,
         val roundStatus: RoundStatus = RoundStatus.IDLE,
+        /**
+         * SlotId LEADER room (R1b/R2b — keputusan user 6 Des 2026).
+         * Leader = pengelola memori room: merangkum, memutuskan mana
+         * yang jadi fakta/keputusan; chat leader menerima brief
+         * lengkap (recall) dari memori room. Peran per-room, dipilih
+         * user saat buat room; bisa diganti kapan saja via
+         * [RelayRoomManager.setLeader] TANPA kehilangan memori —
+         * memori di-key by roomId, bukan leader. Null = room lama
+         * (sebelum R1b): pakai [effectiveLeaderId] (anggota pertama).
+         */
+        val leaderId: String? = null,
     ) {
         /** Jumlah anggota — dipakai header "N Akun Aktif" (R3). */
         val activeMemberCount: Int get() = members.size
@@ -209,6 +220,19 @@ object RelayRoom {
         val allMembersMarked: Boolean get() =
             members.isNotEmpty() && members.all { hasLocalMarker(it.slotId) }
 
+        /**
+         * SlotId leader yang berlaku (R1b): [leaderId] bila masih
+         * anggota room, bila tidak (room lama tanpa leader / leader
+         * bukan anggota lagi) = anggota pertama. Dipakai manager +
+         * engine supaya room lama tetap jalan tanpa migrasi paksa.
+         */
+        fun effectiveLeaderId(): String =
+            leaderId?.takeIf { id -> members.any { it.slotId == id } }
+                ?: members.first().slotId
+
+        /** True bila slot ini leader room yang berlaku. */
+        fun isLeader(slotId: String): Boolean = effectiveLeaderId() == slotId
+
         fun toJson(): JSONObject = JSONObject().apply {
             put("id", id)
             put("name", name)
@@ -224,6 +248,9 @@ object RelayRoom {
             put("createdAt", createdAt)
             put("updatedAt", updatedAt)
             put("roundStatus", roundStatus.name)
+            // leaderId null = room lama (sebelum R1b) — jangan tulis
+            // kunci kosong; fromJson memperlakukannya sama.
+            if (leaderId != null) put("leaderId", leaderId)
         }
 
         companion object {
@@ -266,6 +293,9 @@ object RelayRoom {
                     } catch (e: IllegalArgumentException) {
                         RoundStatus.IDLE
                     },
+                    // Room lama tanpa leaderId -> null; migrasi di
+                    // effectiveLeaderId() (anggota pertama).
+                    leaderId = obj.optString("leaderId", "").ifBlank { null },
                 )
             } catch (e: Exception) {
                 null
