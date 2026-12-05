@@ -3,6 +3,16 @@ plugins {
     id("org.jetbrains.kotlin.android")
 }
 
+// Signing release pakai keystore tetap (bukan debug key yang tiap
+// run CI dibuat baru). keystore.properties dibuat workflow dari
+// GitHub Secrets; kalau file-nya tidak ada (build lokal), release
+// dibangun tanpa signing (unsigned).
+val keystorePropertiesFile = rootProject.file("keystore.properties")
+val keystoreProperties = java.util.Properties()
+if (keystorePropertiesFile.exists()) {
+    keystoreProperties.load(java.io.FileInputStream(keystorePropertiesFile))
+}
+
 android {
     namespace = "com.masdien.musehub"
     compileSdk = 34
@@ -18,10 +28,26 @@ android {
         versionName = "1.0.0-tahap1"
     }
 
+    signingConfigs {
+        create("release") {
+            // storeFile di-resolve dari ROOT project — keystore.properties
+            // + release.keystore ditulis workflow di root repo, bukan di app/.
+            // Kalau keystore.properties tidak ada (build lokal), semua null
+            // → release dibangun tanpa signing (unsigned).
+            storeFile = (keystoreProperties["storeFile"] as? String)?.let { rootProject.file(it) }
+            storePassword = keystoreProperties["storePassword"] as? String
+            keyAlias = keystoreProperties["keyAlias"] as? String
+            keyPassword = keystoreProperties["keyPassword"] as? String
+        }
+    }
+
     buildTypes {
         release {
-            minifyEnabled = false
+            isMinifyEnabled = false
             buildConfigField("boolean", "DIAGNOSTIC", "false")
+            if (keystorePropertiesFile.exists()) {
+                signingConfig = signingConfigs.getByName("release")
+            }
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"
@@ -33,8 +59,8 @@ android {
             // sedang login bisa diinspeksi lewat adb.
             buildConfigField("boolean", "DIAGNOSTIC", "false")
         }
-        diagnostic {
-            initWith(buildTypes.release)
+        create("diagnostic") {
+            initWith(getByName("release"))
             buildConfigField("boolean", "DIAGNOSTIC", "true")
         }
     }
