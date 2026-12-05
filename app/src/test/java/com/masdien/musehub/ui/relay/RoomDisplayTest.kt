@@ -203,4 +203,43 @@ class RoomDisplayTest {
         assertFalse(RoomDisplay.leaderIsValid("acc_myon", selected))
         assertFalse(RoomDisplay.leaderIsValid("acc_elio", emptySet()))
     }
+
+    // ------------------------------------------------------------------
+    // Label kursi netral (kesimpulan verifikasi R4, 6 Des 00:43 WIB)
+    // ------------------------------------------------------------------
+
+    @Test
+    fun slotLabel_netralDanStabilUrutanRegistry() {
+        val labels = RoomDisplay.slotLabels(
+            listOf("acc_dhy", "acc_elio", "acc_myon", "acc_04"),
+        )
+        assertEquals("Slot 1", labels.getValue("acc_dhy"))
+        assertEquals("Slot 2", labels.getValue("acc_elio"))
+        assertEquals("Slot 3", labels.getValue("acc_myon"))
+        assertEquals("Slot 4", labels.getValue("acc_04"))
+        assertEquals("Slot 1", RoomDisplay.slotLabel("acc_dhy", labels))
+        assertEquals("Slot ?", RoomDisplay.slotLabel("acc_tidak_ada", labels))
+    }
+
+    @Test
+    fun neutralizeSlotRefs_suffixMentahDigantiSlotNetral() {
+        val labels = RoomDisplay.slotLabels(
+            listOf("acc_dhy", "acc_elio", "acc_myon"),
+        )
+        // Pesan peringatan manager yang menyebut slot mentah.
+        assertEquals(
+            "Nama akun di Slot 1 belum terdeteksi — pastikan akun yang " +
+                "login di Slot 1 benar sebelum lanjut.",
+            RoomDisplay.neutralizeSlotRefs(
+                "Nama akun di slot acc_dhy belum terdeteksi — pastikan akun " +
+                    "yang login di slot acc_dhy benar sebelum lanjut.",
+                labels,
+            ),
+        )
+        // Teks tanpa slot mentah tidak berubah.
+        assertEquals(
+            "Nama room tidak boleh kosong.",
+            RoomDisplay.neutralizeSlotRefs("Nama room tidak boleh kosong.", labels),
+        )
+    }
 }

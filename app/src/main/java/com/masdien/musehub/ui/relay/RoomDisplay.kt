@@ -219,4 +219,46 @@ object RoomDisplay {
         leaderSlotId: String?,
         selectedSlotIds: Set<String>,
     ): Boolean = leaderSlotId != null && leaderSlotId in selectedSlotIds
+
+    // ------------------------------------------------------------------
+    // Label kursi netral (kesimpulan verifikasi R4, 6 Des 00:43 WIB)
+    // ------------------------------------------------------------------
+
+    /**
+     * Label kursi netral per slotId — "Slot N" (1-based, urut
+     * registry slot tetap).
+     *
+     * JANGAN PERNAH menampilkan suffix slot mentah (acc_dhy /
+     * acc_elio / acc_myon) sebagai identitas anggota: itu label lama
+     * yang menyesatkan — kursi tetap, penghuninya yang bergeser
+     * (Myong↔acc_dhy, Dhy↔acc_elio, Elio↔acc_myon adalah DESAIN,
+     * bukan bug). Anggota ditampilkan dengan nama tampil live
+     * (detectedName) + avatar saja; bila info kursi perlu
+     * ditunjukkan, pakai label netral ini. Identitas anggota
+     * dipegang slotId DI BALIK LAYAR; nama hanya label.
+     */
+    fun slotLabels(orderedSlotIds: List<String>): Map<String, String> =
+        orderedSlotIds.mapIndexed { index, slotId ->
+            slotId to "Slot ${index + 1}"
+        }.toMap()
+
+    /** Label kursi netral satu slot ("Slot ?" bila slot tak dikenal). */
+    fun slotLabel(slotId: String, labels: Map<String, String>): String =
+        labels[slotId] ?: "Slot ?"
+
+    /**
+     * Ganti semua kemunculan slotId mentah dalam [text] (mis. pesan
+     * peringatan/validasi dari manager yang menyebut "slot acc_dhy")
+     * dengan label kursi netralnya, supaya tidak ada suffix mentah
+     * yang lolos ke layar.
+     */
+    fun neutralizeSlotRefs(text: String, labels: Map<String, String>): String {
+        var out = text
+        for ((slotId, label) in labels) {
+            // "slot acc_dhy" -> "Slot 1" (bukan "slot Slot 1").
+            out = out.replace("slot $slotId", label)
+            out = out.replace(slotId, label)
+        }
+        return out
+    }
 }

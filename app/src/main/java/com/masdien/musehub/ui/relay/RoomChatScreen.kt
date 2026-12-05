@@ -56,6 +56,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
+import com.masdien.musehub.core.AccountRegistry
 import com.masdien.musehub.core.relay.RelayRoom
 import com.masdien.musehub.core.relay.RelayRoomManager
 import com.masdien.musehub.core.relay.RelayService
@@ -725,6 +726,12 @@ private fun RoomDetailDialog(
     onLeaderChange: (String) -> Unit,
     onDismiss: () -> Unit,
 ) {
+    // Label kursi netral (R4, 6 Des 00:43 WIB): suffix slot mentah
+    // TIDAK PERNAH tampil sebagai identitas — anggota tampil dengan
+    // nama live + avatar saja; kursi hanya "Slot N".
+    val slotLabels = remember {
+        RoomDisplay.slotLabels(AccountRegistry.slots.map { it.id })
+    }
     AlertDialog(
         onDismissRequest = onDismiss,
         title = { Text(room.name) },
@@ -777,7 +784,7 @@ private fun RoomDetailDialog(
                             }
                             Text(
                                 text = (if (member.role.isNotBlank()) member.role + " — " else "") +
-                                    member.slotId,
+                                    RoomDisplay.slotLabel(member.slotId, slotLabels),
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                             )

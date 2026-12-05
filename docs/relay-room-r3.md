@@ -81,6 +81,22 @@ baru). Versi TIDAK di-bump (tetap 1.0.8).
   `createRoom` dipanggil. Nama tampil anggota hanya label dari sesi
   (resolve live via `displayNameFor`) — identitas dipegang slotId,
   jadi tampilan bekerja untuk akun dengan nama apa pun.
+- **LABEL KURSI NETRAL (kesimpulan verifikasi R4, 6 Des 00:43 WIB):
+  suffix slot mentah (acc_dhy / acc_elio / acc_myon) TIDAK PERNAH
+  tampil sebagai identitas anggota di layar mana pun.** Kursi tetap,
+  penghuninya yang bergeser (Myong↔acc_dhy, Dhy↔acc_elio,
+  Elio↔acc_myon adalah DESAIN, bukan bug). Anggota ditampilkan
+  dengan nama tampil live (detectedName) + avatar saja. Bila info
+  kursi perlu ditunjukkan (kartu anggota di layar buat room, kartu
+  preview, detail room), pakai label netral "Slot N" (1-based, urut
+  registry slot tetap) via `RoomDisplay.slotLabels` /
+  `slotLabel`. Pesan peringatan/validasi dari manager yang menyebut
+  slot mentah ("slot acc_dhy …") dinetralkan sebelum tampil via
+  `RoomDisplay.neutralizeSlotRefs`. Identitas anggota dipegang
+  slotId DI BALIK LAYAR; nama hanya label. Diterapkan di layar
+  daftar room (sudah bersih — tidak pernah menampilkan slot),
+  buat room (form + pemilih leader + preview + pesan error), dan
+  chat room (detail room).
 - **STATUS WIRING:** leader dikirim eksplisit sebagai
   `createRoom(..., leaderSlotId = <pilihan user, non-null>)` —
   siap untuk perubahan API generisitas yang akan MEWAJIBKAN

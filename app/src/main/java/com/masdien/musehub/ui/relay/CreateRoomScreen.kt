@@ -42,6 +42,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import com.masdien.musehub.core.AccountRegistry
 import com.masdien.musehub.core.AccountStore
 import com.masdien.musehub.core.relay.RelayRoom
 import com.masdien.musehub.core.relay.RelayRoomManager
@@ -95,6 +96,13 @@ fun CreateRoomScreen(
     }
     var error by remember { mutableStateOf<String?>(null) }
     var creating by remember { mutableStateOf(false) }
+
+    // Label kursi netral (R4, 6 Des 00:43 WIB): suffix slot mentah
+    // (acc_dhy/...) TIDAK PERNAH tampil sebagai identitas — anggota
+    // tampil dengan nama live + avatar saja; kursi hanya "Slot N".
+    val slotLabels = remember {
+        RoomDisplay.slotLabels(AccountRegistry.slots.map { it.id })
+    }
 
     LaunchedEffect(Unit) {
         eligible = withContext(Dispatchers.IO) {
@@ -181,6 +189,7 @@ fun CreateRoomScreen(
                 onRoleChange = { slotId, role -> roles = roles + (slotId to role) },
                 leaderSlotId = chosenLeader(),
                 onLeaderChange = { leader = it },
+                slotLabels = slotLabels,
                 error = error,
                 onNext = {
                     error = null
@@ -210,6 +219,7 @@ fun CreateRoomScreen(
                 roomName = roomName,
                 leaderName = chosenLeader()?.let { displayNameOf(it) },
                 leaderChosen = chosenLeader() != null,
+                slotLabels = slotLabels,
                 preview = preview,
                 error = error,
                 creating = creating,
@@ -267,6 +277,7 @@ private fun CreateRoomForm(
     onRoleChange: (String, String) -> Unit,
     leaderSlotId: String?,
     onLeaderChange: (String) -> Unit,
+    slotLabels: Map<String, String>,
     error: String?,
     onNext: () -> Unit,
     modifier: Modifier = Modifier,
@@ -321,7 +332,7 @@ private fun CreateRoomForm(
                                 fontWeight = FontWeight.Bold,
                             )
                             Text(
-                                text = account.slotId,
+                                text = RoomDisplay.slotLabel(account.slotId, slotLabels),
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                             )
@@ -344,7 +355,7 @@ private fun CreateRoomForm(
         if (error != null) {
             item {
                 Text(
-                    text = error,
+                    text = RoomDisplay.neutralizeSlotRefs(error, slotLabels),
                     style = MaterialTheme.typography.bodyMedium,
                     color = MaterialTheme.colorScheme.error,
                 )
@@ -392,7 +403,7 @@ private fun CreateRoomForm(
                                 fontWeight = FontWeight.Bold,
                             )
                             Text(
-                                text = account.slotId,
+                                text = RoomDisplay.slotLabel(account.slotId, slotLabels),
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                             )
@@ -425,6 +436,7 @@ private fun CreateRoomPreview(
     roomName: String,
     leaderName: String?,
     leaderChosen: Boolean,
+    slotLabels: Map<String, String>,
     preview: List<RelayRoomManager.MemberPreview>,
     error: String?,
     creating: Boolean,
@@ -467,7 +479,7 @@ private fun CreateRoomPreview(
                         fontWeight = FontWeight.Bold,
                     )
                     Text(
-                        text = "${member.slotId}" +
+                        text = RoomDisplay.slotLabel(member.slotId, slotLabels) +
                             if (member.role.isNotBlank()) " — ${member.role}" else "",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -482,7 +494,7 @@ private fun CreateRoomPreview(
                             )
                             Spacer(modifier = Modifier.width(8.dp))
                             Text(
-                                text = member.warning,
+                                text = RoomDisplay.neutralizeSlotRefs(member.warning, slotLabels),
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MuseHubColors.Warning,
                             )
@@ -494,7 +506,7 @@ private fun CreateRoomPreview(
         if (error != null) {
             item {
                 Text(
-                    text = error,
+                    text = RoomDisplay.neutralizeSlotRefs(error, slotLabels),
                     style = MaterialTheme.typography.bodyMedium,
                     color = MaterialTheme.colorScheme.error,
                 )
