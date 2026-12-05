@@ -108,6 +108,10 @@ dependencies {
     // HANYA dipakai modul core/native — tidak ada dependensi ke UI/WebView.
     implementation("org.bouncycastle:bcprov-jdk18on:1.82")
 
+    // M2 (PoC native): OkHttp untuk REST Muse (auth_check, lease-vm,
+    // token). Pin 4.12.0 — jangan naikkan tanpa cek ulang di CI.
+    implementation("com.squareup.okhttp3:okhttp:4.12.0")
+
     debugImplementation("androidx.compose.ui:ui-tooling")
     debugImplementation("androidx.compose.ui:ui-test-manifest")
 
