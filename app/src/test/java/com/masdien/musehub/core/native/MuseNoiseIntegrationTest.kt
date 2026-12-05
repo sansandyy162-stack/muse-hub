@@ -170,11 +170,11 @@ class MuseNoiseIntegrationTest {
     }
 
     @Test
-    fun connect_retriesSameLeaseGatewayBeforeDefault() {
-        // M5: percobaan 1 (gateway lease) gagal → percobaan 2
-        // MENGULANG gateway lease yang sama (kredensial baru),
-        // BUKAN langsung URL default. Default baru dipakai bila
-        // ulangan lease itu juga gagal.
+    fun connect_defaultFails_thenLeaseGateway_succeeds_singleCredsFetch() {
+        // R4 (urutan dibalik dari M5): percobaan 1 (URL default)
+        // gagal → percobaan 2 (gateway lease, fallback terakhir)
+        // berhasil — dengan kredensial YANG SAMA (satu fetch, bukan
+        // wake+lease+token baru per percobaan).
         val pair = SocketPair()
         val server = FakeServer(pair.serverSocket, eventsToSend = chatEvents())
         val serverThread = Thread { server.run() }.also { it.start() }
@@ -195,9 +195,9 @@ class MuseNoiseIntegrationTest {
         )
         serverThread.join(15_000)
         assertNull(server.error?.let { "server error: $it" }, server.error)
-        assertEquals(listOf(false, true), refreshFlags)
+        assertEquals(listOf(false), refreshFlags)
         assertEquals(2, openedUrls.size)
-        assertTrue(openedUrls[0].startsWith("wss://gw1.metaaivm.com/v1/noise?"))
+        assertTrue(openedUrls[0].startsWith(NoiseWsUrl.DEFAULT_NOISE_WS + "?"))
         assertTrue(openedUrls[1].startsWith("wss://gw1.metaaivm.com/v1/noise?"))
         assertTrue(openedUrls[1].contains("app_id=hatch-web"))
         assertTrue("expected Ok, got $result", result is NativeOutcome.Ok)

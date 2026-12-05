@@ -413,7 +413,13 @@ class NativeDiagnosticTest {
         val ws = stepOf(report, DiagnosticStepId.WS_HANDSHAKE)
         assertEquals(DiagnosticStepStatus.OK, ws.status)
         assertTrue("ws detail: ${ws.detail}", ws.detail.contains("percobaan 1"))
-        assertTrue("ws detail: ${ws.detail}", ws.detail.contains("gw1.metaaivm.com"))
+        // R4: percobaan 1 kini URL default — detail menampilkan host
+        // yang BENAR-BENAR didial (hatch.metaaivm.com), dan host
+        // lease (gw1…) TIDAK BOLEH muncul sebagai host percobaan —
+        // itulah salah baca "host SAMA" di laporan live v1.0.8.
+        assertTrue("ws detail: ${ws.detail}", ws.detail.contains("hatch.metaaivm.com"))
+        assertTrue("ws detail: ${ws.detail}", ws.detail.contains("URL default"))
+        assertFalse("ws detail: ${ws.detail}", ws.detail.contains("gw1.metaaivm.com"))
         assertFalse(ws.detail.contains("auth_token"))
         val send = stepOf(report, DiagnosticStepId.SEND_REPLY)
         assertEquals(DiagnosticStepStatus.OK, send.status)
@@ -429,6 +435,10 @@ class NativeDiagnosticTest {
         assertFalse(summary.contains("dummy-cookie-value"))
         assertFalse(summary.contains("auth_token"))
         assertTrue(summary.contains("Halo dari Muse"))
+        // R4: ringkasan memakai label kursi netral — suffix slot
+        // mentah tidak boleh lolos ke ringkasan/clipboard.
+        assertTrue(summary.contains("(Slot 1)"))
+        assertFalse(summary.contains("acc_dhy"))
 
         // Jalan kedua: cache 240 dtk — lease/token/notary tanpa HTTP
         // baru (auth_check memang jalan lagi: tidak di-cache).
