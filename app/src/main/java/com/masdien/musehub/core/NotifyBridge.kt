@@ -99,7 +99,8 @@ class NotifyBridge(
         }
         try {
             // 1. Statistik selalu dicatat; unread hanya bila background.
-            DashboardStore.recordReply(appContext, slotId, markUnread = !foreground)
+            // Cuplikan + waktu disimpan untuk pusat notifikasi (v1.0.5).
+            DashboardStore.recordReply(appContext, slotId, markUnread = !foreground, snippet = snippet)
             // 2. Badge launcher.
             BadgeHelper.syncBadge(appContext)
         } catch (e: Exception) {

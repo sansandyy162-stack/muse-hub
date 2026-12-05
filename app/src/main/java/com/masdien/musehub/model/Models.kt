@@ -31,6 +31,15 @@ data class Account(
     val avatarInitial: String = displayName.firstOrNull()?.toString() ?: "?",
     /** Bitmap foto avatar (cache AvatarStore) — null = fallback huruf awal. */
     val avatarBitmap: androidx.compose.ui.graphics.ImageBitmap? = null,
+    /** Teks mentah token tambahan dari Server Action, apa adanya —
+     *  dipakai diagnostik (long-press bar token, v1.0.5). */
+    val rawExtraText: String = "",
+    /** Kapan token terakhir berhasil dibaca (epoch ms, 0 = belum pernah). */
+    val tokenCheckedAt: Long = 0L,
+    /** Cuplikan balasan terakhir (max 140 karakter, dari NotifyBridge). */
+    val lastReplySnippet: String = "",
+    /** Kapan balasan terakhir selesai (epoch ms, 0 = belum ada). */
+    val lastReplyAt: Long = 0L,
 )
 
 /** Kategori file di menu File Download (sesuai referensi user). */

@@ -15,8 +15,18 @@ import java.io.File
  * - API 29+: MediaStore.Downloads (tanpa izin penyimpanan).
  * - API 28 ke bawah (minSdk proyek 26): tulis langsung ke
  *   `Environment.getExternalStoragePublicDirectory(DIRECTORY_DOWNLOADS)`.
+ *
+ * v1.0.5: file hasil download dari Muse Hub masuk subfolder khusus
+ * "Muse Hub" di dalam Downloads — menu File Download hanya
+ * menampilkan isi subfolder itu, bukan seluruh Downloads.
  */
 object DownloadSaver {
+
+    /** Subfolder khusus file hasil download Muse Hub di dalam Downloads. */
+    const val MUSE_HUB_SUBDIR = "Muse Hub"
+
+    /** Relative path MediaStore untuk subfolder Muse Hub. */
+    const val MUSE_HUB_RELATIVE_PATH = "Download/Muse Hub"
 
     /**
      * Simpan [bytes] sebagai [filename] di Downloads.
@@ -45,6 +55,8 @@ object DownloadSaver {
         val values = ContentValues().apply {
             put(MediaStore.MediaColumns.DISPLAY_NAME, filename)
             put(MediaStore.MediaColumns.MIME_TYPE, mimeType)
+            // v1.0.5: masuk subfolder "Muse Hub" di dalam Downloads.
+            put(MediaStore.MediaColumns.RELATIVE_PATH, MUSE_HUB_RELATIVE_PATH)
             put(MediaStore.MediaColumns.IS_PENDING, 1)
         }
         val uri = context.contentResolver.insert(
@@ -68,8 +80,11 @@ object DownloadSaver {
 
     private fun saveViaFileApi(bytes: ByteArray, filename: String): Boolean {
         return try {
-            val dir = Environment.getExternalStoragePublicDirectory(
-                Environment.DIRECTORY_DOWNLOADS,
+            val dir = File(
+                Environment.getExternalStoragePublicDirectory(
+                    Environment.DIRECTORY_DOWNLOADS,
+                ),
+                MUSE_HUB_SUBDIR,
             )
             if (!dir.exists() && !dir.mkdirs()) return false
             val target = uniqueFile(dir, filename)

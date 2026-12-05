@@ -272,7 +272,12 @@ class DownloadBridge(
             setNotificationVisibility(
                 DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED,
             )
-            setDestinationInExternalPublicDir(Environment.DIRECTORY_DOWNLOADS, filename)
+            // v1.0.5: masuk subfolder "Muse Hub" di dalam Downloads
+            // (DownloadManager membuat subfoldernya bila belum ada).
+            setDestinationInExternalPublicDir(
+                Environment.DIRECTORY_DOWNLOADS,
+                "${DownloadSaver.MUSE_HUB_SUBDIR}/$filename",
+            )
             setAllowedOverMetered(true)
             setAllowedOverRoaming(true)
         }

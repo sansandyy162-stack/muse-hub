@@ -22,7 +22,8 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.ArrowBack
+import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.Home
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material3.Badge
 import androidx.compose.material3.Icon
@@ -68,6 +69,8 @@ fun ChatScreen(
      * token/notifikasi/download tidak jalan.
      */
     onWebViewCreated: (WebView) -> Unit = {},
+    /** Ketuk × di tab: akhiri WebView/sesi akun itu (hemat RAM, v1.0.5). */
+    onTabClose: (Account) -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
     // v1.0.4: activeId SELALU = accountId activity ini. Klik tab TIDAK
@@ -92,8 +95,12 @@ fun ChatScreen(
                     .padding(horizontal = 4.dp, vertical = 4.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
+                // v1.0.5: tombol kembali diganti tombol Home — selalu ke
+                // Dashboard aplikasi (intent eksplisit di ChatActivity),
+                // bukan sekadar finish(). System back tetap WebView.goBack
+                // lalu keluar (tidak diubah).
                 IconButton(onClick = onBackToDashboard) {
-                    Icon(Icons.Filled.ArrowBack, contentDescription = "Kembali ke Dashboard")
+                    Icon(Icons.Filled.Home, contentDescription = "Ke Dashboard")
                 }
                 Text(
                     text = activeAccount?.displayName ?: "Muse",
@@ -122,6 +129,7 @@ fun ChatScreen(
                     // jangan sentuh activeId (lihat komentar di atas).
                     onSelectAccount(account)
                 },
+                onTabClose = onTabClose,
             )
 
             // Area WebView — satu WebView per akun, di-swap di dalam
@@ -187,12 +195,15 @@ fun ChatScreen(
  * Header tab ala browser: tab berisi avatar kecil + nama akun.
  * Tab aktif: latar permukaan + border bawah neon. Tab dengan pesan
  * belum dibaca: bubble merah berisi angka (atau titik bila banyak).
+ * Tiap tab punya tombol × (v1.0.5) untuk mengakhiri WebView/sesi akun
+ * itu dan membebaskan RAM — ketuk × tidak ikut memilih tab.
  */
 @Composable
 fun BrowserTabBar(
     accounts: List<Account>,
     activeAccountId: String,
     onTabClick: (Account) -> Unit,
+    onTabClose: (Account) -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
     // Warna teks + latar tab aktif yang eksplisit per-tema (bug v1.0.0:
@@ -272,6 +283,21 @@ fun BrowserTabBar(
                             .size(8.dp)
                             .clip(CircleShape)
                             .background(MuseHubColors.Danger)
+                    )
+                    Spacer(modifier = Modifier.width(4.dp))
+                }
+                // Tombol × — akhiri sesi akun ini (v1.0.5). IconButton
+                // punya clickable sendiri, jadi ketuk di sini TIDAK
+                // memicu onTabClick pada Row di atas.
+                IconButton(
+                    onClick = { onTabClose(account) },
+                    modifier = Modifier.size(20.dp),
+                ) {
+                    Icon(
+                        imageVector = Icons.Filled.Close,
+                        contentDescription = "Tutup tab ${account.displayName}",
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.size(14.dp),
                     )
                 }
             }

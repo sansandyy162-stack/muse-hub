@@ -71,7 +71,8 @@ import kotlinx.coroutines.launch
  * total ukuran) + "Daftar File" (nama, ukuran, status Selesai,
  * tanggal, menu titik-tiga per file: Buka / Bagikan / Hapus).
  *
- * Data nyata dari [FileRepository] (scan folder Downloads).
+ * Data nyata dari [FileRepository] (scan subfolder "Muse Hub" di
+ * dalam Downloads, v1.0.5 — bukan seluruh Downloads).
  * Ketuk kartu kategori untuk memfilter daftar; ketuk lagi untuk
  * menampilkan semua. Ikon kaca pembesar membuka kolom pencarian.
  *
@@ -213,7 +214,7 @@ fun FileDownloadScreen(
             } else if (visibleFiles.isEmpty()) {
                 item {
                     Text(
-                        text = if (files.isEmpty()) "Belum ada file di folder Downloads."
+                        text = if (files.isEmpty()) "Belum ada file dari Muse Hub."
                         else "Tidak ada file yang cocok.",
                         style = MaterialTheme.typography.bodyMedium,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,

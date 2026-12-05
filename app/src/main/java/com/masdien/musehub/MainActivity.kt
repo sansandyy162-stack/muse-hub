@@ -53,6 +53,7 @@ import com.masdien.musehub.ui.dashboard.DashboardScreen
 import com.masdien.musehub.ui.dashboard.loadDashboardAccounts
 import com.masdien.musehub.ui.files.FileDownloadScreen
 import com.masdien.musehub.ui.navigation.Routes
+import com.masdien.musehub.ui.notifications.NotificationCenterScreen
 import com.masdien.musehub.ui.theme.MuseHubTheme
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -230,6 +231,20 @@ fun MuseHubRoot() {
                                 ServerActionTokenProvider(context).refreshAll()
                             }
                         },
+                        onOpenNotifications = {
+                            navController.navigate(Routes.NOTIFICATIONS)
+                        },
+                    )
+                }
+                composable(Routes.NOTIFICATIONS) {
+                    NotificationCenterScreen(
+                        accounts = accounts,
+                        onOpenAccount = { account ->
+                            context.startActivity(
+                                ChatActivity.intentFor(context, account.id),
+                            )
+                        },
+                        onBack = { navController.popBackStack() },
                     )
                 }
                 composable(Routes.FILES) {

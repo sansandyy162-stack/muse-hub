@@ -3,6 +3,7 @@ package com.masdien.musehub.core
 import android.content.Context
 import android.content.Intent
 import com.masdien.musehub.core.store.DashboardStore
+import kotlin.math.roundToInt
 
 /**
  * Kontrak pembaca token Muse.
@@ -69,9 +70,12 @@ interface TokenProvider {
  * → used = 1, total = `"29B"`. `"Tanpa batas"` / `"Never expires"` →
  * null / `""` (tidak ada pemakaian yang bisa dihitung).
  *
- * Toleransi (bug v1.0.0): label live tidak selalu berbentuk kanonik —
- * terima juga bentuk `"used 1%"` dan label tanpa `%` sama sekali
- * (saat itu pemakaian = null/"belum terbaca", BUKAN 0% palsu).
+ * Toleransi (bug v1.0.0 + v1.0.5): label live tidak selalu berbentuk
+ * kanonik — terima juga bentuk `"used 1%"`, label tanpa `%` sama
+ * sekali, persen desimal (`"1.5% used"` — dulu salah baca jadi 5%),
+ * kata topup/additional/extra, dan hitungan dari jumlah
+ * (`"290M of 29B used"`, `"remaining 28.7B of 29B"`). Bila tetap
+ * tidak bisa dihitung → null ("belum terbaca"), BUKAN 0% palsu.
  *
  * Satu-satunya tempat parse ini hidup — dipakai [ServerActionTokenProvider]
  * dan [TokenBridge] supaya keduanya menafsirkan teks yang sama dengan
@@ -81,25 +85,84 @@ internal fun parseExtraUsedPercent(extraText: String): Int? {
     if (extraText.contains("tanpa batas", ignoreCase = true) ||
         extraText.contains("never expires", ignoreCase = true)
     ) return null
-    val match = Regex("""(\d+)\s*%\s*used""", RegexOption.IGNORE_CASE).find(extraText)
-        ?: Regex("""used\s*(\d+)\s*%""", RegexOption.IGNORE_CASE).find(extraText)
-        ?: return null
-    val value = match.groupValues[1].toIntOrNull() ?: return null
-    return value.coerceIn(0, 100)
+    // 1) Persen eksplisit di dekat kata "used"/"terpakai".
+    val pctPatterns = listOf(
+        """(\d+(?:\.\d+)?)\s*%\s*(?:used|terpakai|digunakan)""",
+        """(?:used|terpakai|digunakan)\s*[:\-]?\s*(\d+(?:\.\d+)?)\s*%""",
+        """(?:top[-_ ]?up|additional|extra)[^0-9%]{0,30}?(\d+(?:\.\d+)?)\s*%""",
+        """(\d+(?:\.\d+)?)\s*%\s*(?:of|dari)\b""",
+    )
+    for (pattern in pctPatterns) {
+        val match = Regex(pattern, RegexOption.IGNORE_CASE).find(extraText) ?: continue
+        val value = match.groupValues[1].toDoubleOrNull() ?: continue
+        return value.roundToInt().coerceIn(0, 100)
+    }
+    // 2) Sisa dari total — DIDAHULUKAN dari hitungan "X of Y" di bawah:
+    // "remaining 28.7B of 29B" berarti SISA 28.7B → terpakai 1%, bukan
+    // 99% (angka pertama di pola "X of Y" dianggap terpakai).
+    val remainingPatterns = listOf(
+        """(?:remaining|left|sisa)\s*[:\-]?\s*(\d+(?:\.\d+)?)\s*([KMB])?\s*(?:tokens?)?\s*(?:of|dari|/)\s*(\d+(?:\.\d+)?)\s*([KMB])?\s*(?:tokens?)?""",
+        """(\d+(?:\.\d+)?)\s*([KMB])?\s*(?:tokens?)?\s*(?:left|remaining|sisa)\s*(?:of|dari|/)\s*(\d+(?:\.\d+)?)\s*([KMB])?\s*(?:tokens?)?""",
+    )
+    for (remainingPattern in remainingPatterns) {
+        val remainingOf = Regex(remainingPattern, RegexOption.IGNORE_CASE).find(extraText)
+        if (remainingOf != null) {
+            val remaining = tokensAmount(remainingOf.groupValues[1], remainingOf.groupValues[2])
+            val total = tokensAmount(remainingOf.groupValues[3], remainingOf.groupValues[4])
+            if (remaining != null && total != null && total > 0) {
+                return (100.0 * (1.0 - remaining / total)).roundToInt().coerceIn(0, 100)
+            }
+        }
+    }
+    // 3) Hitungan dari jumlah: "290M of 29B used" → 1%.
+    val ofUsed = Regex(
+        """(\d+(?:\.\d+)?)\s*([KMB])?\s*(?:tokens?)?\s*(?:of|dari|/)\s*(\d+(?:\.\d+)?)\s*([KMB])?\s*(?:tokens?)?""",
+        RegexOption.IGNORE_CASE,
+    ).find(extraText)
+    if (ofUsed != null) {
+        val used = tokensAmount(ofUsed.groupValues[1], ofUsed.groupValues[2])
+        val total = tokensAmount(ofUsed.groupValues[3], ofUsed.groupValues[4])
+        if (used != null && total != null && total > 0) {
+            return (100.0 * used / total).roundToInt().coerceIn(0, 100)
+        }
+    }
+    return null
+}
+
+/** Jumlah token dari angka + sufiks ("29", "1.5B", "500M", "12000"). */
+internal fun tokensAmount(number: String, suffix: String): Double? {
+    val n = number.replace(",", "").toDoubleOrNull() ?: return null
+    return when (suffix.uppercase()) {
+        "B" -> n * 1e9
+        "M" -> n * 1e6
+        "K" -> n * 1e3
+        else -> n
+    }
 }
 
 /**
  * Label total token tambahan dari `extraText`, mis. `"29B"` dari
  * `"1% used (29B tokens left)"` maupun dari `"29B tokens left"`
  * tanpa kurung (bug v1.0.0: label tanpa kurung sebelumnya gagal
- * di-parse sehingga total tampil kosong).
+ * di-parse sehingga total tampil kosong). v1.0.5: terima juga total
+ * telanjang (`"29B"`, `"total: 29B"`, `"29B total"`).
  */
 internal fun parseExtraTotalLabel(extraText: String): String {
-    val match = Regex(
-        """\(?\s*(\d+(?:\.\d+)?\s*[A-Za-z]*)\s+tokens?\s+left\s*\)?""",
-        RegexOption.IGNORE_CASE,
-    ).find(extraText) ?: return ""
-    return match.groupValues[1].replace(" ", "")
+    val patterns = listOf(
+        // "1% used (29B tokens left)" / "29B tokens left"
+        """\(?\s*(\d+(?:\.\d+)?\s*[KMB])\s+tokens?\s+left\s*\)?""",
+        // "29B tokens" (tanpa "left"), "total: 29B", "29B total"
+        """(\d+(?:\.\d+)?\s*[KMB])\s+tokens?\b""",
+        """total\s*[:\-]?\s*(\d+(?:\.\d+)?\s*[KMB])""",
+        // "290M of 29B" / "28.7B dari 29B" — total sesudah "of"/"dari"
+        """(?:of|dari)\s*(\d+(?:\.\d+)?\s*[KMB])""",
+        """(\d+(?:\.\d+)?\s*[KMB])\s*(?:total|tokens?)?\s*$""",
+    )
+    for (pattern in patterns) {
+        val match = Regex(pattern, RegexOption.IGNORE_CASE).find(extraText.trim()) ?: continue
+        return match.groupValues[1].replace(" ", "")
+    }
+    return ""
 }
 
 /**

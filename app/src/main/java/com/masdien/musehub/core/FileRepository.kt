@@ -31,9 +31,11 @@ import kotlinx.coroutines.withTimeoutOrNull
 /**
  * Kontrak repository file download.
  *
- * SUMBER DATA: folder Downloads perangkat (Environment.DIRECTORY_DOWNLOADS)
- * + file hasil download WebView (blob:/data: — pola v0.36 yang
- * dipertahankan, lihat [DownloadBridge]). Kategorisasi dari ekstensi file:
+ * SUMBER DATA (v1.0.5): HANYA subfolder "Muse Hub" di dalam folder
+ * Downloads perangkat — file hasil download dari aplikasi ini.
+ * File lain di Downloads (dari aplikasi lain / sebelum v1.0.5)
+ * dibiarkan di tempatnya dan TIDAK tampil di menu ini. Kategorisasi
+ * dari ekstensi file:
  * - Foto: jpg, jpeg, png, webp, gif, heic
  * - Video: mp4, webm, mkv, mov
  * - File Lainnya: sisanya (zip, pdf, docx, dll.)
@@ -103,13 +105,15 @@ private data class ScannedFile(
 )
 
 /**
- * Implementasi nyata: scan folder Downloads.
+ * Implementasi nyata: scan subfolder "Muse Hub" di dalam Downloads
+ * (v1.0.5 — bukan seluruh Downloads).
  *
- * - API 29+: MediaStore.Downloads (tanpa izin penyimpanan untuk file
- *   milik aplikasi; foto/video butuh izin media — lihat
+ * - API 29+: MediaStore.Downloads, disaring `RELATIVE_PATH LIKE
+ *   'Download/Muse Hub/%'` (tanpa izin penyimpanan untuk file milik
+ *   aplikasi; foto/video butuh izin media — lihat
  *   [FilePermissionHelper]).
  * - API 28 ke bawah (minSdk proyek 26): File API langsung ke folder
- *   Downloads publik. File API juga dipakai sebagai pelengkap di
+ *   `Downloads/Muse Hub`. File API juga dipakai sebagai pelengkap di
  *   API 29+ untuk file yang lolos dari MediaStore.
  */
 class RealFileRepository(context: Context) : FileRepository {
@@ -226,7 +230,10 @@ class RealFileRepository(context: Context) : FileRepository {
         runCatching {
             val cursor = appContext.contentResolver.query(
                 MediaStore.Downloads.EXTERNAL_CONTENT_URI,
-                projection, null, null,
+                projection,
+                // v1.0.5: hanya file di subfolder "Muse Hub".
+                "${MediaStore.MediaColumns.RELATIVE_PATH} LIKE ?",
+                arrayOf("${DownloadSaver.MUSE_HUB_RELATIVE_PATH}/%"),
                 "${MediaStore.MediaColumns.DATE_MODIFIED} DESC",
             )
             cursor?.use {
@@ -268,8 +275,12 @@ class RealFileRepository(context: Context) : FileRepository {
     }
 
     private fun scanFileApi(): List<ScannedFile> {
-        val dir = Environment.getExternalStoragePublicDirectory(
-            Environment.DIRECTORY_DOWNLOADS,
+        // v1.0.5: hanya subfolder "Muse Hub" di dalam Downloads.
+        val dir = File(
+            Environment.getExternalStoragePublicDirectory(
+                Environment.DIRECTORY_DOWNLOADS,
+            ),
+            DownloadSaver.MUSE_HUB_SUBDIR,
         )
         val files = runCatching { dir.listFiles() } .getOrNull() ?: return emptyList()
         return files.filter { it.isFile }.map { file ->

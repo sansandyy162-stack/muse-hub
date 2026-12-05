@@ -3,6 +3,7 @@ package com.masdien.musehub.core
 import android.content.Context
 import android.os.Handler
 import android.os.Looper
+import android.util.Log
 import android.webkit.JavascriptInterface
 import android.webkit.WebView
 import android.widget.Toast
@@ -131,14 +132,26 @@ class TokenBridge(
                 extraText.contains("never expires", ignoreCase = true)
             if (unlimited && pct < 0) pct = 100
 
+            // Diagnostik v1.0.5: payload mentah ke logcat (filter
+            // "MuseHubToken") + bisa dilihat di aplikasi lewat long-press
+            // bar token di kartu dashboard — format live Server Action
+            // tidak bisa diverifikasi dari VM, jadi data mentah inilah
+            // yang menentukan perbaikan parser berikutnya.
+            Log.d(
+                TAG_TOKEN,
+                "slot=$slotId remaining=$pct extraText='$extraText' " +
+                    "plan='$planName' reset='$resetText'",
+            )
+
             val stored = DashboardStore.getToken(appContext, slotId)
             if (pct < 0) {
                 // Hanya data tambahan yang terbaca (free tidak ada):
                 // JANGAN timpa sisa free yang sudah tersimpan dengan -1.
                 // Gabungkan: pertahankan remainingPct lama, perbarui
-                // teks lain bila berubah; bila belum pernah ada data
-                // sama sekali, tidak ada yang bisa disimpan.
-                if (stored.remainingPct < 0) return@post
+                // teks lain bila berubah. v1.0.5: bila belum pernah ada
+                // data sama sekali, SIMPAN extraText-nya (dengan
+                // remainingPct -1) — sebelumnya dibuang, sehingga teks
+                // mentah tidak pernah sampai ke diagnostik/kartu.
                 val merged = DashboardStore.TokenInfo(
                     remainingPct = stored.remainingPct,
                     resetText = resetText,
@@ -250,6 +263,9 @@ class TokenBridge(
     }
 
     companion object {
+        /** Tag logcat diagnostik token (v1.0.5). */
+        const val TAG_TOKEN = "MuseHubToken"
+
         /** Watchdog "Cek token" manual (audit §2.6). */
         const val WATCHDOG_TIMEOUT_MS = 45_000L
 

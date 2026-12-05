@@ -1,7 +1,9 @@
 package com.masdien.musehub.ui.dashboard
 
+import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -46,7 +48,9 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
@@ -70,6 +74,8 @@ fun DashboardScreen(
     onAddAccount: (String, String) -> Unit,
     /** Cek token manual — minta semua activity akun yang warm mengecek ulang. */
     onRefreshTokens: () -> Unit,
+    /** Buka pusat notifikasi (v1.0.5). */
+    onOpenNotifications: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
     var showAddDialog by remember { mutableStateOf(false) }
@@ -96,7 +102,7 @@ fun DashboardScreen(
                     IconButton(onClick = onRefreshTokens) {
                         Icon(Icons.Filled.Refresh, contentDescription = "Cek token")
                     }
-                    // STUB tahap 1: lonceng belum membuka apa-apa.
+                    // v1.0.5: lonceng membuka pusat notifikasi.
                     BadgedBox(
                         badge = {
                             if (totalUnread > 0) {
@@ -106,7 +112,7 @@ fun DashboardScreen(
                             }
                         },
                     ) {
-                        IconButton(onClick = { /* TODO tahap 2: pusat notifikasi */ }) {
+                        IconButton(onClick = onOpenNotifications) {
                             Icon(Icons.Filled.Notifications, contentDescription = "Notifikasi")
                         }
                     }
@@ -192,6 +198,8 @@ fun AccountCard(
     modifier: Modifier = Modifier,
 ) {
     val accent = Color(account.accentColor)
+    // v1.0.5: long-press area token → dialog diagnostik token mentah.
+    var showTokenDebug by remember { mutableStateOf(false) }
     Card(
         modifier = modifier
             .fillMaxWidth()
@@ -232,21 +240,35 @@ fun AccountCard(
             }
             Spacer(modifier = Modifier.width(16.dp))
             Column(modifier = Modifier.weight(1f)) {
-                if (account.freeTokenPercent < 0) {
-                    // Belum pernah terbaca — JANGAN tampilkan angka palsu
-                    // (audit §2.7). Token terisi otomatis sesudah sesi
-                    // akun dibuka (auto-sync 1,5 dtk).
-                    Text(
-                        text = "Token: belum terbaca — buka akun untuk mengecek",
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                } else {
+                // v1.0.5: tampilkan TokenBar bila ada data token apa pun
+                // (free terbaca ATAU extra terbaca) — sebelumnya bar
+                // Extra ikut hilang bila free belum terbaca. Bila tidak
+                // ada data sama sekali, tampilkan teks "belum terbaca".
+                val hasAnyTokenData = account.freeTokenPercent >= 0 ||
+                    account.extraTokenUsedPercent != null ||
+                    account.extraTokenTotalLabel.isNotBlank() ||
+                    account.rawExtraText.isNotBlank()
+                if (hasAnyTokenData) {
                     TokenBar(
                         freeTokenPercent = account.freeTokenPercent,
                         extraTokenUsedPercent = account.extraTokenUsedPercent,
                         extraTokenTotalLabel = account.extraTokenTotalLabel,
+                        onLongPress = { showTokenDebug = true },
                     )
+                } else {
+                    Box(
+                        modifier = Modifier.pointerInput(Unit) {
+                            detectTapGestures(
+                                onLongPress = { showTokenDebug = true },
+                            )
+                        },
+                    ) {
+                        Text(
+                            text = "Token: belum terbaca — buka akun untuk mengecek",
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
                 }
                 Spacer(modifier = Modifier.height(8.dp))
                 Text(
@@ -259,6 +281,25 @@ fun AccountCard(
                     style = MaterialTheme.typography.bodyMedium,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
+                // v1.0.5: badge "Sesi berakhir" yang jelas bila akun
+                // perlu login ulang. Ketuk kartu tetap membuka sesi
+                // (halaman login) seperti biasa.
+                if (!account.isLoggedIn) {
+                    Spacer(modifier = Modifier.height(6.dp))
+                    Box(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(8.dp))
+                            .background(MuseHubColors.Danger)
+                            .padding(horizontal = 8.dp, vertical = 3.dp),
+                    ) {
+                        Text(
+                            text = "Sesi berakhir",
+                            style = MaterialTheme.typography.labelSmall,
+                            fontWeight = FontWeight.Bold,
+                            color = Color.White,
+                        )
+                    }
+                }
                 Spacer(modifier = Modifier.height(4.dp))
                 Row(
                     modifier = Modifier.fillMaxWidth(),
@@ -279,6 +320,55 @@ fun AccountCard(
                 }
             }
         }
+    }
+
+    // Dialog diagnostik token mentah (v1.0.5): long-press bar token.
+    // Format live Server Action tidak bisa diverifikasi dari VM — teks
+    // mentah inilah yang dilaporkan user bila Extra tetap belum terbaca.
+    if (showTokenDebug) {
+        AlertDialog(
+            onDismissRequest = { showTokenDebug = false },
+            title = { Text("Diagnostik Token — ${account.displayName}") },
+            text = {
+                val freeText = if (account.freeTokenPercent < 0) {
+                    "belum terbaca"
+                } else {
+                    "${account.freeTokenPercent}%"
+                }
+                val extraRaw = if (account.rawExtraText.isBlank()) {
+                    "(kosong)"
+                } else {
+                    "'${account.rawExtraText}'"
+                }
+                val extraParsed = if (account.extraTokenUsedPercent != null) {
+                    "terpakai ${account.extraTokenUsedPercent}%" +
+                        if (account.extraTokenTotalLabel.isNotBlank()) {
+                            " dari ${account.extraTokenTotalLabel}"
+                        } else {
+                            ""
+                        }
+                } else {
+                    "belum terbaca"
+                }
+                val checkedText = if (account.tokenCheckedAt > 0L) {
+                    formatRelativeTime(account.tokenCheckedAt)
+                } else {
+                    "belum pernah"
+                }
+                Text(
+                    text = "Free: $freeText" +
+                        "\nExtra mentah: $extraRaw" +
+                        "\nExtra ter-parse: $extraParsed" +
+                        "\nTerakhir dicek: $checkedText" +
+                        "\n\nKalau Extra tetap belum terbaca, kirim teks " +
+                        "mentah di atas supaya parser bisa diperbaiki.",
+                    style = MaterialTheme.typography.bodyMedium,
+                )
+            },
+            confirmButton = {
+                TextButton(onClick = { showTokenDebug = false }) { Text("Tutup") }
+            },
+        )
     }
 }
 

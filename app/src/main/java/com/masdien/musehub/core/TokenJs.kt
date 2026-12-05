@@ -255,14 +255,30 @@ object TokenJs {
     var additionalText = '';
     var topupLabelCandidates = [
       sub.topupRowValueLabel, usage.topupRowValueLabel,
+      sub.topUpRowValueLabel, usage.topUpRowValueLabel,
+      sub.topupUsageRowValueLabel, usage.topupUsageRowValueLabel,
+      sub.additionalUsageRowValueLabel, usage.additionalUsageRowValueLabel,
+      sub.additionalTokensRowValueLabel, usage.additionalTokensRowValueLabel,
+      sub.extraRowValueLabel, usage.extraRowValueLabel,
       sub.topupRowLabel, usage.topupRowLabel,
       sub.topupUsageLabel, usage.topupUsageLabel,
-      sub.additionalTokensLabel, usage.additionalTokensLabel
+      sub.additionalTokensLabel, usage.additionalTokensLabel,
+      sub.extraTokensLabel, usage.extraTokensLabel,
+      sub.topupPercentLabel, usage.topupPercentLabel
     ];
+    // Utamakan label yang mengandung angka (nilai), bukan sekadar nama
+    // baris ("Top-up tokens") — v1.0.5.
     for (var ti = 0; ti < topupLabelCandidates.length; ti++) {
-      if (typeof topupLabelCandidates[ti] === 'string' && topupLabelCandidates[ti]) {
-        additionalText = topupLabelCandidates[ti];
+      var cand = topupLabelCandidates[ti];
+      if (typeof cand === 'string' && cand && /\d/.test(cand)) {
+        additionalText = cand;
         break;
+      }
+    }
+    if (!additionalText) {
+      for (var tj = 0; tj < topupLabelCandidates.length; tj++) {
+        var cand2 = topupLabelCandidates[tj];
+        if (typeof cand2 === 'string' && cand2) { additionalText = cand2; break; }
       }
     }
     var addPct = pctFromLabel(additionalText);
@@ -289,12 +305,64 @@ object TokenJs {
       }
       return '';
     }
+    // v1.0.5: pindai dalam objek subscription — nama field topup di
+    // respons live bisa berbeda dari yang dipanen (mis. bersarang di
+    // sub.topup / usage.additionalTokens, atau bernama
+    // "topUpRowValueLabel"). Kumpulkan label berangka + angka
+    // total/saldo/persen dari kunci yang mengandung topup/additional/extra.
+    function scanTopup(obj, depth, out) {
+      if (!obj || typeof obj !== 'object' || depth > 3) return;
+      for (var k in obj) {
+        if (!Object.prototype.hasOwnProperty.call(obj, k)) continue;
+        var v = obj[k];
+        var kl = String(k).toLowerCase();
+        var isTop = /top.?up|additional|extra/.test(kl);
+        if (isTop) {
+          if (typeof v === 'string' && v) out.labels.push(v);
+          else if (typeof v === 'number' && isFinite(v)) {
+            if (/total/.test(kl)) out.total = v;
+            else if (/balance|remaining|left/.test(kl)) out.balance = v;
+            else if (/used|percent/.test(kl)) out.usedPct = v;
+          } else if (v && typeof v === 'object') {
+            scanTopup(v, depth + 1, out);
+          }
+        } else if (v && typeof v === 'object') {
+          scanTopup(v, depth + 1, out);
+        }
+      }
+    }
     if (addPct === null) {
       var topTotal = tokensAmount(usage.topupTotal);
       if (topTotal === null) topTotal = tokensAmount(sub.topupTotal);
+      if (topTotal === null) topTotal = tokensAmount(usage.topupTotalTokens);
+      if (topTotal === null) topTotal = tokensAmount(sub.topupTotalTokens);
+      if (topTotal === null) topTotal = tokensAmount(usage.additionalTotal);
+      if (topTotal === null) topTotal = tokensAmount(sub.additionalTotal);
       var topBal = tokensAmount(usage.topupBalance);
       if (topBal === null) topBal = tokensAmount(sub.topupBalance);
-      if (topTotal !== null && topTotal > 0 && topBal !== null && topBal >= 0) {
+      if (topBal === null) topBal = tokensAmount(usage.topupRemaining);
+      if (topBal === null) topBal = tokensAmount(sub.topupRemaining);
+      if (topBal === null) topBal = tokensAmount(usage.additionalBalance);
+      if (topBal === null) topBal = tokensAmount(sub.additionalBalance);
+      // Pindai dalam bila field langsung tidak ada / tidak cukup.
+      if (topTotal === null || topBal === null || !additionalText) {
+        var found = { labels: [], total: null, balance: null, usedPct: null };
+        scanTopup(sub, 0, found);
+        if (!additionalText) {
+          for (var li = 0; li < found.labels.length; li++) {
+            if (/\d/.test(found.labels[li])) { additionalText = found.labels[li]; break; }
+          }
+          if (!additionalText && found.labels.length) additionalText = found.labels[0];
+          addPct = pctFromLabel(additionalText);
+        }
+        if (topTotal === null && found.total !== null) topTotal = found.total;
+        if (topBal === null && found.balance !== null) topBal = found.balance;
+        if (addPct === null && found.usedPct !== null) {
+          var up = Math.round(found.usedPct);
+          if (up >= 0 && up <= 100) addPct = up;
+        }
+      }
+      if (addPct === null && topTotal !== null && topTotal > 0 && topBal !== null && topBal >= 0) {
         addPct = Math.round(100 * (1 - topBal / topTotal));
         if (addPct < 0) addPct = 0;
         if (addPct > 100) addPct = 100;

@@ -30,8 +30,9 @@ import com.masdien.musehub.model.Account
  * Panggil dari thread latar (membaca file JSON + decode bitmap),
  * lalu serahkan hasilnya ke state Compose.
  */
-fun loadDashboardAccounts(context: Context): List<Account> {
+fun loadDashboardAccounts(context: Context, onlyOpenSessions: Boolean = false): List<Account> {
     val store = AccountStore(context)
+    val openSessions = if (onlyOpenSessions) DashboardStore.getOpenSessions(context) else null
     return store.accounts().map { entry ->
         val info = DashboardStore.getAccountInfo(context, entry.slotId)
         val token = DashboardStore.getToken(context, entry.slotId)
@@ -60,7 +61,16 @@ fun loadDashboardAccounts(context: Context): List<Account> {
             accentColor = ACCENT_COLORS[colorIndex % ACCENT_COLORS.size],
             isLoggedIn = stats.loggedIn && !info.sessionExpired,
             avatarBitmap = bitmap,
+            rawExtraText = token.extraText,
+            tokenCheckedAt = token.checkedAt,
+            lastReplySnippet = stats.lastReplySnippet,
+            lastReplyAt = stats.lastReplyAt,
         )
+    }.let { list ->
+        // v1.0.5: bar tab hanya menampilkan sesi yang sedang terbuka.
+        // Dashboard utama + pusat notifikasi memakai daftar lengkap
+        // (onlyOpenSessions = false, default).
+        if (openSessions != null) list.filter { it.id in openSessions } else list
     }
 }
 
@@ -82,8 +92,9 @@ private val ACCENT_COLORS = longArrayOf(
  * awal (bitmap null). Daftar lengkap (token, unread, bitmap avatar)
  * menyusul lewat [loadDashboardAccounts] dan mengganti state ini.
  */
-fun loadLightAccounts(context: Context): List<Account> {
+fun loadLightAccounts(context: Context, onlyOpenSessions: Boolean = false): List<Account> {
     val store = AccountStore(context)
+    val openSessions = if (onlyOpenSessions) DashboardStore.getOpenSessions(context) else null
     return store.accounts().map { entry ->
         val slotIndex = AccountRegistry.slots
             .indexOfFirst { it.id == entry.slotId }.coerceAtLeast(0)
@@ -100,6 +111,8 @@ fun loadLightAccounts(context: Context): List<Account> {
             accentColor = ACCENT_COLORS[slotIndex % ACCENT_COLORS.size],
             isLoggedIn = false,
         )
+    }.let { list ->
+        if (openSessions != null) list.filter { it.id in openSessions } else list
     }
 }
 

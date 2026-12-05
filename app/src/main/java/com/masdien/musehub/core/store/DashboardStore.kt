@@ -3,6 +3,8 @@ package com.masdien.musehub.core.store
 import android.content.Context
 import android.content.Intent
 import androidx.core.content.ContextCompat
+import com.masdien.musehub.core.SessionProbe
+import org.json.JSONArray
 import org.json.JSONObject
 import java.time.LocalDate
 import java.time.format.DateTimeFormatter
@@ -27,11 +29,13 @@ object DashboardStore {
     /** Action broadcast perubahan dashboard. Daftar dengan RECEIVER_NOT_EXPORTED. */
     const val ACTION_DASHBOARD_CHANGED = "com.masdien.musehub.DASHBOARD_CHANGED"
 
-    /** Extra: jenis perubahan — "token" / "acct" / "stat". */
+    /** Extra: jenis perubahan — "token" / "acct" / "stat" / "session". */
     const val EXTRA_KIND = "kind"
     const val KIND_TOKEN = "token"
     const val KIND_ACCT = "acct"
     const val KIND_STAT = "stat"
+    /** Perubahan set sesi terbuka (buka/tutup tab) — v1.0.5. */
+    const val KIND_SESSION = "session"
 
     const val EXTRA_SLOT_ID = "slotId"
     const val EXTRA_REMAINING_PCT = "remainingPct"
@@ -239,6 +243,10 @@ object DashboardStore {
         val colorIndex: Int = -1,
         val openCount: Int = 0,
         val totalSessionSeconds: Long = 0L,
+        /** Cuplikan balasan terakhir (max 140 karakter) — pusat notifikasi v1.0.5. */
+        val lastReplySnippet: String = "",
+        /** Kapan balasan terakhir selesai (epoch ms, 0 = belum ada). */
+        val lastReplyAt: Long = 0L,
     )
 
     private fun statFile(context: Context, slotId: String) =
@@ -254,6 +262,8 @@ object DashboardStore {
         put("colorIndex", s.colorIndex)
         put("openCount", s.openCount)
         put("totalSessionSeconds", s.totalSessionSeconds)
+        put("lastReplySnippet", s.lastReplySnippet)
+        put("lastReplyAt", s.lastReplyAt)
     }.toString()
 
     private fun statFromJson(s: String): Stats? = try {
@@ -268,6 +278,8 @@ object DashboardStore {
             colorIndex = j.optInt("colorIndex", -1),
             openCount = j.optInt("openCount", 0),
             totalSessionSeconds = j.optLong("totalSessionSeconds", 0L),
+            lastReplySnippet = j.optString("lastReplySnippet", ""),
+            lastReplyAt = j.optLong("lastReplyAt", 0L),
         )
     } catch (e: Exception) {
         null
@@ -291,12 +303,19 @@ object DashboardStore {
         context.sendBroadcast(intent)
     }
 
-    /** Catat satu balasan selesai; unread naik hanya bila markUnread. */
-    fun recordReply(context: Context, slotId: String, markUnread: Boolean) {
+    /** Catat satu balasan selesai; unread naik hanya bila markUnread.
+     *  [snippet] (bila tidak kosong) disimpan sebagai cuplikan terakhir
+     *  untuk pusat notifikasi (v1.0.5). */
+    fun recordReply(context: Context, slotId: String, markUnread: Boolean, snippet: String = "") {
         val s = getStats(context, slotId)
         saveStats(
             context, slotId,
-            s.copy(repliesToday = s.repliesToday + 1, unread = if (markUnread) s.unread + 1 else s.unread),
+            s.copy(
+                repliesToday = s.repliesToday + 1,
+                unread = if (markUnread) s.unread + 1 else s.unread,
+                lastReplySnippet = snippet.take(140).ifBlank { s.lastReplySnippet },
+                lastReplyAt = if (snippet.isNotBlank()) System.currentTimeMillis() else s.lastReplyAt,
+            ),
         )
     }
 
@@ -346,6 +365,74 @@ object DashboardStore {
         context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
             .remove("token_$slotId")
             .commit()
+        markSessionClosed(context, slotId)
+    }
+
+    // ------------------------------------------------------------------
+    // Sesi terbuka (tab yang tampil di bar tab) — v1.0.5
+    // ------------------------------------------------------------------
+
+    private fun openSessionsFile(context: Context) =
+        AtomicJsonStore.file(context, DIR, "open_sessions.json")
+
+    private fun broadcastSessionChanged(context: Context) {
+        val intent = Intent(ACTION_DASHBOARD_CHANGED).apply {
+            setPackage(context.packageName)
+            putExtra(EXTRA_KIND, KIND_SESSION)
+        }
+        context.sendBroadcast(intent)
+    }
+
+    /**
+     * Sesi yang sedang terbuka (activity akun hidup). Ditandai saat
+     * ChatActivity dibuat, dicabut saat onDestroy (tombol × di tab /
+     * keluar dari sesi). Disimpan di file JSON atomik (bukan
+     * SharedPreferences — cache prefs per proses tidak bisa diandalkan
+     * lintas proses, audit §6).
+     *
+     * Self-healing: hasil disaring dengan proses yang sedang warm
+     * ([SessionProbe.warmSlotIds]) — entri basi (proses dimatikan
+     * sistem tanpa onDestroy) hilang sendiri. Bila daftar proses warm
+     * tidak bisa dibaca (kosong karena error), set tersimpan dipakai
+     * apa adanya supaya tidak ada tab yang hilang mendadak.
+     */
+    fun getOpenSessions(context: Context): Set<String> {
+        val tracked = try {
+            val raw = AtomicJsonStore.read(openSessionsFile(context)) ?: return emptySet()
+            val arr = JSONArray(raw)
+            (0 until arr.length()).mapNotNull { arr.optString(it).takeIf { s -> s.isNotBlank() } }.toSet()
+        } catch (e: Exception) {
+            emptySet()
+        }
+        if (tracked.isEmpty()) return tracked
+        val warm = try {
+            SessionProbe.warmSlotIds(context)
+        } catch (e: Exception) {
+            emptyList()
+        }
+        return if (warm.isEmpty()) tracked else tracked.intersect(warm.toSet())
+    }
+
+    /** Tandai sesi terbuka; broadcast hanya bila set berubah. */
+    fun markSessionOpen(context: Context, slotId: String) {
+        val cur = getOpenSessions(context)
+        if (cur.contains(slotId)) return
+        writeOpenSessions(context, cur + slotId)
+        broadcastSessionChanged(context)
+    }
+
+    /** Cabut tanda sesi terbuka; broadcast hanya bila set berubah. */
+    fun markSessionClosed(context: Context, slotId: String) {
+        val cur = getOpenSessions(context)
+        if (!cur.contains(slotId)) return
+        writeOpenSessions(context, cur - slotId)
+        broadcastSessionChanged(context)
+    }
+
+    private fun writeOpenSessions(context: Context, sessions: Set<String>) {
+        val arr = JSONArray()
+        sessions.sorted().forEach { arr.put(it) }
+        AtomicJsonStore.writeAtomic(openSessionsFile(context), arr.toString())
     }
 
     private fun today(): String =

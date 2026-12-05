@@ -1,6 +1,7 @@
 package com.masdien.musehub.ui.components
 
 import androidx.compose.foundation.background
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -15,6 +16,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import com.masdien.musehub.ui.theme.MuseHubColors
@@ -34,6 +36,15 @@ import com.masdien.musehub.ui.theme.MuseHubColors
  * - JANGAN pernah menampilkan 0% palsu sebagai data asli: 0% asli
  *   (terbaca 0% terpakai) dan "belum terbaca" (null) dibedakan.
  * - Bar tipis pemakaian Extra hanya tampil bila ada data.
+ *
+ * v1.0.5:
+ * - `freeTokenPercent < 0` (belum terbaca) ditangani eksplisit —
+ *   tampil "Free Token: belum terbaca" tanpa bar, bukan "-1%".
+ * - Total Extra diketahui tapi pemakaian belum → "Extra: total 29B
+ *   (pemakaian belum terbaca)" — totalnya data asli, bukan tebakan.
+ * - Long-press bar ini (bila [onLongPress] diisi) membuka diagnostik
+ *   token mentah di kartu dashboard. Hanya long-press yang ditangkap —
+ *   ketuk biasa tetap diteruskan ke kartu (buka sesi).
  */
 @Composable
 fun TokenBar(
@@ -41,9 +52,17 @@ fun TokenBar(
     extraTokenUsedPercent: Int?,
     extraTokenTotalLabel: String,
     modifier: Modifier = Modifier,
+    onLongPress: (() -> Unit)? = null,
 ) {
     val tokenColor = MuseHubColors.tokenColor(freeTokenPercent)
-    Column(modifier = modifier) {
+    val longPressModifier = if (onLongPress != null) {
+        Modifier.pointerInput(Unit) {
+            detectTapGestures(onLongPress = { onLongPress() })
+        }
+    } else {
+        Modifier
+    }
+    Column(modifier = modifier.then(longPressModifier)) {
         Row(verticalAlignment = Alignment.CenterVertically) {
             Text(
                 text = "Free Token: ",
@@ -51,28 +70,35 @@ fun TokenBar(
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
             Text(
-                text = "$freeTokenPercent%",
+                text = if (freeTokenPercent < 0) "belum terbaca"
+                else "$freeTokenPercent%",
                 style = MaterialTheme.typography.bodyMedium,
                 fontWeight = FontWeight.Bold,
-                color = tokenColor,
+                color = if (freeTokenPercent < 0) {
+                    MaterialTheme.colorScheme.onSurfaceVariant
+                } else {
+                    tokenColor
+                },
             )
         }
         Spacer(modifier = Modifier.height(6.dp))
-        // Bar sisa token free.
-        Box(
-            modifier = Modifier
-                .fillMaxWidth()
-                .height(6.dp)
-                .clip(RoundedCornerShape(3.dp))
-                .background(MaterialTheme.colorScheme.surfaceVariant)
-        ) {
+        // Bar sisa token free — hanya bila sudah terbaca.
+        if (freeTokenPercent >= 0) {
             Box(
                 modifier = Modifier
-                    .fillMaxWidth(freeTokenPercent / 100f)
+                    .fillMaxWidth()
                     .height(6.dp)
                     .clip(RoundedCornerShape(3.dp))
-                    .background(tokenColor)
-            )
+                    .background(MaterialTheme.colorScheme.surfaceVariant)
+            ) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth(freeTokenPercent / 100f)
+                        .height(6.dp)
+                        .clip(RoundedCornerShape(3.dp))
+                        .background(tokenColor)
+                )
+            }
         }
         // Baris Extra — selalu tampil, baris sendiri.
         Spacer(modifier = Modifier.height(6.dp))
@@ -82,6 +108,8 @@ fun TokenBar(
                     "Extra: terpakai $extraTokenUsedPercent% dari $extraTokenTotalLabel"
                 extraTokenUsedPercent != null ->
                     "Extra: terpakai $extraTokenUsedPercent%"
+                extraTokenTotalLabel.isNotBlank() ->
+                    "Extra: total $extraTokenTotalLabel (pemakaian belum terbaca)"
                 else -> "Extra: belum terbaca"
             },
             style = MaterialTheme.typography.bodyMedium,

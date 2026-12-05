@@ -19,10 +19,12 @@ import androidx.activity.OnBackPressedCallback
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.Lifecycle
 import com.masdien.musehub.BuildConfig
+import com.masdien.musehub.MainActivity
 import com.masdien.musehub.core.AccountRegistry
 import com.masdien.musehub.core.AccountStore
 import com.masdien.musehub.core.BadgeHelper
@@ -95,6 +97,12 @@ open class ChatActivity : ComponentActivity() {
     private var attachedWebView: WebView? = null
     private var resumeStartedAtMs: Long = 0L
 
+    /** Pemicu muat ulang daftar tab (naik tiap ada sesi buka/tutup, v1.0.5). */
+    private val accountsRefreshTick = mutableStateOf(0)
+
+    /** True bila sesi ini sudah ditandai terbuka di DashboardStore. */
+    private var sessionMarkedOpen = false
+
     // Bridge — dibuat sekali, inject diulang tiap halaman.
     private var tokenBridge: TokenBridge? = null
     private var notifyBridge: NotifyBridge? = null
@@ -116,6 +124,15 @@ open class ChatActivity : ComponentActivity() {
             if (intent?.action != TokenProvider.ACTION_REQUEST_TOKEN_CHECK) return
             val target = intent.getStringExtra("slotId")
             if (target == null || target == slotId) tokenBridge?.requestTokenCheck()
+        }
+    }
+
+    /** Ada sesi dibuka/ditutup (tombol × di tab) → muat ulang daftar tab (v1.0.5). */
+    private val sessionChangeReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            if (intent?.action != DashboardStore.ACTION_DASHBOARD_CHANGED) return
+            if (intent.getStringExtra(DashboardStore.EXTRA_KIND) != DashboardStore.KIND_SESSION) return
+            accountsRefreshTick.value++
         }
     }
 
@@ -152,6 +169,11 @@ open class ChatActivity : ComponentActivity() {
         }
         slotId = slot.id
 
+        // v1.0.5: tandai sesi ini terbuka — tab-nya tampil di bar tab
+        // semua activity akun. Dicabut di onDestroy (tombol × / keluar).
+        DashboardStore.markSessionOpen(this, slotId)
+        sessionMarkedOpen = true
+
         tokenBridge = TokenBridge(this, slotId) { /* token baru: dashboard baca via DashboardStore */ }
         notifyBridge = NotifyBridge(
             this,
@@ -177,6 +199,12 @@ open class ChatActivity : ComponentActivity() {
             IntentFilter(TokenProvider.ACTION_REQUEST_TOKEN_CHECK),
             ContextCompat.RECEIVER_NOT_EXPORTED,
         )
+        ContextCompat.registerReceiver(
+            this,
+            sessionChangeReceiver,
+            IntentFilter(DashboardStore.ACTION_DASHBOARD_CHANGED),
+            ContextCompat.RECEIVER_NOT_EXPORTED,
+        )
 
         // Back: WebView bisa kembali → goBack, kalau tidak → keluar.
         onBackPressedDispatcher.addCallback(
@@ -200,14 +228,17 @@ open class ChatActivity : ComponentActivity() {
         setContent {
             // Daftar tab ringan sinkron (v1.0.4): nama + warna aksen dari
             // AccountStore — tab langsung tampil dari detik pertama.
+            // v1.0.5: HANYA sesi yang sedang terbuka (onlyOpenSessions).
             // LaunchedEffect sesudahnya memuat daftar lengkap
-            // (token, unread, bitmap avatar) dan mengganti state.
+            // (token, unread, bitmap avatar) dan mengganti state; ikut
+            // dimuat ulang tiap ada sesi buka/tutup (accountsRefreshTick).
+            val accountsTick by accountsRefreshTick
             var accounts by androidx.compose.runtime.remember {
-                androidx.compose.runtime.mutableStateOf(loadLightAccounts(this@ChatActivity))
+                androidx.compose.runtime.mutableStateOf(loadLightAccounts(this@ChatActivity, onlyOpenSessions = true))
             }
-            androidx.compose.runtime.LaunchedEffect(Unit) {
+            androidx.compose.runtime.LaunchedEffect(accountsTick) {
                 accounts = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
-                    loadDashboardAccounts(this@ChatActivity)
+                    loadDashboardAccounts(this@ChatActivity, onlyOpenSessions = true)
                 }
             }
             MuseHubTheme(darkTheme = darkTheme) {
@@ -227,7 +258,28 @@ open class ChatActivity : ComponentActivity() {
                             this@ChatActivity.overridePendingTransition(0, 0)
                         }
                     },
-                    onBackToDashboard = { finish() },
+                    // v1.0.5: tombol Home — intent eksplisit ke Dashboard
+                    // (REORDER_TO_FRONT), BUKAN sekadar finish(), supaya
+                    // selalu mendarat di Dashboard walau sesi dibuka
+                    // dari notifikasi. Activity ini tetap hidup di
+                    // background (sesi tidak ditutup).
+                    onBackToDashboard = {
+                        startActivity(
+                            Intent(this@ChatActivity, MainActivity::class.java).apply {
+                                addFlags(Intent.FLAG_ACTIVITY_REORDER_TO_FRONT)
+                            },
+                        )
+                    },
+                    // v1.0.5: tombol × di tab — akhiri WebView/sesi akun
+                    // itu (hemat RAM). Broadcast penutup yang sudah ada;
+                    // activity target finish → onDestroy menghancurkan
+                    // WebView-nya. TIDAK logout / hapus data: cookie
+                    // sudah di-flush di onPause dan direktori data
+                    // WebView tetap ada, jadi buka lagi dari Dashboard
+                    // memulihkan sesi seperti biasa.
+                    onTabClose = { account ->
+                        SessionProbe.requestCloseSession(this@ChatActivity, account.id)
+                    },
                 )
             }
         }
@@ -240,6 +292,12 @@ open class ChatActivity : ComponentActivity() {
         if (!AccountStore(this).hasAccount(slotId)) {
             finish()
             return
+        }
+        // v1.0.5: pastikan sesi ini ditandai terbuka (mis. bila onCreate
+        // dilewati jalur restore yang tidak biasa).
+        if (!sessionMarkedOpen) {
+            DashboardStore.markSessionOpen(this, slotId)
+            sessionMarkedOpen = true
         }
         resumeStartedAtMs = System.currentTimeMillis()
         DashboardStore.markOpened(this, slotId)
@@ -261,6 +319,14 @@ open class ChatActivity : ComponentActivity() {
     override fun onDestroy() {
         try { unregisterReceiver(closeReceiver) } catch (e: Exception) { /* abaikan */ }
         try { unregisterReceiver(tokenCheckReceiver) } catch (e: Exception) { /* abaikan */ }
+        try { unregisterReceiver(sessionChangeReceiver) } catch (e: Exception) { /* abaikan */ }
+        // v1.0.5: cabut tanda sesi terbuka — tab akun ini hilang dari
+        // bar tab di activity lain. WebView dihancurkan di bawah
+        // (bebas RAM); data sesi (cookie, direktori WebView) tetap ada.
+        if (::slotId.isInitialized && sessionMarkedOpen) {
+            try { DashboardStore.markSessionClosed(this, slotId) } catch (e: Exception) { /* abaikan */ }
+            sessionMarkedOpen = false
+        }
         try { attachedWebView?.destroy() } catch (e: Exception) { /* abaikan */ }
         attachedWebView = null
         super.onDestroy()
