@@ -63,13 +63,29 @@ class MuseReplyStreamer(
     }
 
     /**
+     * Catatan bagaimana streaming selesai (M4, diagnostik):
+     * "message_done → agent.status idle" (selesai via status idle),
+     * "message_done → settle +2 dtk" (selesai via settle), atau
+     * varian akhir-loop bila idle/settle tidak teramati. Null bila
+     * streaming berakhir NeedsApproval / Fallback. Diisi di tiap
+     * jalur return `Ok` di [stream].
+     */
+    var finishNote: String? = null
+        private set
+
+    /**
      * Jalankan streaming sampai selesai / approval / fallback.
      * [ignoredApprovalIds] = id approval yang sudah di-decide
      * (jalur resume) — tidak dilaporkan lagi.
      */
     fun stream(ignoredApprovalIds: Set<String> = emptySet()): NativeOutcome<String> {
         val parser = MuseEventParser(clock, ignoredApprovalIds, approvalLookup, onProgress)
-        drainLines(parser)?.let { return it }
+        drainLines(parser)?.let { outcome ->
+            if (outcome is NativeOutcome.Ok) {
+                finishNote = "message_done → agent.status idle"
+            }
+            return outcome
+        }
 
         val startedAt = clock.nowMillis()
         val hardDeadline = startedAt + HARD_DEADLINE_MS
@@ -87,6 +103,7 @@ class MuseReplyStreamer(
                         return NativeOutcome.NeedsApproval(parser.reply, it)
                     }
                     if (parser.reply.trim().isNotEmpty()) {
+                        finishNote = "message_done → settle +2 dtk"
                         return NativeOutcome.Ok(parser.reply)
                     }
                     parser.clearSettle()
@@ -136,7 +153,12 @@ class MuseReplyStreamer(
                 is StreamEvent.BodyChunk -> channel.pushSubBytes(event.data)
                 is StreamEvent.Reset -> { /* diabaikan, ikut ldjx7 */ }
             }
-            drainLines(parser)?.let { return it }
+            drainLines(parser)?.let { outcome ->
+                if (outcome is NativeOutcome.Ok) {
+                    finishNote = "message_done → agent.status idle"
+                }
+                return outcome
+            }
         }
 
         // Penanganan akhir: approval dulu, lalu teks, lalu fallback.
@@ -144,6 +166,11 @@ class MuseReplyStreamer(
             return NativeOutcome.NeedsApproval(parser.reply, it)
         }
         return if (parser.reply.trim().isNotEmpty()) {
+            finishNote = if (parser.sawMessageDone) {
+                "message_done tiba, selesai di akhir loop (agent.status idle tidak teramati)"
+            } else {
+                "selesai di akhir loop (message_done tidak teramati)"
+            }
             NativeOutcome.Ok(parser.reply)
         } else {
             NativeOutcome.FallbackWebView(

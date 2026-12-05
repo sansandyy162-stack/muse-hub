@@ -11,6 +11,28 @@ interface MuseClock {
     fun nowMillis(): Long
 }
 
+/**
+ * Pengamat sub-langkah `fetchGatewayCreds` untuk diagnostik M4.
+ * Semua durasi dalam milidetik (jam [MuseClock] klien).
+ * Dipakai [NativeDiagnosticRunner] untuk menampilkan vmType mana yang
+ * berhasil + durasi wake/lease/token/notary — M2 sendiri tidak
+ * butuh ini (hasilnya tetap satu [NativeOutcome]).
+ * Default null = tidak ada pengamatan.
+ */
+interface MuseAuthListener {
+    /** Wake selesai — `succeeded` false bila request gagal/timeout. */
+    fun onWake(durationMs: Long, succeeded: Boolean)
+
+    /** Satu percobaan lease-vm selesai — `assigned` true bila `assigned`. */
+    fun onLeaseAttempt(vmType: String, durationMs: Long, assigned: Boolean)
+
+    /** Token selesai — `hasNotary` true bila /token memberi notary. */
+    fun onToken(durationMs: Long, hasNotary: Boolean)
+
+    /** Notary cadangan selesai — `found` true bila notary ditemukan. */
+    fun onNotaryFallback(durationMs: Long, found: Boolean)
+}
+
 /** Jam sistem nyata (produksi). */
 object SystemMuseClock : MuseClock {
     override fun nowMillis(): Long = System.currentTimeMillis()
@@ -67,6 +89,24 @@ class MuseAuthClient(
     // Cache per kunci cookie (satu akun = satu kunci; proses :acc_*
     // sudah terisolasi per akun, jadi map ini praktis berisi satu entri).
     private val cache = mutableMapOf<String, CachedCreds>()
+
+    /**
+     * Pengamat sub-langkah (M4, diagnostik saja). Ditulis/dibersihkan
+     * oleh [NativeDiagnosticRunner] selama satu kali jalan tes,
+     * di thread yang sama — bukan untuk dipakai dari dua thread
+     * sekaligus. Nilai listener tidak pernah berisi secret.
+     */
+    var listener: MuseAuthListener? = null
+
+    /**
+     * Apakah kredensial untuk cookie ini masih ada di cache 240 dtk
+     * (M4: tampilkan "dari cache" vs fetch baru). Tidak menyentuh
+     * jaringan; false bila tidak ada entri / sudah kedaluwarsa.
+     */
+    fun isCredsCached(cookieHeader: String): Boolean {
+        val cached = cache[cacheKey(cookieHeader)] ?: return false
+        return clock.nowMillis() < cached.expiresAtMs
+    }
 
     /** Kunci cache = SHA-256 hex (cookie + "|" + proxyUrl). Proxy kosong di M2. */
     fun cacheKey(cookieHeader: String): String {
@@ -136,25 +176,36 @@ class MuseAuthClient(
 
     private fun fetchGatewayCredsUncached(cookieHeader: String): NativeOutcome<MuseGatewayCreds> {
         // 1. Wake — fire-and-forget: segala hasil (termasuk gagal) diabaikan.
+        val wakeStart = clock.nowMillis()
+        var wakeOk = false
         try {
             post("$MUSE_ORIGIN/api/hatch/vm/wake", cookieHeader, "{\"retry_count\": 0}")
+            wakeOk = true
         } catch (e: IOException) {
             // Diabaikan, ikut ldjx7.
         }
+        listener?.onWake(clock.nowMillis() - wakeStart, wakeOk)
 
         // 2. Lease VM — coba "standard" lalu "hatch_vm".
         var leased: MuseGatewayParsing.LeaseResult? = null
         for (vmType in VM_TYPES) {
+            val leaseStart = clock.nowMillis()
             val resp = try {
                 post("$MUSE_ORIGIN/api/hatch/lease-vm", cookieHeader, "{\"vmType\": \"$vmType\"}")
             } catch (e: IOException) {
+                listener?.onLeaseAttempt(vmType, clock.nowMillis() - leaseStart, false)
                 return NativeOutcome.FallbackWebView("Permintaan lease-vm gagal (jaringan)")
             }
             if (resp.isAuthExpired) {
+                listener?.onLeaseAttempt(vmType, clock.nowMillis() - leaseStart, false)
                 return NativeOutcome.NeedsAuth("Sesi Muse kedaluwarsa (HTTP ${resp.status})")
             }
-            if (!resp.isSuccess) continue
+            if (!resp.isSuccess) {
+                listener?.onLeaseAttempt(vmType, clock.nowMillis() - leaseStart, false)
+                continue
+            }
             val parsed = MuseGatewayParsing.parseLeaseVm(resp.body)
+            listener?.onLeaseAttempt(vmType, clock.nowMillis() - leaseStart, parsed != null)
             if (parsed != null) {
                 leased = parsed
                 break
@@ -164,6 +215,7 @@ class MuseAuthClient(
             ?: return NativeOutcome.FallbackWebView("VM Muse tidak ter-assign — beralih ke WebView")
 
         // 3. Token.
+        val tokenStart = clock.nowMillis()
         val tokResp = try {
             val body = JSONObjectBuilder()
                 .put("vmAddress", gatewayUrl)
@@ -171,18 +223,24 @@ class MuseAuthClient(
                 .build()
             post("$MUSE_ORIGIN/api/hatch/token", cookieHeader, body)
         } catch (e: IOException) {
+            listener?.onToken(clock.nowMillis() - tokenStart, false)
             return NativeOutcome.FallbackWebView("Permintaan token gateway gagal (jaringan)")
         }
         if (tokResp.isAuthExpired) {
+            listener?.onToken(clock.nowMillis() - tokenStart, false)
             return NativeOutcome.NeedsAuth("Sesi Muse kedaluwarsa (HTTP ${tokResp.status})")
         }
         val token = MuseGatewayParsing.parseToken(tokResp.body)
-            ?: return NativeOutcome.FallbackWebView("Token gateway kosong / respons bukan JSON")
+        listener?.onToken(clock.nowMillis() - tokenStart, token?.notaryToken != null)
+        if (token == null) {
+            return NativeOutcome.FallbackWebView("Token gateway kosong / respons bukan JSON")
+        }
 
         // 4. Notary cadangan — hanya bila /token tidak memberikannya.
         //    Kegagalan di sini diabaikan (ldjx7): notary boleh tetap null.
         var notaryToken = token.notaryToken
         if (notaryToken == null) {
+            val notaryStart = clock.nowMillis()
             try {
                 val nrResp = post(
                     "$MUSE_ORIGIN/api/hatch/noise-notary-token",
@@ -191,10 +249,13 @@ class MuseAuthClient(
                 )
                 if (!nrResp.isAuthExpired) {
                     notaryToken = MuseGatewayParsing.parseNotaryToken(nrResp.body)
+                    listener?.onNotaryFallback(clock.nowMillis() - notaryStart, notaryToken != null)
                 } else {
+                    listener?.onNotaryFallback(clock.nowMillis() - notaryStart, false)
                     return NativeOutcome.NeedsAuth("Sesi Muse kedaluwarsa (HTTP ${nrResp.status})")
                 }
             } catch (e: IOException) {
+                listener?.onNotaryFallback(clock.nowMillis() - notaryStart, false)
                 // Diabaikan — notary opsional.
             }
         }

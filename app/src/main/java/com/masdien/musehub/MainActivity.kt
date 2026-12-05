@@ -19,6 +19,7 @@ import androidx.compose.material.icons.filled.DarkMode
 import androidx.compose.material.icons.filled.Folder
 import androidx.compose.material.icons.filled.LightMode
 import androidx.compose.material.icons.filled.Memory
+import androidx.compose.material.icons.filled.Science
 import androidx.compose.material3.DrawerValue
 import androidx.compose.material3.Icon
 import androidx.compose.material3.ModalDrawerSheet
@@ -53,6 +54,7 @@ import com.masdien.musehub.model.Account
 import com.masdien.musehub.ui.chat.ChatActivity
 import com.masdien.musehub.ui.dashboard.DashboardScreen
 import com.masdien.musehub.ui.dashboard.loadDashboardAccounts
+import com.masdien.musehub.ui.diagnostic.NativeDiagnosticScreen
 import com.masdien.musehub.ui.files.FileDownloadScreen
 import com.masdien.musehub.ui.monitor.MonitorScreen
 import com.masdien.musehub.ui.navigation.Routes
@@ -212,6 +214,15 @@ fun MuseHubRoot() {
                             navController.navigate(Routes.MONITOR)
                         },
                     )
+                    NavigationDrawerItem(
+                        label = { Text("Native PoC (diagnostik)") },
+                        selected = false,
+                        icon = { Icon(Icons.Filled.Science, contentDescription = null) },
+                        onClick = {
+                            scope.launch { drawerState.close() }
+                            navController.navigate(Routes.NATIVE_POC)
+                        },
+                    )
                     // v1.0.6: pilihan auto-tidur sesi nganggur.
                     Text(
                         text = "Auto-tidur sesi",
@@ -310,6 +321,17 @@ fun MuseHubRoot() {
                 composable(Routes.MONITOR) {
                     MonitorScreen(
                         onBack = { navController.popBackStack() },
+                    )
+                }
+                composable(Routes.NATIVE_POC) {
+                    NativeDiagnosticScreen(
+                        accounts = accounts,
+                        onBack = { navController.popBackStack() },
+                        onOpenAccount = { account ->
+                            context.startActivity(
+                                ChatActivity.intentFor(context, account.id),
+                            )
+                        },
                     )
                 }
             }
