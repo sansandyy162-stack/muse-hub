@@ -200,8 +200,13 @@ Temuan saat mengerjakan: **tidak ada UI-nya**.
   host-lease==default, semua-gagal, `looksLikeAuthFailure`,
   `describe()` pakai `actualHost`) dan `R4DisplayNameTest`
   (prioritas nama, sesi kedaluwarsa, `slotLabel`).
-- CI: GitHub Actions, run `<run-id>` — `testDebugUnitTest` +
-  `assembleRelease` HIJAU. (Diisi setelah run.)
+- CI: GitHub Actions, run **47551695522** — `testDebugUnitTest` +
+  `assembleRelease` **HIJAU** (job `build` success; kedua step
+  `BUILD SUCCESSFUL`). Catatan: run pertama R4 (47550955079) sempat
+  MERAH karena 2 test lama yang assert urutan M5 belum diperbarui
+  (`MuseNoiseIntegrationTest.connect_retriesSameLeaseGatewayBeforeDefault`,
+  `NativeDiagnosticTest.runner_happyPath_allStepsOk_summaryRedacted`) —
+  keduanya diperbarui ke aturan R4 di commit f2029b1, run kedua hijau.
 
 ## Follow-up (di luar lingkup / file R4)
 
