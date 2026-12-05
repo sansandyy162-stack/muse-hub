@@ -38,6 +38,7 @@ import com.masdien.musehub.core.TokenBridge
 import com.masdien.musehub.core.TokenProvider
 import com.masdien.musehub.core.store.DashboardStore
 import com.masdien.musehub.ui.dashboard.loadDashboardAccounts
+import com.masdien.musehub.ui.dashboard.loadLightAccounts
 import com.masdien.musehub.ui.theme.MuseHubTheme
 
 /**
@@ -197,9 +198,12 @@ open class ChatActivity : ComponentActivity() {
             .getBoolean(KEY_DARK_THEME, true)
 
         setContent {
-            // Daftar akun dibaca di thread latar (file JSON + bitmap).
+            // Daftar tab ringan sinkron (v1.0.4): nama + warna aksen dari
+            // AccountStore — tab langsung tampil dari detik pertama.
+            // LaunchedEffect sesudahnya memuat daftar lengkap
+            // (token, unread, bitmap avatar) dan mengganti state.
             var accounts by androidx.compose.runtime.remember {
-                androidx.compose.runtime.mutableStateOf(emptyList<com.masdien.musehub.model.Account>())
+                androidx.compose.runtime.mutableStateOf(loadLightAccounts(this@ChatActivity))
             }
             androidx.compose.runtime.LaunchedEffect(Unit) {
                 accounts = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
@@ -214,10 +218,13 @@ open class ChatActivity : ComponentActivity() {
                     onSelectAccount = { account ->
                         // Pindah tab: buka activity akun itu (atau bawa
                         // ke depan bila sudah jalan); activity ini tetap
-                        // hidup di background.
+                        // hidup di background. Tanpa animasi transisi
+                        // (v1.0.4): pindah tab terasa seperti ganti tab
+                        // browser, bukan buka halaman baru.
                         val target = AccountRegistry.slotForAccount(account.id)
                         if (target != null) {
                             startActivity(intentFor(this@ChatActivity, target.id))
+                            this@ChatActivity.overridePendingTransition(0, 0)
                         }
                     },
                     onBackToDashboard = { finish() },

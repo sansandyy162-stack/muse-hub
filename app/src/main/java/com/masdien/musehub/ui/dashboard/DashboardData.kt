@@ -74,6 +74,36 @@ private val ACCENT_COLORS = longArrayOf(
 )
 
 /**
+ * Daftar akun RINGAN sinkron untuk render pertama tab bar (v1.0.4).
+ * Hanya baca [AccountStore] (SharedPreferences, parse string murah) —
+ * TIDAK menyentuh file JSON DashboardStore / decode bitmap, jadi aman
+ * dipanggil di thread UI. Nama dari nama tersimpan/manual (tanpa nama
+ * terdeteksi dari sesi), warna aksen dari indeks slot, avatar huruf
+ * awal (bitmap null). Daftar lengkap (token, unread, bitmap avatar)
+ * menyusul lewat [loadDashboardAccounts] dan mengganti state ini.
+ */
+fun loadLightAccounts(context: Context): List<Account> {
+    val store = AccountStore(context)
+    return store.accounts().map { entry ->
+        val slotIndex = AccountRegistry.slots
+            .indexOfFirst { it.id == entry.slotId }.coerceAtLeast(0)
+        Account(
+            id = entry.slotId,
+            displayName = store.displayName(entry.slotId),
+            email = store.getEmail(entry.slotId),
+            // -1 / null = belum terbaca; tab bar tidak menampilkan token.
+            freeTokenPercent = -1,
+            extraTokenUsedPercent = null,
+            extraTokenTotalLabel = "",
+            unreadCount = 0,
+            lastOpenedLabel = "Belum dibuka",
+            accentColor = ACCENT_COLORS[slotIndex % ACCENT_COLORS.size],
+            isLoggedIn = false,
+        )
+    }
+}
+
+/**
  * Label relatif "Terakhir dibuka": "Baru saja" (< 1 menit),
  * "N menit yang lalu", "N jam yang lalu", "Kemarin", "N hari lalu",
  * lalu tanggal singkat. `0` (belum pernah dibuka) → "Belum dibuka".

@@ -30,10 +30,7 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -73,7 +70,13 @@ fun ChatScreen(
     onWebViewCreated: (WebView) -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
-    var activeId by remember(accountId) { mutableStateOf(accountId) }
+    // v1.0.4: activeId SELALU = accountId activity ini. Klik tab TIDAK
+    // boleh mengganti activeId lokal — dulu itu membuat ChatScreen
+    // membangun WebView akun tujuan di dalam proses akun sekarang
+    // (sesi salah) + loadUrl segar, sebelum activity tujuan dibawa ke
+    // depan. Pindah tab kini murni lewat onSelectAccount
+    // (REORDER_TO_FRONT, tanpa animasi).
+    val activeId = accountId
     val activeAccount = accounts.firstOrNull { it.id == activeId }
         ?: accounts.firstOrNull()
     // Satu WebView per akun, dipertahankan selama layar hidup.
@@ -115,7 +118,8 @@ fun ChatScreen(
                 accounts = accounts,
                 activeAccountId = activeId,
                 onTabClick = { account ->
-                    activeId = account.id
+                    // v1.0.4: klik tab HANYA memanggil onSelectAccount —
+                    // jangan sentuh activeId (lihat komentar di atas).
                     onSelectAccount(account)
                 },
             )
