@@ -139,7 +139,9 @@ class MuseNoiseStep5FixTest {
     fun planConnectAttempts_leaseHost_retriesSameLeaseFirst() {
         assertFalse(MuseNoiseClient.isDefaultHost("https://gw1.metaaivm.com"))
         assertFalse(MuseNoiseClient.isDefaultHost("https://gw2.metaaivm.com"))
-        assertFalse(MuseNoiseClient.isDefaultHost("bukan-url"))
+        // Gateway tidak valid → resolver jatuh ke URL default, jadi
+        // dianggap host default (ulangan lease dilewati — benar).
+        assertTrue(MuseNoiseClient.isDefaultHost("bukan-url"))
         assertEquals(
             listOf("lease", "lease-retry", "default"),
             MuseNoiseClient.planConnectAttempts(leaseIsDefaultHost = false),
