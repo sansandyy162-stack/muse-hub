@@ -104,6 +104,13 @@ dependencies {
     implementation("androidx.compose.material:material-icons-extended")
     implementation("androidx.navigation:navigation-compose:2.8.0")
 
+    // M1 (PoC native): BouncyCastle untuk X25519 + HKDF + AES-GCM.
+    // HANYA dipakai modul core/native — tidak ada dependensi ke UI/WebView.
+    implementation("org.bouncycastle:bcprov-jdk18on:1.82")
+
     debugImplementation("androidx.compose.ui:ui-tooling")
     debugImplementation("androidx.compose.ui:ui-test-manifest")
+
+    // M1: unit test Noise (JUnit 4).
+    testImplementation("junit:junit:4.13.2")
 }
