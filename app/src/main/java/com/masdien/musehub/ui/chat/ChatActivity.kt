@@ -157,6 +157,12 @@ open class ChatActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
+        // v1.0.10: catat crash terakhir per proses — dialog crash
+        // v1.0.9 tampil di atas WebView (proses :acc_*), jadi jejak
+        // dari proses akun juga harus tertangkap, bukan hanya proses
+        // utama. Pasang di sini + MainActivity.onCreate.
+        com.masdien.musehub.core.CrashLog.install(this)
+
         // WebView debugging HANYA di build diagnostic — rilis tidak
         // pernah menyalakannya (sesi login bisa diinspeksi via adb).
         if (BuildConfig.DIAGNOSTIC) {

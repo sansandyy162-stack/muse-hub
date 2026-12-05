@@ -52,6 +52,7 @@ import com.masdien.musehub.core.AccountStore
 import com.masdien.musehub.core.AutoSleep
 import com.masdien.musehub.core.RealFileRepository
 import com.masdien.musehub.core.ServerActionTokenProvider
+import com.masdien.musehub.core.CrashLog
 import com.masdien.musehub.core.relay.RelayRoomManager
 import com.masdien.musehub.core.store.DashboardStore
 import com.masdien.musehub.model.Account
@@ -82,6 +83,9 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        // v1.0.10: catat crash terakhir (tindak lanjut crash live saat
+        // buat relay) — jejak diredaksi, dibaca dari RoomListScreen.
+        CrashLog.install(this)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             if (ContextCompat.checkSelfPermission(
                     this,
@@ -403,7 +407,11 @@ private fun rememberRooms(): List<com.masdien.musehub.core.relay.RelayRoom.Room>
     }
     LaunchedEffect(Unit) {
         rooms = withContext(Dispatchers.IO) {
-            RelayRoomManager.forContext(context).listRooms()
+            // v1.0.10: guard — daftar room tidak boleh mematikan layar
+            // bila store gagal dibaca (dulu tanpa try/catch; kandidat
+            // crash saat buat relay).
+            runCatching { RelayRoomManager.forContext(context).listRooms() }
+                .getOrDefault(emptyList())
         }
     }
     return rooms

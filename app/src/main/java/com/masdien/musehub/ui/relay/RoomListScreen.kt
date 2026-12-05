@@ -1,5 +1,6 @@
 package com.masdien.musehub.ui.relay
 
+import android.widget.Toast
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -11,10 +12,13 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.ArrowBack
 import androidx.compose.material.icons.filled.Groups
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -25,17 +29,32 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import com.masdien.musehub.core.CrashLog
 import com.masdien.musehub.core.relay.RelayRoom
 import com.masdien.musehub.ui.theme.MuseHubColors
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 /**
  * Daftar room relay (R3 — v1.0.9).
@@ -54,6 +73,16 @@ fun RoomListScreen(
     onBack: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    val clipboard = LocalClipboardManager.current
+    // v1.0.10: jejak crash terakhir (diagnostik tindak lanjut crash
+    // live saat buat relay) — dibaca sekali saat layar dibuka.
+    var crashLog by remember { mutableStateOf<String?>(null) }
+    var showCrashDialog by remember { mutableStateOf(false) }
+    LaunchedEffect(Unit) {
+        crashLog = withContext(Dispatchers.IO) { CrashLog.readLastCrash(context) }
+    }
     Scaffold(
         modifier = modifier,
         topBar = {
@@ -77,11 +106,37 @@ fun RoomListScreen(
             )
         },
     ) { padding ->
-        if (rooms.isEmpty()) {
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(padding),
+        ) {
+            // v1.0.10: penanda crash terakhir. Ketuk untuk melihat
+            // ringkasan yang sudah diredaksi (tanpa token/cookie),
+            // menyalinnya untuk dikirim, atau menghapusnya.
+            if (crashLog != null) {
+                Card(
+                    onClick = { showCrashDialog = true },
+                    colors = CardDefaults.cardColors(
+                        containerColor = MaterialTheme.colorScheme.errorContainer,
+                    ),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp, vertical = 8.dp),
+                ) {
+                    Text(
+                        text = "Aplikasi sempat crash — ketuk untuk melihat ringkasan " +
+                            "(sudah diredaksi, tanpa token/cookie).",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onErrorContainer,
+                        modifier = Modifier.padding(16.dp),
+                    )
+                }
+            }
+            if (rooms.isEmpty()) {
             Column(
                 modifier = Modifier
                     .fillMaxSize()
-                    .padding(padding)
                     .padding(horizontal = 32.dp),
                 horizontalAlignment = Alignment.CenterHorizontally,
                 verticalArrangement = Arrangement.Center,
@@ -111,7 +166,6 @@ fun RoomListScreen(
             LazyColumn(
                 modifier = Modifier
                     .fillMaxSize()
-                    .padding(padding)
                     .padding(horizontal = 16.dp, vertical = 12.dp),
                 verticalArrangement = Arrangement.spacedBy(12.dp),
             ) {
@@ -119,6 +173,25 @@ fun RoomListScreen(
                     RoomListItem(room = room, onClick = { onOpenRoom(room.id) })
                 }
             }
+        }
+        }
+
+        if (showCrashDialog && crashLog != null) {
+            CrashLogDialog(
+                crashLog = crashLog!!,
+                onCopy = {
+                    clipboard.setText(AnnotatedString(crashLog!!))
+                    Toast.makeText(context, "Ringkasan crash disalin.", Toast.LENGTH_SHORT).show()
+                },
+                onClear = {
+                    scope.launch {
+                        withContext(Dispatchers.IO) { CrashLog.clear(context) }
+                        crashLog = null
+                        showCrashDialog = false
+                    }
+                },
+                onDismiss = { showCrashDialog = false },
+            )
         }
     }
 }
@@ -194,4 +267,44 @@ private fun RoomListItem(
             }
         }
     }
+}
+
+/**
+ * Dialog ringkasan crash terakhir (v1.0.10 — diagnostik tindak lanjut
+ * crash live saat buat relay): teks jejak yang sudah diredaksi
+ * (tanpa token/cookie) + tombol salin / hapus / tutup.
+ */
+@Composable
+private fun CrashLogDialog(
+    crashLog: String,
+    onCopy: () -> Unit,
+    onClear: () -> Unit,
+    onDismiss: () -> Unit,
+) {
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("Ringkasan crash terakhir") },
+        text = {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .verticalScroll(rememberScrollState()),
+            ) {
+                Text(
+                    text = crashLog,
+                    style = MaterialTheme.typography.bodySmall,
+                    fontFamily = FontFamily.Monospace,
+                )
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = onCopy) { Text("Salin") }
+        },
+        dismissButton = {
+            Row {
+                TextButton(onClick = onClear) { Text("Hapus") }
+                TextButton(onClick = onDismiss) { Text("Tutup") }
+            }
+        },
+    )
 }

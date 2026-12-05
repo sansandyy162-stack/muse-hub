@@ -2,6 +2,7 @@ package com.masdien.musehub.ui.relay
 
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -149,7 +150,14 @@ fun RoomChatScreen(
     // Poll store tiap 2 detik — transkrip ditulis R2 tiap giliran selesai.
     LaunchedEffect(roomId) {
         while (true) {
-            refresh()
+            // v1.0.10: guard — refresh polling TIDAK BOLEH mematikan
+            // aplikasi. Dulu tanpa try/catch: satu throw di refresh()
+            // (I/O file lintas proses, getRunningServices, dsb.) =
+            // crash langsung. Ini kandidat TERKUAT crash live saat buat
+            // relay (polling mulai tepat setelah room dibuat + chat room
+            // dibuka). Iterasi yang gagal hanya dilewati; polling jalan
+            // lagi 2 detik kemudian.
+            runCatching { refresh() }
             delay(2_000)
         }
     }
@@ -167,7 +175,9 @@ fun RoomChatScreen(
     val listState = rememberLazyListState()
     val transcriptSize = currentRoom?.transcript?.size ?: 0
     LaunchedEffect(transcriptSize) {
-        if (transcriptSize > 0) listState.scrollToItem(transcriptSize - 1)
+        // v1.0.10: guard — scroll tidak boleh crash bila indeks
+        // berubah di tengah jalan (race refresh polling 2 detik).
+        if (transcriptSize > 0) runCatching { listState.scrollToItem(transcriptSize - 1) }
     }
 
     Scaffold(
@@ -207,19 +217,23 @@ fun RoomChatScreen(
                             isWarning = true,
                             onAction = {
                                 scope.launch {
-                                    withContext(Dispatchers.IO) {
-                                        manager.setRoundStatus(
-                                            roomId, RelayRoom.RoundStatus.IDLE,
-                                        )
-                                        manager.appendMessage(
-                                            roomId, RelayRoom.SENDER_ADMIN,
-                                            "[Sistem] Status round di-reset manual — " +
-                                                "service relay tidak berjalan saat dicek, " +
-                                                "jadi round yang terpotong tidak bisa " +
-                                                "dilanjutkan. Mulai round baru bila perlu.",
-                                        )
+                                    runCatching {
+                                        withContext(Dispatchers.IO) {
+                                            manager.setRoundStatus(
+                                                roomId, RelayRoom.RoundStatus.IDLE,
+                                            )
+                                            manager.appendMessage(
+                                                roomId, RelayRoom.SENDER_ADMIN,
+                                                "[Sistem] Status round di-reset manual — " +
+                                                    "service relay tidak berjalan saat dicek, " +
+                                                    "jadi round yang terpotong tidak bisa " +
+                                                    "dilanjutkan. Mulai round baru bila perlu.",
+                                            )
+                                        }
+                                    }.onFailure {
+                                        notice = "Gagal me-reset status round."
                                     }
-                                    refresh()
+                                    runCatching { refresh() }
                                 }
                             },
                         )
@@ -276,17 +290,21 @@ fun RoomChatScreen(
                                 onClick = {
                                     showPlusMenu = false
                                     scope.launch {
-                                        withContext(Dispatchers.IO) {
-                                            manager.setRoundStatus(
-                                                roomId, RelayRoom.RoundStatus.IDLE,
-                                            )
-                                            manager.appendMessage(
-                                                roomId, RelayRoom.SENDER_ADMIN,
-                                                "[Sistem] Status round di-reset manual — " +
-                                                    "service relay tidak berjalan saat dicek.",
-                                            )
+                                        runCatching {
+                                            withContext(Dispatchers.IO) {
+                                                manager.setRoundStatus(
+                                                    roomId, RelayRoom.RoundStatus.IDLE,
+                                                )
+                                                manager.appendMessage(
+                                                    roomId, RelayRoom.SENDER_ADMIN,
+                                                    "[Sistem] Status round di-reset manual — " +
+                                                        "service relay tidak berjalan saat dicek.",
+                                                )
+                                            }
+                                        }.onFailure {
+                                            notice = "Gagal me-reset status round."
                                         }
-                                        refresh()
+                                        runCatching { refresh() }
                                     }
                                 },
                             )
@@ -361,19 +379,24 @@ fun RoomChatScreen(
                     val leaderName = names[newLeader]
                         ?: RelayRoom.Display.DETECTING_LABEL
                     scope.launch {
-                        withContext(Dispatchers.IO) {
-                            // Ganti leader via API memori R1b — memori
-                            // di-key by roomId, jadi tidak ikut pindah /
-                            // hilang; pergantian juga tercatat di audit
-                            // log memori (LEADER_CHANGED).
-                            manager.setLeader(roomId, newLeader)
-                            manager.appendMessage(
-                                roomId, RelayRoom.SENDER_ADMIN,
-                                "[Sistem] Leader room diganti ke $leaderName. " +
-                                    "Memori room tetap tersimpan di aplikasi.",
-                            )
+                        // v1.0.10: guard — ganti leader tidak boleh crash.
+                        runCatching {
+                            withContext(Dispatchers.IO) {
+                                // Ganti leader via API memori R1b — memori
+                                // di-key by roomId, jadi tidak ikut pindah /
+                                // hilang; pergantian juga tercatat di audit
+                                // log memori (LEADER_CHANGED).
+                                manager.setLeader(roomId, newLeader)
+                                manager.appendMessage(
+                                    roomId, RelayRoom.SENDER_ADMIN,
+                                    "[Sistem] Leader room diganti ke $leaderName. " +
+                                        "Memori room tetap tersimpan di aplikasi.",
+                                )
+                            }
+                        }.onFailure {
+                            notice = "Gagal mengganti leader."
                         }
-                        refresh()
+                        runCatching { refresh() }
                     }
                 },
                 onDismiss = { showDetail = false },
@@ -752,7 +775,18 @@ private fun RoomDetailDialog(
                 )
                 room.members.forEach { member ->
                     val isLeader = member.slotId == leaderSlotId
-                    Row(verticalAlignment = Alignment.CenterVertically) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        // BUG LIVE v1.0.9 (6 Des 2026 05:40 WIB): baris
+                        // anggota hanya bisa diganti lewat RadioButton.
+                        // Seluruh baris kini bisa diketuk untuk ganti
+                        // leader (ketuk langsung pada RadioButton hanya
+                        // memicu RadioButton-nya). Baris ini TIDAK PERNAH
+                        // membuka ChatActivity/WebView.
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable { onLeaderChange(member.slotId) },
+                    ) {
                         RadioButton(
                             selected = isLeader,
                             onClick = { onLeaderChange(member.slotId) },

@@ -105,17 +105,27 @@ fun CreateRoomScreen(
     }
 
     LaunchedEffect(Unit) {
-        eligible = withContext(Dispatchers.IO) {
-            val store = AccountStore(context)
-            store.accounts()
-                .filter { DashboardStore.getStats(context, it.slotId).loggedIn }
-                .map { entry ->
-                    EligibleAccount(
-                        slotId = entry.slotId,
-                        displayName = manager.displayNameFor(entry.slotId),
-                    )
-                }
+        // v1.0.10: guard — muat akun tidak boleh mematikan layar bila
+        // store gagal dibaca (dulu tanpa try/catch; kandidat crash
+        // saat buat relay). Gagal = daftar kosong + pesan error.
+        val loaded = runCatching {
+            withContext(Dispatchers.IO) {
+                val store = AccountStore(context)
+                store.accounts()
+                    .filter { DashboardStore.getStats(context, it.slotId).loggedIn }
+                    .map { entry ->
+                        EligibleAccount(
+                            slotId = entry.slotId,
+                            displayName = manager.displayNameFor(entry.slotId),
+                        )
+                    }
+            }
         }
+        loaded.onSuccess { eligible = it }
+            .onFailure {
+                eligible = emptyList()
+                error = "Gagal memuat daftar akun — coba tutup lalu buka lagi layar ini."
+            }
         loading = false
     }
 
@@ -318,6 +328,16 @@ private fun CreateRoomForm(
         items(eligible, key = { it.slotId }) { account ->
             val checked = account.slotId in selected
             Card(
+                // BUG LIVE v1.0.9 (6 Des 2026 05:40 WIB): ketuk nama /
+                // baris akun TIDAK memilih apa-apa — satu-satunya toggle
+                // adalah Checkbox. Seluruh baris kini memilih (ketuk
+                // nama/baris = toggle, sama seperti checkbox). Ketuk
+                // LANGSUNG pada Checkbox hanya memicu Checkbox-nya
+                // (inner clickable menang di Compose) — tidak ada
+                // double-toggle. Ketuk pada kolom peran (TextField)
+                // fokus mengetik, tidak ikut toggle. Baris ini TIDAK
+                // PERNAH membuka ChatActivity/WebView.
+                onClick = { onToggleMember(account.slotId) },
                 colors = CardDefaults.cardColors(
                     containerColor = MaterialTheme.colorScheme.surface,
                 ),
@@ -384,6 +404,12 @@ private fun CreateRoomForm(
                 key = { it.slotId },
             ) { account ->
                 Card(
+                    // Sama seperti kartu anggota di atas (BUG LIVE
+                    // v1.0.9): seluruh baris memilih leader — ketuk
+                    // nama/baris = pilih, sama seperti RadioButton.
+                    // Ketuk langsung pada RadioButton hanya memicu
+                    // RadioButton-nya (inner clickable menang).
+                    onClick = { onLeaderChange(account.slotId) },
                     colors = CardDefaults.cardColors(
                         containerColor = MaterialTheme.colorScheme.surface,
                     ),
