@@ -1,0 +1,57 @@
+package com.masdien.musehub.model
+
+/**
+ * Satu akun Muse yang dikelola Muse Hub.
+ *
+ * Keputusan user (5 Des 2026, dikunci):
+ * - Token free ditampilkan sebagai SISA dalam % (mis. 30% = sisa 30%).
+ * - Token tambahan ditampilkan sebagai JUMLAH PEMAKAIAN dari total
+ *   token tambahan (mis. terpakai 1% dari total 29B).
+ */
+data class Account(
+    val id: String,
+    /** Nama tampilan akun (diambil otomatis dari judul tab Muse di tahap 2). */
+    val displayName: String,
+    val email: String,
+    /** Sisa token free, 0..100 (%). */
+    val freeTokenPercent: Int,
+    /** Pemakaian token tambahan, 0..100 (% dari total token tambahan). */
+    val extraTokenUsedPercent: Int,
+    /** Total token tambahan, mis. "29B". Ditampilkan apa adanya. */
+    val extraTokenTotalLabel: String,
+    /** Jumlah pesan belum dibaca; 0 = tidak ada badge. */
+    val unreadCount: Int,
+    /** Label "Terakhir dibuka" yang sudah diformat, mis. "2 jam yang lalu". */
+    val lastOpenedLabel: String,
+    /** Warna aksen kartu (ARGB). Dipakai untuk ring avatar + aksen. */
+    val accentColor: Long,
+    /** Apakah akun ini sedang login (false = "Perlu login"). */
+    val isLoggedIn: Boolean = true,
+    /** Foto karakter/avatar. Tahap 1: inisial huruf; tahap 2: foto dari halaman Muse. */
+    val avatarInitial: String = displayName.firstOrNull()?.toString() ?: "?",
+    /** Bitmap foto avatar (cache AvatarStore) — null = fallback huruf awal. */
+    val avatarBitmap: androidx.compose.ui.graphics.ImageBitmap? = null,
+)
+
+/** Kategori file di menu File Download (sesuai referensi user). */
+enum class FileCategory { PHOTO, VIDEO, OTHER }
+
+data class FileCategoryStat(
+    val category: FileCategory,
+    val fileCount: Int,
+    /** Total ukuran yang sudah diformat, mis. "2,1 GB". */
+    val totalSizeLabel: String,
+)
+
+/** Satu file hasil download dari akun-akun Muse. */
+data class DownloadedFile(
+    val id: String,
+    val name: String,
+    val category: FileCategory,
+    /** Ukuran yang sudah diformat, mis. "4,2 MB". */
+    val sizeLabel: String,
+    /** Status download — tahap 1 selalu "Selesai" (sesuai referensi). */
+    val statusLabel: String = "Selesai",
+    /** Tanggal yang sudah diformat, mis. "Kemarin" / "2 hari lalu". */
+    val dateLabel: String,
+)

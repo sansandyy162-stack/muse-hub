@@ -1,0 +1,114 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:tools="http://schemas.android.com/tools">
+
+    <uses-permission android:name="android.permission.INTERNET" />
+    <!-- Tahap 2 (FileRepository): baca folder Downloads. -->
+    <uses-permission android:name="android.permission.READ_EXTERNAL_STORAGE"
+        android:maxSdkVersion="32" />
+    <uses-permission android:name="android.permission.READ_MEDIA_IMAGES" />
+    <uses-permission android:name="android.permission.READ_MEDIA_VIDEO" />
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <!-- Download ke folder publik di Android 9 (API 28, minSdk aplikasi).
+         Android 10+ tidak butuh izin ini (audit §5.3). -->
+    <uses-permission android:name="android.permission.WRITE_EXTERNAL_STORAGE"
+        android:maxSdkVersion="28" />
+
+    <application
+        android:name=".MuseHubApp"
+        android:allowBackup="false"
+        android:icon="@mipmap/ic_launcher"
+        android:label="@string/app_name"
+        android:roundIcon="@mipmap/ic_launcher_round"
+        android:supportsRtl="true"
+        android:theme="@style/Theme.MuseHub"
+        tools:targetApi="34">
+
+        <!--
+          ARSITEKTUR ISOLASI SESI (audit §4.1):
+          1 akun = 1 proses + 1 WebView data dir. Satu ChatActivity
+          per akun, masing-masing di prosesnya sendiri (:acc_*).
+          WAJIB beda class, bukan activity-alias — MainActivity memakai
+          FLAG_ACTIVITY_REORDER_TO_FRONT, dan Android mencocokkan
+          activity yang sudah jalan lewat "real activity" (class
+          target), bukan alias.
+          configChanges supaya rotasi tidak me-restart WebView.
+          Proses utama (MainActivity) TIDAK PERNAH membuat WebView.
+        -->
+        <activity
+            android:name=".MainActivity"
+            android:exported="true"
+            android:configChanges="orientation|screenSize|keyboardHidden"
+            android:windowSoftInputMode="adjustResize">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+
+        <activity
+            android:name=".ui.chat.ChatDhyActivity"
+            android:configChanges="orientation|screenSize|keyboardHidden"
+            android:exported="false"
+            android:process=":acc_dhy" />
+        <activity
+            android:name=".ui.chat.ChatElioActivity"
+            android:configChanges="orientation|screenSize|keyboardHidden"
+            android:exported="false"
+            android:process=":acc_elio" />
+        <activity
+            android:name=".ui.chat.ChatMyonActivity"
+            android:configChanges="orientation|screenSize|keyboardHidden"
+            android:exported="false"
+            android:process=":acc_myon" />
+        <activity
+            android:name=".ui.chat.ChatAcc04Activity"
+            android:configChanges="orientation|screenSize|keyboardHidden"
+            android:exported="false"
+            android:process=":acc_04" />
+        <activity
+            android:name=".ui.chat.ChatAcc05Activity"
+            android:configChanges="orientation|screenSize|keyboardHidden"
+            android:exported="false"
+            android:process=":acc_05" />
+        <activity
+            android:name=".ui.chat.ChatAcc06Activity"
+            android:configChanges="orientation|screenSize|keyboardHidden"
+            android:exported="false"
+            android:process=":acc_06" />
+        <activity
+            android:name=".ui.chat.ChatAcc07Activity"
+            android:configChanges="orientation|screenSize|keyboardHidden"
+            android:exported="false"
+            android:process=":acc_07" />
+        <activity
+            android:name=".ui.chat.ChatAcc08Activity"
+            android:configChanges="orientation|screenSize|keyboardHidden"
+            android:exported="false"
+            android:process=":acc_08" />
+        <activity
+            android:name=".ui.chat.ChatAcc09Activity"
+            android:configChanges="orientation|screenSize|keyboardHidden"
+            android:exported="false"
+            android:process=":acc_09" />
+        <activity
+            android:name=".ui.chat.ChatAcc10Activity"
+            android:configChanges="orientation|screenSize|keyboardHidden"
+            android:exported="false"
+            android:process=":acc_10" />
+
+        <!-- FileProvider untuk membuka/membagikan file download.
+             CATATAN: file res/xml/file_paths.xml dibuat pekerja lain;
+             referensi @xml/file_paths di bawah ditulis apa adanya. -->
+        <provider
+            android:name="androidx.core.content.FileProvider"
+            android:authorities="com.masdien.musehub.fileprovider"
+            android:exported="false"
+            android:grantUriPermissions="true">
+            <meta-data
+                android:name="android.support.FILE_PROVIDER_PATHS"
+                android:resource="@xml/file_paths" />
+        </provider>
+    </application>
+
+</manifest>

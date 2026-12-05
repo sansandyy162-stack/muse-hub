@@ -1,0 +1,362 @@
+package com.masdien.musehub.ui.chat
+
+import android.annotation.SuppressLint
+import android.app.Activity
+import android.content.BroadcastReceiver
+import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
+import android.net.Uri
+import android.os.Bundle
+import android.webkit.CookieManager
+import android.webkit.FileChooserParams
+import android.webkit.ValueCallback
+import android.webkit.WebChromeClient
+import android.webkit.WebView
+import android.webkit.WebViewClient
+import androidx.activity.ComponentActivity
+import androidx.activity.compose.setContent
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.core.content.ContextCompat
+import androidx.lifecycle.Lifecycle
+import com.masdien.musehub.BuildConfig
+import com.masdien.musehub.core.AccountRegistry
+import com.masdien.musehub.core.AccountStore
+import com.masdien.musehub.core.BadgeHelper
+import com.masdien.musehub.core.DownloadBridge
+import com.masdien.musehub.core.DownloadJs
+import com.masdien.musehub.core.FilePermissionHelper
+import com.masdien.musehub.core.MuseAccountBridge
+import com.masdien.musehub.core.NotifyBridge
+import com.masdien.musehub.core.NotifyJs
+import com.masdien.musehub.core.SessionProbe
+import com.masdien.musehub.core.TokenBridge
+import com.masdien.musehub.core.TokenProvider
+import com.masdien.musehub.core.store.DashboardStore
+import com.masdien.musehub.ui.dashboard.loadDashboardAccounts
+import com.masdien.musehub.ui.theme.MuseHubTheme
+
+/**
+ * Activity chat per akun — SATU activity = SATU akun = SATU proses
+ * `:acc_*` (audit §4.1, §4.5, §7.4). WebView di dalam [ChatScreen]
+ * berjalan di proses ini, jadi suffix data dir (`acc_<id>`, dipasang
+ * di [com.masdien.musehub.MuseHubApp.onCreate]) sudah aktif sebelum
+ * WebView pertama dibuat.
+ *
+ * Integrasi v1 (selesai): [TokenBridge], [NotifyBridge],
+ * [DownloadBridge], [MuseAccountBridge] terpasang dengan API final
+ * masing-masing pekerja; [ChatScreen] memanggil [configureChatWebView]
+ * langsung dari factory WebView-nya (tanpa jembatan retry).
+ *
+ * LARANGAN: tidak ada kode relay apa pun di file ini (RelayLogic,
+ * RELAY_JS, RelayBridge, controller relay) — relay v1 TIDAK ada.
+ */
+open class ChatActivity : ComponentActivity() {
+
+    companion object {
+        /** Extra intent: id slot akun, mis. "acc_dhy". */
+        const val EXTRA_SLOT_ID = "slotId"
+
+        /** Intent ke activity akun [slotId] (bawa ke depan bila sudah jalan). */
+        fun intentFor(context: Context, slotId: String): Intent {
+            val slot = AccountRegistry.slotById(slotId)
+                ?: AccountRegistry.slotForAccount(slotId)
+            val activityClass = slot?.activity ?: ChatDhyActivity::class.java
+            return Intent(context, activityClass).apply {
+                putExtra(EXTRA_SLOT_ID, slot?.id ?: slotId)
+                addFlags(Intent.FLAG_ACTIVITY_REORDER_TO_FRONT)
+            }
+        }
+
+        /**
+         * Enter = baris baru (audit §7.4, ENTER_NEWLINE_JS v0.14):
+         * listener `keydown` capture-phase; hanya Enter tanpa modifier
+         * di `textarea`/`contentEditable`; hanya event ASLI keyboard
+         * (`e.isTrusted`) — event sintetis JANGAN dicegat, harus sampai
+         * ke handler kirim muse.ai. Sisipkan via
+         * `document.execCommand('insertText', false, '\n')`, fallback
+         * `setRangeText` + dispatch event `input` (bubbles).
+         */
+        const val ENTER_NEWLINE_JS = """(function(){if(window.__museEnterNewline)return;window.__museEnterNewline=true;document.addEventListener('keydown',function(e){if(e.key!=='Enter'||e.shiftKey||e.ctrlKey||e.altKey||e.metaKey)return;if(!e.isTrusted)return;var t=e.target;if(!t)return;var editable=t.tagName==='TEXTAREA'||t.isContentEditable;if(!editable)return;e.preventDefault();e.stopPropagation();try{if(document.execCommand('insertText',false,'\n'))return;}catch(err){}try{if(typeof t.setRangeText==='function'){var s=t.selectionStart,en=t.selectionEnd;t.setRangeText('\n',s,en,'end');t.dispatchEvent(new Event('input',{bubbles:true}));}}catch(err2){}},true);})();"""
+    }
+
+    protected lateinit var slotId: String
+        private set
+
+    private var attachedWebView: WebView? = null
+    private var resumeStartedAtMs: Long = 0L
+
+    // Bridge — dibuat sekali, inject diulang tiap halaman.
+    private var tokenBridge: TokenBridge? = null
+    private var notifyBridge: NotifyBridge? = null
+    private var downloadBridge: DownloadBridge? = null
+    private var accountBridge: MuseAccountBridge? = null
+
+    private val closeReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            if (intent?.action != SessionProbe.ACTION_CLOSE_SESSION) return
+            val closeAll = intent.getBooleanExtra(SessionProbe.EXTRA_CLOSE_ALL, false)
+            val target = intent.getStringExtra(SessionProbe.EXTRA_SLOT_ID)
+            if (closeAll || target == slotId) finish()
+        }
+    }
+
+    /** Dashboard meminta cek token (TokenProvider.refreshAll). */
+    private val tokenCheckReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            if (intent?.action != TokenProvider.ACTION_REQUEST_TOKEN_CHECK) return
+            val target = intent.getStringExtra("slotId")
+            if (target == null || target == slotId) tokenBridge?.requestTokenCheck()
+        }
+    }
+
+    /** Pemilih file WebView (tombol + attach di chat, audit §7.4). */
+    private var fileChooserCallback: ValueCallback<Array<Uri>>? = null
+    private val fileChooserLauncher =
+        registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
+            val uris = if (result.resultCode == Activity.RESULT_OK) {
+                FileChooserParams.parseResult(result.resultCode, result.data)
+            } else {
+                null
+            }
+            fileChooserCallback?.onReceiveValue(uris)
+            fileChooserCallback = null
+        }
+
+    @SuppressLint("SetJavaScriptEnabled")
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+
+        // WebView debugging HANYA di build diagnostic — rilis tidak
+        // pernah menyalakannya (sesi login bisa diinspeksi via adb).
+        if (BuildConfig.DIAGNOSTIC) {
+            WebView.setWebContentsDebuggingEnabled(true)
+        }
+
+        val requested = intent.getStringExtra(EXTRA_SLOT_ID).orEmpty()
+        val slot = AccountRegistry.slotById(requested)
+            ?: AccountRegistry.slotForAccount(requested)
+        if (slot == null) {
+            // Slot tidak dikenal — tidak ada sesi yang bisa dibuka.
+            finish()
+            return
+        }
+        slotId = slot.id
+
+        tokenBridge = TokenBridge(this, slotId) { /* token baru: dashboard baca via DashboardStore */ }
+        notifyBridge = NotifyBridge(
+            this,
+            slotId,
+            isForeground = { lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED) },
+        ) { /* balasan selesai saat foreground: tidak ada aksi UI tambahan */ }
+        downloadBridge = DownloadBridge(
+            this,
+            onDownloaded = { /* daftar file di-refresh saat File Download dibuka */ },
+            onError = { /* toast sudah ditampilkan bridge */ },
+        )
+        accountBridge = MuseAccountBridge(this, slotId)
+
+        ContextCompat.registerReceiver(
+            this,
+            closeReceiver,
+            IntentFilter(SessionProbe.ACTION_CLOSE_SESSION),
+            ContextCompat.RECEIVER_NOT_EXPORTED,
+        )
+        ContextCompat.registerReceiver(
+            this,
+            tokenCheckReceiver,
+            IntentFilter(TokenProvider.ACTION_REQUEST_TOKEN_CHECK),
+            ContextCompat.RECEIVER_NOT_EXPORTED,
+        )
+
+        // Back: WebView bisa kembali → goBack, kalau tidak → keluar.
+        onBackPressedDispatcher.addCallback(this) {
+            val webView = attachedWebView
+            if (webView?.canGoBack() == true) {
+                webView.goBack()
+            } else {
+                isEnabled = false
+                onBackPressedDispatcher.onBackPressed()
+            }
+        }
+
+        val darkTheme = getSharedPreferences(THEME_PREFS, Context.MODE_PRIVATE)
+            .getBoolean(KEY_DARK_THEME, true)
+
+        setContent {
+            // Daftar akun dibaca di thread latar (file JSON + bitmap).
+            var accounts by androidx.compose.runtime.remember {
+                androidx.compose.runtime.mutableStateOf(emptyList<com.masdien.musehub.model.Account>())
+            }
+            androidx.compose.runtime.LaunchedEffect(Unit) {
+                accounts = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                    loadDashboardAccounts(this@ChatActivity)
+                }
+            }
+            MuseHubTheme(darkTheme = darkTheme) {
+                ChatScreen(
+                    accountId = slotId,
+                    accounts = accounts,
+                    onWebViewCreated = { webView -> configureChatWebView(webView) },
+                    onSelectAccount = { account ->
+                        // Pindah tab: buka activity akun itu (atau bawa
+                        // ke depan bila sudah jalan); activity ini tetap
+                        // hidup di background.
+                        val target = AccountRegistry.slotForAccount(account.id)
+                        if (target != null) {
+                            startActivity(intentFor(this@ChatActivity, target.id))
+                        }
+                    },
+                    onBackToDashboard = { finish() },
+                )
+            }
+        }
+    }
+
+    override fun onResume() {
+        super.onResume()
+        // Guard akun sudah dihapus (dari dashboard selagi sesi kebuka
+        // di belakang) → tutup sesi ini.
+        if (!AccountStore(this).hasAccount(slotId)) {
+            finish()
+            return
+        }
+        resumeStartedAtMs = System.currentTimeMillis()
+        DashboardStore.markOpened(this, slotId)
+        BadgeHelper.syncBadge(this)
+    }
+
+    override fun onPause() {
+        super.onPause()
+        if (resumeStartedAtMs > 0L) {
+            val seconds = (System.currentTimeMillis() - resumeStartedAtMs) / 1000
+            if (seconds > 0) DashboardStore.addSessionSeconds(this, slotId, seconds)
+            resumeStartedAtMs = 0L
+        }
+        // Flush cookie ke disk setiap kali sesi ditinggalkan, supaya
+        // login tidak hilang kalau proses dimatikan Android.
+        try { CookieManager.getInstance().flush() } catch (e: Exception) { /* abaikan */ }
+    }
+
+    override fun onDestroy() {
+        try { unregisterReceiver(closeReceiver) } catch (e: Exception) { /* abaikan */ }
+        try { unregisterReceiver(tokenCheckReceiver) } catch (e: Exception) { /* abaikan */ }
+        try { attachedWebView?.destroy() } catch (e: Exception) { /* abaikan */ }
+        attachedWebView = null
+        super.onDestroy()
+    }
+
+    override fun onRequestPermissionsResult(
+        requestCode: Int,
+        permissions: Array<out String>,
+        grantResults: IntArray,
+    ) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        // Teruskan ke bridge download (download http(s) tertunda API ≤ 28)
+        // dan ke helper izin file (scan Downloads).
+        if (downloadBridge?.onRequestPermissionsResult(requestCode, grantResults) == true) return
+        FilePermissionHelper.onRequestPermissionsResult(requestCode, permissions, grantResults)
+    }
+
+    // ------------------------------------------------------------------
+    // WebView: setting + inject (urutan audit §7.4)
+    // ------------------------------------------------------------------
+
+    /**
+     * Pasang setting + client + bridge ke WebView akun ini.
+     * Dipanggil LANGSUNG dari factory WebView [ChatScreen] (hook
+     * `onWebViewCreated`), sebelum `loadUrl` — jadi tidak ada race
+     * timing seperti jembatan pencarian-view sebelumnya.
+     */
+    @SuppressLint("SetJavaScriptEnabled")
+    fun configureChatWebView(webView: WebView) {
+        if (attachedWebView === webView) return
+        attachedWebView = webView
+        webView.settings.apply {
+            javaScriptEnabled = true
+            domStorageEnabled = true
+            databaseEnabled = true
+        }
+        webView.webViewClient = ChatWebViewClient()
+        webView.webChromeClient = ChatWebChromeClient()
+        injectBridges(webView)
+    }
+
+    /**
+     * Urutan inject di `onPageFinished` (audit §7.4, tanpa RELAY_JS):
+     * ENTER_NEWLINE_JS → token → notify → download → identitas.
+     * Dipanggil juga langsung sesudah [configureChatWebView] supaya
+     * halaman yang sudah ter-load sebelum attach tetap ter-inject.
+     *
+     * Catatan: `TokenBridge.inject` mendaftarkan interface + mengevaluasi
+     * TOKEN_JS sendiri. `NotifyBridge`/`DownloadBridge`/`MuseAccountBridge`
+     * hanya mendaftarkan interface di `inject()` — JS-nya dievaluasi
+     * di sini (guard sekali per dokumen di masing-masing JS).
+     */
+    private fun injectBridges(webView: WebView) {
+        webView.evaluateJavascript(ENTER_NEWLINE_JS, null)
+        tokenBridge?.inject(webView)
+        notifyBridge?.inject(webView)
+        webView.evaluateJavascript(NotifyJs.NOTIFY_JS, null)
+        downloadBridge?.inject(webView)
+        webView.evaluateJavascript(DownloadJs.DOWNLOAD_BRIDGE_JS, null)
+        accountBridge?.inject(webView)
+    }
+
+    private inner class ChatWebViewClient : WebViewClient() {
+        override fun onPageFinished(view: WebView, url: String?) {
+            super.onPageFinished(view, url)
+            // Status login TERAKHIR DIKETAHUI (heuristik URL saja —
+            // bukan cek live; tidak ada WebView yang dibangunkan di
+            // background). URL login/auth → belum login.
+            val u = url.orEmpty().lowercase()
+            val isLoginPage = u.contains("login") || u.contains("signin") ||
+                u.contains("sign-in") || u.contains("/auth")
+            DashboardStore.setLoggedIn(this@ChatActivity, slotId, !isLoginPage)
+            injectBridges(view)
+        }
+    }
+
+    /** WebChromeClient: hanya untuk pemilih file (tombol + di chat). */
+    private inner class ChatWebChromeClient : WebChromeClient() {
+        override fun onShowFileChooser(
+            webView: WebView,
+            filePathCallback: ValueCallback<Array<Uri>>,
+            fileChooserParams: FileChooserParams,
+        ): Boolean {
+            fileChooserCallback?.onReceiveValue(null)
+            fileChooserCallback = filePathCallback
+            return try {
+                val intent = fileChooserParams.createIntent().apply {
+                    addCategory(Intent.CATEGORY_OPENABLE)
+                }
+                fileChooserLauncher.launch(intent)
+                true
+            } catch (e: Exception) {
+                fileChooserCallback = null
+                false
+            }
+        }
+    }
+
+    companion object {
+        /** Nama prefs tema (dibagi dengan MainActivity). */
+        const val THEME_PREFS = "muse_hub_prefs"
+        const val KEY_DARK_THEME = "dark_theme"
+    }
+}
+
+// ----------------------------------------------------------------------
+// Satu subclass satu baris per slot — nama class HARUS cocok dengan
+// yang dideklarasikan di AndroidManifest.xml (audit §4.1/§4.3).
+// ----------------------------------------------------------------------
+class ChatDhyActivity : ChatActivity()
+class ChatElioActivity : ChatActivity()
+class ChatMyonActivity : ChatActivity()
+class ChatAcc04Activity : ChatActivity()
+class ChatAcc05Activity : ChatActivity()
+class ChatAcc06Activity : ChatActivity()
+class ChatAcc07Activity : ChatActivity()
+class ChatAcc08Activity : ChatActivity()
+class ChatAcc09Activity : ChatActivity()
+class ChatAcc10Activity : ChatActivity()

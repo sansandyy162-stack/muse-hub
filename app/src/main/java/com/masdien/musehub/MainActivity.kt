@@ -1,0 +1,245 @@
+package com.masdien.musehub
+
+import android.Manifest
+import android.app.Activity
+import android.content.BroadcastReceiver
+import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
+import android.content.pm.PackageManager
+import android.os.Build
+import android.os.Bundle
+import androidx.activity.ComponentActivity
+import androidx.activity.compose.setContent
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.layout.padding
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Dashboard
+import androidx.compose.material.icons.filled.DarkMode
+import androidx.compose.material.icons.filled.Folder
+import androidx.compose.material.icons.filled.LightMode
+import androidx.compose.material3.DrawerValue
+import androidx.compose.material3.Icon
+import androidx.compose.material3.ModalDrawerSheet
+import androidx.compose.material3.ModalNavigationDrawer
+import androidx.compose.material3.NavigationDrawerItem
+import androidx.compose.material3.Text
+import androidx.compose.material3.rememberDrawerState
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalLifecycleOwner
+import androidx.compose.ui.unit.dp
+import androidx.core.content.ContextCompat
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.navigation.compose.NavHost
+import androidx.navigation.compose.composable
+import androidx.navigation.compose.rememberNavController
+import com.masdien.musehub.core.AccountStore
+import com.masdien.musehub.core.RealFileRepository
+import com.masdien.musehub.core.ServerActionTokenProvider
+import com.masdien.musehub.core.store.DashboardStore
+import com.masdien.musehub.model.Account
+import com.masdien.musehub.ui.chat.ChatActivity
+import com.masdien.musehub.ui.dashboard.DashboardScreen
+import com.masdien.musehub.ui.dashboard.loadDashboardAccounts
+import com.masdien.musehub.ui.files.FileDownloadScreen
+import com.masdien.musehub.ui.navigation.Routes
+import com.masdien.musehub.ui.theme.MuseHubTheme
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+
+class MainActivity : ComponentActivity() {
+
+    /** Izin notifikasi (Android 13+): ditolak = tanpa notif, aplikasi tetap jalan. */
+    private val requestNotificationPermissionLauncher =
+        registerForActivityResult(ActivityResultContracts.RequestPermission()) { /* abaikan */ }
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            if (ContextCompat.checkSelfPermission(
+                    this,
+                    Manifest.permission.POST_NOTIFICATIONS,
+                ) != PackageManager.PERMISSION_GRANTED
+            ) {
+                requestNotificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+            }
+        }
+        setContent { MuseHubRoot() }
+    }
+}
+
+/**
+ * Root: tema (dark neon default, toggle di drawer, tersimpan di prefs
+ * supaya ChatActivity di proses lain membaca tema yang sama) + drawer
+ * navigasi + NavHost (Dashboard → File Download).
+ *
+ * Chat TIDAK lagi rute NavHost: tiap akun dibuka sebagai ChatActivity
+ * terpisah di prosesnya sendiri (:acc_*), lewat
+ * ChatActivity.intentFor(context, account.id).
+ *
+ * Daftar akun dibaca dari [AccountStore] + [DashboardStore] (bukan
+ * DemoData) dan disegarkan saat kembali ke dashboard + saat ada
+ * broadcast [DashboardStore.ACTION_DASHBOARD_CHANGED].
+ */
+@Composable
+fun MuseHubRoot() {
+    val context = LocalContext.current
+    val activity = context as Activity
+    val lifecycleOwner = LocalLifecycleOwner.current
+    val scope = rememberCoroutineScope()
+    val navController = rememberNavController()
+    val drawerState = rememberDrawerState(DrawerValue.Closed)
+
+    var darkTheme by remember {
+        mutableStateOf(
+            context.getSharedPreferences(ChatActivity.THEME_PREFS, Context.MODE_PRIVATE)
+                .getBoolean(ChatActivity.KEY_DARK_THEME, true),
+        )
+    }
+    var accounts by remember { mutableStateOf(emptyList<Account>()) }
+
+    fun reloadAccounts() {
+        scope.launch {
+            accounts = withContext(Dispatchers.IO) { loadDashboardAccounts(context) }
+        }
+    }
+
+    LaunchedEffect(Unit) { reloadAccounts() }
+
+    // Segarkan tiap kembali ke dashboard (mis. sesudah menutup sesi akun).
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) reloadAccounts()
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
+
+    // Segarkan saat ada perubahan token/notifikasi/stat dari proses akun.
+    DisposableEffect(Unit) {
+        val receiver = object : BroadcastReceiver() {
+            override fun onReceive(c: Context?, intent: Intent?) {
+                reloadAccounts()
+            }
+        }
+        ContextCompat.registerReceiver(
+            context,
+            receiver,
+            IntentFilter(DashboardStore.ACTION_DASHBOARD_CHANGED),
+            ContextCompat.RECEIVER_NOT_EXPORTED,
+        )
+        onDispose { context.unregisterReceiver(receiver) }
+    }
+
+    val fileRepository = remember { RealFileRepository(context) }
+
+    MuseHubTheme(darkTheme = darkTheme) {
+        ModalNavigationDrawer(
+            drawerState = drawerState,
+            drawerContent = {
+                ModalDrawerSheet {
+                    Text(
+                        text = "Muse Hub",
+                        style = androidx.compose.material3.MaterialTheme.typography.titleLarge,
+                        modifier = Modifier.padding(24.dp),
+                    )
+                    NavigationDrawerItem(
+                        label = { Text("Dashboard") },
+                        selected = false,
+                        icon = { Icon(Icons.Filled.Dashboard, contentDescription = null) },
+                        onClick = {
+                            scope.launch { drawerState.close() }
+                            navController.navigate(Routes.DASHBOARD) {
+                                popUpTo(Routes.DASHBOARD) { inclusive = true }
+                            }
+                        },
+                    )
+                    NavigationDrawerItem(
+                        label = { Text("File Download") },
+                        selected = false,
+                        icon = { Icon(Icons.Filled.Folder, contentDescription = null) },
+                        onClick = {
+                            scope.launch { drawerState.close() }
+                            navController.navigate(Routes.FILES)
+                        },
+                    )
+                    NavigationDrawerItem(
+                        label = { Text(if (darkTheme) "Mode Terang" else "Mode Gelap") },
+                        selected = false,
+                        icon = {
+                            Icon(
+                                if (darkTheme) Icons.Filled.LightMode else Icons.Filled.DarkMode,
+                                contentDescription = null,
+                            )
+                        },
+                        onClick = {
+                            darkTheme = !darkTheme
+                            context.getSharedPreferences(
+                                ChatActivity.THEME_PREFS,
+                                Context.MODE_PRIVATE,
+                            ).edit().putBoolean(ChatActivity.KEY_DARK_THEME, darkTheme).apply()
+                        },
+                    )
+                }
+            },
+        ) {
+            NavHost(
+                navController = navController,
+                startDestination = Routes.DASHBOARD,
+            ) {
+                composable(Routes.DASHBOARD) {
+                    DashboardScreen(
+                        accounts = accounts,
+                        onOpenDrawer = { scope.launch { drawerState.open() } },
+                        onOpenAccount = { account ->
+                            // Chat kini activity terpisah per akun
+                            // (proses :acc_*), bukan rute NavHost.
+                            context.startActivity(
+                                ChatActivity.intentFor(context, account.id),
+                            )
+                        },
+                        onAddAccount = { name, email ->
+                            scope.launch {
+                                val entry = withContext(Dispatchers.IO) {
+                                    val store = AccountStore(context)
+                                    val e = store.addAccount() ?: return@withContext null
+                                    if (name.isNotBlank()) store.renameAccount(e.slotId, name)
+                                    if (email.isNotBlank()) store.setEmail(e.slotId, email)
+                                    e
+                                } ?: return@launch
+                                reloadAccounts()
+                                // Langsung buka sesi akun baru untuk login sekali.
+                                context.startActivity(
+                                    ChatActivity.intentFor(context, entry.slotId),
+                                )
+                            }
+                        },
+                        onRefreshTokens = {
+                            scope.launch {
+                                ServerActionTokenProvider(context).refreshAll()
+                            }
+                        },
+                    )
+                }
+                composable(Routes.FILES) {
+                    FileDownloadScreen(
+                        repository = fileRepository,
+                        activity = activity,
+                        onBack = { navController.popBackStack() },
+                    )
+                }
+            }
+        }
+    }
+}

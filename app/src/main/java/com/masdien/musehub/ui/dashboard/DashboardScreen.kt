@@ -1,0 +1,330 @@
+package com.masdien.musehub.ui.dashboard
+
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.Menu
+import androidx.compose.material.icons.filled.Notifications
+import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Badge
+import androidx.compose.material3.BadgedBox
+import androidx.compose.material3.Button
+import androidx.compose.material3.Card
+import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.FloatingActionButton
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.material3.TopAppBar
+import androidx.compose.material3.TopAppBarDefaults
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.unit.dp
+import com.masdien.musehub.model.Account
+import com.masdien.musehub.ui.components.AccountAvatar
+import com.masdien.musehub.ui.components.TokenBar
+import com.masdien.musehub.ui.theme.MuseHubColors
+
+/**
+ * Dashboard — layar utama Muse Hub.
+ * Sesuai referensi-dashboard-muse-hub.jpg: header hamburger + judul
+ * "Muse Hub" + lonceng; daftar kartu akun; tombol + mengambang.
+ */
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun DashboardScreen(
+    accounts: List<Account>,
+    onOpenDrawer: () -> Unit,
+    onOpenAccount: (Account) -> Unit,
+    /** Tambah akun baru (nama, email) — MainActivity yang menyimpan + membuka sesi. */
+    onAddAccount: (String, String) -> Unit,
+    /** Cek token manual — minta semua activity akun yang warm mengecek ulang. */
+    onRefreshTokens: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    var showAddDialog by remember { mutableStateOf(false) }
+    val totalUnread = accounts.sumOf { it.unreadCount }
+
+    Scaffold(
+        modifier = modifier,
+        topBar = {
+            TopAppBar(
+                title = {
+                    Text(
+                        text = "Muse Hub",
+                        style = MaterialTheme.typography.headlineMedium,
+                        modifier = Modifier.fillMaxWidth(),
+                        textAlign = TextAlign.Center,
+                    )
+                },
+                navigationIcon = {
+                    IconButton(onClick = onOpenDrawer) {
+                        Icon(Icons.Filled.Menu, contentDescription = "Menu")
+                    }
+                },
+                actions = {
+                    IconButton(onClick = onRefreshTokens) {
+                        Icon(Icons.Filled.Refresh, contentDescription = "Cek token")
+                    }
+                    // STUB tahap 1: lonceng belum membuka apa-apa.
+                    BadgedBox(
+                        badge = {
+                            if (totalUnread > 0) {
+                                Badge(containerColor = MuseHubColors.Danger) {
+                                    Text(totalUnread.toString())
+                                }
+                            }
+                        },
+                    ) {
+                        IconButton(onClick = { /* TODO tahap 2: pusat notifikasi */ }) {
+                            Icon(Icons.Filled.Notifications, contentDescription = "Notifikasi")
+                        }
+                    }
+                },
+                colors = TopAppBarDefaults.topAppBarColors(
+                    containerColor = MaterialTheme.colorScheme.surface,
+                ),
+            )
+        },
+        floatingActionButton = {
+            FloatingActionButton(
+                onClick = { showAddDialog = true },
+                containerColor = MuseHubColors.NeonBlue,
+                contentColor = Color.White,
+                shape = CircleShape,
+                modifier = Modifier.size(64.dp),
+            ) {
+                Icon(Icons.Filled.Add, contentDescription = "Tambah akun", modifier = Modifier.size(32.dp))
+            }
+        },
+    ) { padding ->
+        LazyColumn(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(padding)
+                .padding(horizontal = 16.dp, vertical = 12.dp),
+            verticalArrangement = Arrangement.spacedBy(14.dp),
+        ) {
+            items(accounts, key = { it.id }) { account ->
+                AccountCard(
+                    account = account,
+                    onClick = { onOpenAccount(account) },
+                )
+            }
+            if (accounts.isEmpty()) {
+                item {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(top = 48.dp),
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                    ) {
+                        Text(
+                            text = "Belum ada akun",
+                            style = MaterialTheme.typography.titleLarge,
+                            fontWeight = FontWeight.Bold,
+                        )
+                        Spacer(modifier = Modifier.height(8.dp))
+                        Text(
+                            text = "Ketuk tombol + untuk menambah akun Muse.\n" +
+                                "Login dilakukan sekali di WebView akun itu.",
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            textAlign = TextAlign.Center,
+                        )
+                    }
+                }
+            }
+            item { Spacer(modifier = Modifier.height(72.dp)) }
+        }
+    }
+
+    if (showAddDialog) {
+        AddAccountDialog(
+            onDismiss = { showAddDialog = false },
+            onConfirm = { name, email ->
+                onAddAccount(name, email)
+                showAddDialog = false
+            },
+        )
+    }
+}
+
+/**
+ * Kartu akun — sesuai referensi: foto karakter, nama akun, email,
+ * "Terakhir dibuka: ...", token free (sisa %) + token tambahan
+ * (pemakaian dari total), badge merah pesan belum dibaca.
+ */
+@Composable
+fun AccountCard(
+    account: Account,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val accent = Color(account.accentColor)
+    Card(
+        modifier = modifier
+            .fillMaxWidth()
+            .border(
+                width = 1.dp,
+                color = accent.copy(alpha = 0.55f),
+                shape = RoundedCornerShape(20.dp),
+            )
+            .clickable(onClick = onClick),
+        shape = RoundedCornerShape(20.dp),
+        colors = CardDefaults.cardColors(
+            containerColor = MaterialTheme.colorScheme.surface,
+        ),
+        elevation = CardDefaults.cardElevation(defaultElevation = 2.dp),
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(16.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Box {
+                AccountAvatar(
+                    initial = account.avatarInitial,
+                    accentColor = accent,
+                    size = 72.dp,
+                    bitmap = account.avatarBitmap,
+                )
+                // Badge merah jumlah pesan belum dibaca.
+                if (account.unreadCount > 0) {
+                    Badge(
+                        containerColor = MuseHubColors.Danger,
+                        modifier = Modifier.align(Alignment.TopEnd),
+                    ) {
+                        Text(account.unreadCount.toString())
+                    }
+                }
+            }
+            Spacer(modifier = Modifier.width(16.dp))
+            Column(modifier = Modifier.weight(1f)) {
+                if (account.freeTokenPercent < 0) {
+                    // Belum pernah terbaca — JANGAN tampilkan angka palsu
+                    // (audit §2.7). Token terisi otomatis sesudah sesi
+                    // akun dibuka (auto-sync 1,5 dtk).
+                    Text(
+                        text = "Token: belum terbaca — buka akun untuk mengecek",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                } else {
+                    TokenBar(
+                        freeTokenPercent = account.freeTokenPercent,
+                        extraTokenUsedPercent = account.extraTokenUsedPercent,
+                        extraTokenTotalLabel = account.extraTokenTotalLabel,
+                    )
+                }
+                Spacer(modifier = Modifier.height(8.dp))
+                Text(
+                    text = account.displayName,
+                    style = MaterialTheme.typography.titleLarge,
+                    fontWeight = FontWeight.Bold,
+                )
+                Text(
+                    text = account.email,
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                Spacer(modifier = Modifier.height(4.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        text = if (account.isLoggedIn) "Terakhir dibuka:" else "Perlu login",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    Text(
+                        text = account.lastOpenedLabel,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        textAlign = TextAlign.End,
+                    )
+                }
+            }
+        }
+    }
+}
+
+/** Dialog tambah akun — nama/email opsional; sesi login dibuka sesudah tambah. */
+@Composable
+fun AddAccountDialog(
+    onDismiss: () -> Unit,
+    onConfirm: (name: String, email: String) -> Unit,
+) {
+    var name by remember { mutableStateOf("") }
+    var email by remember { mutableStateOf("") }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("Tambah Akun") },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                Text(
+                    text = "Akun baru memakai slot kosong pertama. Sesudah " +
+                        "ditambah, sesi Muse-nya terbuka untuk login sekali.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                OutlinedTextField(
+                    value = name,
+                    onValueChange = { name = it },
+                    label = { Text("Nama akun") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                OutlinedTextField(
+                    value = email,
+                    onValueChange = { email = it },
+                    label = { Text("Email") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+            }
+        },
+        confirmButton = {
+            Button(onClick = { onConfirm(name.trim(), email.trim()) }) {
+                Text("Tambah")
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) { Text("Batal") }
+        },
+    )
+}

@@ -1,0 +1,92 @@
+package com.masdien.musehub.ui.dashboard
+
+import android.content.Context
+import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.asImageBitmap
+import com.masdien.musehub.core.AccountRegistry
+import com.masdien.musehub.core.AccountStore
+import com.masdien.musehub.core.AvatarStore
+import com.masdien.musehub.core.parseExtraTotalLabel
+import com.masdien.musehub.core.parseExtraUsedPercent
+import com.masdien.musehub.core.store.DashboardStore
+import com.masdien.musehub.model.Account
+
+/**
+ * Bangun daftar akun untuk UI dari store nyata (bukan DemoData).
+ *
+ * Sumber per akun:
+ * - Daftar + nama: [AccountStore] (prioritas nama: manual > terdeteksi
+ *   dari sesi > tersimpan > "Mendeteksi…").
+ * - Token: [DashboardStore.getToken] — `remainingPct = -1` berarti
+ *   belum pernah terbaca (audit §2.7): dipetakan ke `freeTokenPercent
+ *   = -1`, dan kartu menampilkan "belum terbaca" (bukan angka palsu).
+ * - Extra: [parseExtraUsedPercent]/[parseExtraTotalLabel] dari
+ *   `extraText` Server Action ("1% used (29B tokens left)").
+ * - Statistik: [DashboardStore.getStats] (unread, lastOpenedAt,
+ *   loggedIn, colorIndex, muted).
+ * - Foto: [AvatarStore.loadAvatarBitmap] (cache per akun, fallback
+ *   huruf awal bila tidak ada).
+ *
+ * Panggil dari thread latar (membaca file JSON + decode bitmap),
+ * lalu serahkan hasilnya ke state Compose.
+ */
+fun loadDashboardAccounts(context: Context): List<Account> {
+    val store = AccountStore(context)
+    return store.accounts().map { entry ->
+        val info = DashboardStore.getAccountInfo(context, entry.slotId)
+        val token = DashboardStore.getToken(context, entry.slotId)
+        val stats = DashboardStore.getStats(context, entry.slotId)
+        val slotIndex = AccountRegistry.slots
+            .indexOfFirst { it.id == entry.slotId }.coerceAtLeast(0)
+        val colorIndex = if (stats.colorIndex >= 0) stats.colorIndex else slotIndex
+        val bitmap: ImageBitmap? = try {
+            AvatarStore.loadAvatarBitmap(context, entry.slotId)?.asImageBitmap()
+        } catch (e: Exception) {
+            null
+        }
+        Account(
+            id = entry.slotId,
+            displayName = store.displayName(entry.slotId, info.detectedName.ifBlank { null }),
+            email = store.getEmail(entry.slotId),
+            // -1 = belum terbaca; kartu menanganinya secara eksplisit.
+            freeTokenPercent = token.remainingPct,
+            extraTokenUsedPercent = parseExtraUsedPercent(token.extraText) ?: 0,
+            extraTokenTotalLabel = parseExtraTotalLabel(token.extraText),
+            unreadCount = stats.unread,
+            lastOpenedLabel = formatRelativeTime(stats.lastOpenedAt),
+            accentColor = ACCENT_COLORS[colorIndex % ACCENT_COLORS.size],
+            isLoggedIn = stats.loggedIn && !info.sessionExpired,
+            avatarBitmap = bitmap,
+        )
+    }
+}
+
+/** Warna aksen kartu per slot (5 warna, audit §7.3 colorIndex). */
+private val ACCENT_COLORS = longArrayOf(
+    0xFF22C55E, // hijau
+    0xFF3B82F6, // biru
+    0xFFA855F7, // ungu
+    0xFF06B6D4, // cyan
+    0xFFF59E0B, // amber
+)
+
+/**
+ * Label relatif "Terakhir dibuka": "Baru saja" (< 1 menit),
+ * "N menit yang lalu", "N jam yang lalu", "Kemarin", "N hari lalu",
+ * lalu tanggal singkat. `0` (belum pernah dibuka) → "Belum dibuka".
+ */
+fun formatRelativeTime(epochMs: Long): String {
+    if (epochMs <= 0L) return "Belum dibuka"
+    val diffMin = (System.currentTimeMillis() - epochMs).coerceAtLeast(0L) / 60_000
+    return when {
+        diffMin < 1 -> "Baru saja"
+        diffMin < 60 -> "$diffMin menit yang lalu"
+        diffMin < 60 * 24 -> "${diffMin / 60} jam yang lalu"
+        diffMin < 60 * 48 -> "Kemarin"
+        diffMin < 60 * 24 * 30 -> "${diffMin / (60 * 24)} hari lalu"
+        else -> java.text.SimpleDateFormat(
+            "d MMM yyyy",
+            java.util.Locale("in", "ID"),
+        ).format(java.util.Date(epochMs))
+    }
+}

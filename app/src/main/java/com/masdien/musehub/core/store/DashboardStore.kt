@@ -1,0 +1,353 @@
+package com.masdien.musehub.core.store
+
+import android.content.Context
+import android.content.Intent
+import androidx.core.content.ContextCompat
+import org.json.JSONObject
+import java.time.LocalDate
+import java.time.format.DateTimeFormatter
+
+/**
+ * Store lintas proses — pola audit §6 + §2.7 + §7.3.
+ *
+ * Aturan mengikat (pelajaran termahal v0.29–v0.35):
+ * 1. JANGAN andalkan cache SharedPreferences lintas proses. State ditulis
+ *    ke file JSON kecil per slot di filesDir/dashboard/ (atomik tmp+rename
+ *    via [AtomicJsonStore]) dan dibaca segar dari disk tiap kali; prefs
+ *    hanya fallback; yang lebih baru (checkedAt / updatedAt) yang menang.
+ * 2. Broadcast HARUS membawa nilai baru sebagai extras — jangan broadcast
+ *    "ada yang berubah, baca ulang" (penerima akan membaca cache basi).
+ * 3. filesDir dipakai bersama semua proses (UID sama).
+ * 4. JANGAN pakai MODE_MULTI_PROCESS (deprecated, tidak bisa diandalkan).
+ *
+ * Slot di sini = slotId akun, mis. "acc_dhy" (lihat AccountRegistry).
+ */
+object DashboardStore {
+
+    /** Action broadcast perubahan dashboard. Daftar dengan RECEIVER_NOT_EXPORTED. */
+    const val ACTION_DASHBOARD_CHANGED = "com.masdien.musehub.DASHBOARD_CHANGED"
+
+    /** Extra: jenis perubahan — "token" / "acct" / "stat". */
+    const val EXTRA_KIND = "kind"
+    const val KIND_TOKEN = "token"
+    const val KIND_ACCT = "acct"
+    const val KIND_STAT = "stat"
+
+    const val EXTRA_SLOT_ID = "slotId"
+    const val EXTRA_REMAINING_PCT = "remainingPct"
+    const val EXTRA_RESET_TEXT = "resetText"
+    const val EXTRA_EXTRA_TEXT = "extraText"
+    const val EXTRA_PLAN_NAME = "planName"
+    const val EXTRA_DETECTED_NAME = "detectedName"
+    const val EXTRA_SESSION_EXPIRED = "sessionExpired"
+    const val EXTRA_UNREAD = "unread"
+    const val EXTRA_REPLIES_TODAY = "repliesToday"
+
+    private const val PREFS = "muse_dashboard"
+    private const val DIR = "dashboard"
+
+    // ------------------------------------------------------------------
+    // Token
+    // ------------------------------------------------------------------
+
+    /**
+     * Info token satu akun. remainingPct = -1 berarti belum pernah terbaca
+     * — JANGAN tampilkan angka palsu (audit §2.7).
+     */
+    data class TokenInfo(
+        val remainingPct: Int = -1,
+        val resetText: String = "",
+        val extraText: String = "",
+        val checkedAt: Long = 0L,
+        val planName: String = "",
+    )
+
+    private fun tokenFile(context: Context, slotId: String) =
+        AtomicJsonStore.file(context, DIR, "token_$slotId.json")
+
+    private fun tokenToJson(t: TokenInfo): String = JSONObject().apply {
+        put("remainingPct", t.remainingPct)
+        put("resetText", t.resetText)
+        put("extraText", t.extraText)
+        put("checkedAt", t.checkedAt)
+        put("planName", t.planName)
+    }.toString()
+
+    private fun tokenFromJson(s: String): TokenInfo? = try {
+        val j = JSONObject(s)
+        TokenInfo(
+            remainingPct = j.optInt("remainingPct", -1),
+            resetText = j.optString("resetText", ""),
+            extraText = j.optString("extraText", ""),
+            checkedAt = j.optLong("checkedAt", 0L),
+            planName = j.optString("planName", ""),
+        )
+    } catch (e: Exception) {
+        null
+    }
+
+    /** Format pipe lama (prefs) — "remainingPct|resetText|extraText|checkedAt|planName". */
+    private fun tokenToPipe(t: TokenInfo): String =
+        listOf(
+            t.remainingPct.toString(),
+            t.resetText.replace("|", "/"),
+            t.extraText.replace("|", "/"),
+            t.checkedAt.toString(),
+            t.planName.replace("|", "/"),
+        ).joinToString("|")
+
+    private fun tokenFromPipe(s: String): TokenInfo? = try {
+        val p = s.split("|")
+        if (p.size < 4) null else TokenInfo(
+            remainingPct = p[0].toIntOrNull() ?: -1,
+            resetText = p[1],
+            extraText = p[2],
+            checkedAt = p[3].toLongOrNull() ?: 0L,
+            planName = if (p.size > 4) p[4] else "",
+        )
+    } catch (e: Exception) {
+        null
+    }
+
+    /**
+     * Simpan token: tulis ke file JSON (atomik) + prefs fallback.
+     * Mengirim broadcast dengan nilai baru sebagai extras.
+     */
+    fun saveToken(context: Context, slotId: String, info: TokenInfo) {
+        AtomicJsonStore.writeAtomic(tokenFile(context, slotId), tokenToJson(info))
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
+            .putString("token_$slotId", tokenToPipe(info))
+            .commit()
+        val intent = Intent(ACTION_DASHBOARD_CHANGED).apply {
+            setPackage(context.packageName)
+            putExtra(EXTRA_KIND, KIND_TOKEN)
+            putExtra(EXTRA_SLOT_ID, slotId)
+            putExtra(EXTRA_REMAINING_PCT, info.remainingPct)
+            putExtra(EXTRA_RESET_TEXT, info.resetText)
+            putExtra(EXTRA_EXTRA_TEXT, info.extraText)
+            putExtra(EXTRA_PLAN_NAME, info.planName)
+        }
+        context.sendBroadcast(intent)
+    }
+
+    /** Baca token segar dari disk tiap kali; prefs hanya fallback; yang lebih baru menang. */
+    fun getToken(context: Context, slotId: String): TokenInfo {
+        val fromJson = AtomicJsonStore.read(tokenFile(context, slotId))?.let(::tokenFromJson)
+        val fromPrefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            .getString("token_$slotId", null)?.let(::tokenFromPipe)
+        return when {
+            fromJson != null && fromPrefs != null ->
+                if (fromJson.checkedAt >= fromPrefs.checkedAt) fromJson else fromPrefs
+            fromJson != null -> fromJson
+            fromPrefs != null -> fromPrefs
+            else -> TokenInfo()
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // Info akun (nama terdeteksi + status sesi)
+    // ------------------------------------------------------------------
+
+    data class AccountInfo(
+        val detectedName: String = "",
+        val vmState: String = "",
+        val vmName: String = "",
+        val sessionExpired: Boolean = false,
+        val updatedAt: Long = 0L,
+    )
+
+    private fun acctFile(context: Context, slotId: String) =
+        AtomicJsonStore.file(context, DIR, "acct_$slotId.json")
+
+    private fun acctToJson(a: AccountInfo): String = JSONObject().apply {
+        put("detectedName", a.detectedName)
+        put("vmState", a.vmState)
+        put("vmName", a.vmName)
+        put("sessionExpired", a.sessionExpired)
+        put("updatedAt", a.updatedAt)
+    }.toString()
+
+    private fun acctFromJson(s: String): AccountInfo? = try {
+        val j = JSONObject(s)
+        AccountInfo(
+            detectedName = j.optString("detectedName", ""),
+            vmState = j.optString("vmState", ""),
+            vmName = j.optString("vmName", ""),
+            sessionExpired = j.optBoolean("sessionExpired", false),
+            updatedAt = j.optLong("updatedAt", 0L),
+        )
+    } catch (e: Exception) {
+        null
+    }
+
+    fun saveAccountInfo(context: Context, slotId: String, info: AccountInfo) {
+        AtomicJsonStore.writeAtomic(acctFile(context, slotId), acctToJson(info))
+        val intent = Intent(ACTION_DASHBOARD_CHANGED).apply {
+            setPackage(context.packageName)
+            putExtra(EXTRA_KIND, KIND_ACCT)
+            putExtra(EXTRA_SLOT_ID, slotId)
+            putExtra(EXTRA_DETECTED_NAME, info.detectedName)
+            putExtra(EXTRA_SESSION_EXPIRED, info.sessionExpired)
+        }
+        context.sendBroadcast(intent)
+    }
+
+    fun getAccountInfo(context: Context, slotId: String): AccountInfo =
+        AtomicJsonStore.read(acctFile(context, slotId))?.let(::acctFromJson) ?: AccountInfo()
+
+    /**
+     * Set nama terdeteksi; tulis hanya kalau berubah. Return true kalau
+     * berubah (pemanggil memakai ini untuk memutuskan broadcast — tapi
+     * saveAccountInfo sudah broadcast sendiri, jadi return ini hanya
+     * untuk log/keputusan UI).
+     */
+    fun setDetectedName(context: Context, slotId: String, name: String): Boolean {
+        val cur = getAccountInfo(context, slotId)
+        if (cur.detectedName == name) return false
+        saveAccountInfo(context, slotId, cur.copy(detectedName = name, updatedAt = System.currentTimeMillis()))
+        return true
+    }
+
+    /** Set status sesi (401 = kedaluwarsa); tulis hanya kalau berubah. */
+    fun setSessionStatus(
+        context: Context,
+        slotId: String,
+        vmState: String,
+        vmName: String,
+        expired: Boolean,
+    ): Boolean {
+        val cur = getAccountInfo(context, slotId)
+        if (cur.vmState == vmState && cur.vmName == vmName && cur.sessionExpired == expired) return false
+        saveAccountInfo(
+            context, slotId,
+            cur.copy(vmState = vmState, vmName = vmName, sessionExpired = expired, updatedAt = System.currentTimeMillis()),
+        )
+        return true
+    }
+
+    // ------------------------------------------------------------------
+    // Statistik per akun
+    // ------------------------------------------------------------------
+
+    data class Stats(
+        val unread: Int = 0,
+        val repliesToday: Int = 0,
+        val date: String = today(),
+        val lastOpenedAt: Long = 0L,
+        val muted: Boolean = false,
+        val loggedIn: Boolean = true,
+        val colorIndex: Int = -1,
+        val openCount: Int = 0,
+        val totalSessionSeconds: Long = 0L,
+    )
+
+    private fun statFile(context: Context, slotId: String) =
+        AtomicJsonStore.file(context, DIR, "stat_$slotId.json")
+
+    private fun statToJson(s: Stats): String = JSONObject().apply {
+        put("unread", s.unread)
+        put("repliesToday", s.repliesToday)
+        put("date", s.date)
+        put("lastOpenedAt", s.lastOpenedAt)
+        put("muted", s.muted)
+        put("loggedIn", s.loggedIn)
+        put("colorIndex", s.colorIndex)
+        put("openCount", s.openCount)
+        put("totalSessionSeconds", s.totalSessionSeconds)
+    }.toString()
+
+    private fun statFromJson(s: String): Stats? = try {
+        val j = JSONObject(s)
+        Stats(
+            unread = j.optInt("unread", 0),
+            repliesToday = j.optInt("repliesToday", 0),
+            date = j.optString("date", today()),
+            lastOpenedAt = j.optLong("lastOpenedAt", 0L),
+            muted = j.optBoolean("muted", false),
+            loggedIn = j.optBoolean("loggedIn", true),
+            colorIndex = j.optInt("colorIndex", -1),
+            openCount = j.optInt("openCount", 0),
+            totalSessionSeconds = j.optLong("totalSessionSeconds", 0L),
+        )
+    } catch (e: Exception) {
+        null
+    }
+
+    fun getStats(context: Context, slotId: String): Stats {
+        val s = AtomicJsonStore.read(statFile(context, slotId))?.let(::statFromJson) ?: Stats()
+        // Rollover tanggal: repliesToday dihitung per tanggal.
+        return if (s.date != today()) s.copy(repliesToday = 0, date = today()) else s
+    }
+
+    fun saveStats(context: Context, slotId: String, stats: Stats) {
+        AtomicJsonStore.writeAtomic(statFile(context, slotId), statToJson(stats))
+        val intent = Intent(ACTION_DASHBOARD_CHANGED).apply {
+            setPackage(context.packageName)
+            putExtra(EXTRA_KIND, KIND_STAT)
+            putExtra(EXTRA_SLOT_ID, slotId)
+            putExtra(EXTRA_UNREAD, stats.unread)
+            putExtra(EXTRA_REPLIES_TODAY, stats.repliesToday)
+        }
+        context.sendBroadcast(intent)
+    }
+
+    /** Catat satu balasan selesai; unread naik hanya bila markUnread. */
+    fun recordReply(context: Context, slotId: String, markUnread: Boolean) {
+        val s = getStats(context, slotId)
+        saveStats(
+            context, slotId,
+            s.copy(repliesToday = s.repliesToday + 1, unread = if (markUnread) s.unread + 1 else s.unread),
+        )
+    }
+
+    /**
+     * Akun dibuka: unread = 0, lastOpenedAt = sekarang, openCount naik
+     * hanya bila pembukaan sebelumnya sudah > 60 detik lalu (supaya
+     * rotasi layar tidak menggelembungkan hitungan).
+     */
+    fun markOpened(context: Context, slotId: String) {
+        val s = getStats(context, slotId)
+        val now = System.currentTimeMillis()
+        val bump = if (now - s.lastOpenedAt > 60_000) 1 else 0
+        saveStats(context, slotId, s.copy(unread = 0, lastOpenedAt = now, openCount = s.openCount + bump))
+    }
+
+    /** Akumulasi durasi sesi (dipanggil di onPause activity akun). */
+    fun addSessionSeconds(context: Context, slotId: String, seconds: Long) {
+        val s = getStats(context, slotId)
+        saveStats(context, slotId, s.copy(totalSessionSeconds = s.totalSessionSeconds + seconds))
+    }
+
+    fun setLoggedIn(context: Context, slotId: String, loggedIn: Boolean) {
+        val s = getStats(context, slotId)
+        if (s.loggedIn != loggedIn) saveStats(context, slotId, s.copy(loggedIn = loggedIn))
+    }
+
+    fun setMuted(context: Context, slotId: String, muted: Boolean) {
+        val s = getStats(context, slotId)
+        if (s.muted != muted) saveStats(context, slotId, s.copy(muted = muted))
+    }
+
+    fun clearUnread(context: Context, slotId: String) {
+        val s = getStats(context, slotId)
+        if (s.unread != 0) saveStats(context, slotId, s.copy(unread = 0))
+    }
+
+    fun setColorIndex(context: Context, slotId: String, colorIndex: Int) {
+        val s = getStats(context, slotId)
+        if (s.colorIndex != colorIndex) saveStats(context, slotId, s.copy(colorIndex = colorIndex))
+    }
+
+    /** Hapus semua state satu slot (saat akun dihapus). */
+    fun clearSlot(context: Context, slotId: String) {
+        AtomicJsonStore.delete(tokenFile(context, slotId))
+        AtomicJsonStore.delete(acctFile(context, slotId))
+        AtomicJsonStore.delete(statFile(context, slotId))
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
+            .remove("token_$slotId")
+            .commit()
+    }
+
+    private fun today(): String =
+        LocalDate.now().format(DateTimeFormatter.ofPattern("yyyy-MM-dd"))
+}

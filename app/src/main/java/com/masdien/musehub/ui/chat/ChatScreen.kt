@@ -1,0 +1,275 @@
+package com.masdien.musehub.ui.chat
+
+import android.annotation.SuppressLint
+import android.view.ViewGroup
+import android.webkit.WebView
+import android.webkit.WebSettings
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.ArrowBack
+import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material3.Badge
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.viewinterop.AndroidView
+import com.masdien.musehub.model.Account
+import com.masdien.musehub.ui.components.AccountAvatar
+import com.masdien.musehub.ui.components.SwitchPill
+import com.masdien.musehub.ui.theme.MuseHubColors
+
+/**
+ * Layar chat — WebView dibatasi, header atas seperti tab browser.
+ * Visi user (5 Des 2026): satu tab per akun (avatar kecil + nama),
+ * tab aktif ter-highlight, pindah akun tinggal klik tab; bubble/titik
+ * merah di tab yang ada pesan belum dibaca; switch pill draggable.
+ *
+ * CATATAN VERIFIKASI: muse.ai DIBLOKIR dari VM ini, jadi tampilan
+ * WebView TIDAK bisa diverifikasi di sini — verifikasi visual hanya
+ * bisa di HP user (tahap 2).
+ */
+@SuppressLint("SetJavaScriptEnabled")
+@Composable
+fun ChatScreen(
+    accountId: String,
+    accounts: List<Account>,
+    onSelectAccount: (Account) -> Unit,
+    onBackToDashboard: () -> Unit,
+    /**
+     * Dipanggil ChatActivity tepat sesudah WebView dibuat, SEBELUM
+     * loadUrl — untuk memasang setting + client + bridge
+     * (ChatActivity.configureChatWebView). Tanpa hook ini inject
+     * token/notifikasi/download tidak jalan.
+     */
+    onWebViewCreated: (WebView) -> Unit = {},
+    modifier: Modifier = Modifier,
+) {
+    var activeId by remember(accountId) { mutableStateOf(accountId) }
+    val activeAccount = accounts.firstOrNull { it.id == activeId }
+        ?: accounts.firstOrNull()
+    // Satu WebView per akun, dipertahankan selama layar hidup.
+    val webViews = remember { mutableMapOf<String, WebView>() }
+
+    Box(modifier = modifier.fillMaxSize()) {
+        Column(modifier = Modifier.fillMaxSize()) {
+            // Bar atas: kembali + judul akun aktif + refresh.
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(MaterialTheme.colorScheme.surface)
+                    .padding(horizontal = 4.dp, vertical = 4.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                IconButton(onClick = onBackToDashboard) {
+                    Icon(Icons.Filled.ArrowBack, contentDescription = "Kembali ke Dashboard")
+                }
+                Text(
+                    text = activeAccount?.displayName ?: "Muse",
+                    style = MaterialTheme.typography.titleMedium,
+                    fontWeight = FontWeight.Bold,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f),
+                )
+                IconButton(onClick = {
+                    activeAccount?.let { webViews[it.id]?.reload() }
+                }) {
+                    Icon(Icons.Filled.Refresh, contentDescription = "Muat ulang")
+                }
+            }
+
+            // Header tab browser — satu tab per akun.
+            BrowserTabBar(
+                accounts = accounts,
+                activeAccountId = activeId,
+                onTabClick = { account ->
+                    activeId = account.id
+                    onSelectAccount(account)
+                },
+            )
+
+            // Area WebView — satu WebView per akun, di-swap di dalam
+            // satu container saat tab berganti. Tiap ChatActivity jalan
+            // di proses :acc_* sendiri (isolasi v1), jadi WebView di
+            // sini sudah terisolasi per akun.
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .background(MaterialTheme.colorScheme.background)
+            ) {
+                if (activeAccount != null) {
+                    AndroidView(
+                        factory = { context ->
+                            android.widget.FrameLayout(context).apply {
+                                layoutParams = ViewGroup.LayoutParams(
+                                    ViewGroup.LayoutParams.MATCH_PARENT,
+                                    ViewGroup.LayoutParams.MATCH_PARENT,
+                                )
+                            }
+                        },
+                        update = { container ->
+                            val webView = webViews.getOrPut(activeAccount.id) {
+                                WebView(container.context).apply {
+                                    layoutParams = ViewGroup.LayoutParams(
+                                        ViewGroup.LayoutParams.MATCH_PARENT,
+                                        ViewGroup.LayoutParams.MATCH_PARENT,
+                                    )
+                                    settings.apply {
+                                        javaScriptEnabled = true
+                                        domStorageEnabled = true
+                                        cacheMode = WebSettings.LOAD_DEFAULT
+                                    }
+                                    // Hook integrasi v1: ChatActivity
+                                    // memasang client + bridge di sini,
+                                    // SEBELUM halaman dimuat.
+                                    onWebViewCreated(this)
+                                    loadUrl("https://muse.ai")
+                                }
+                            }
+                            if (container.childCount == 0 || container.getChildAt(0) !== webView) {
+                                container.removeAllViews()
+                                // Lepas dari parent lama bila masih menempel.
+                                (webView.parent as? ViewGroup)?.removeView(webView)
+                                container.addView(webView)
+                            }
+                        },
+                        modifier = Modifier.fillMaxSize(),
+                    )
+                } else {
+                    Text(
+                        text = "Belum ada akun. Tambah akun dari Dashboard.",
+                        modifier = Modifier.align(Alignment.Center),
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+            }
+        }
+
+        // Switch pill draggable di tepi kanan.
+        SwitchPill(
+            onClick = onBackToDashboard,
+            modifier = Modifier
+                .align(Alignment.CenterEnd)
+                .padding(end = 8.dp),
+        )
+    }
+}
+
+/**
+ * Header tab ala browser: tab berisi avatar kecil + nama akun.
+ * Tab aktif: latar permukaan + border bawah neon. Tab dengan pesan
+ * belum dibaca: bubble merah berisi angka (atau titik bila banyak).
+ */
+@Composable
+fun BrowserTabBar(
+    accounts: List<Account>,
+    activeAccountId: String,
+    onTabClick: (Account) -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    LazyRow(
+        modifier = modifier
+            .fillMaxWidth()
+            .background(MaterialTheme.colorScheme.surfaceVariant)
+            .padding(horizontal = 8.dp, vertical = 6.dp),
+    ) {
+        items(accounts, key = { it.id }) { account ->
+            val isActive = account.id == activeAccountId
+            val accent = Color(account.accentColor)
+            Row(
+                modifier = Modifier
+                    .padding(end = 8.dp)
+                    .clip(RoundedCornerShape(topStart = 12.dp, topEnd = 12.dp))
+                    .background(
+                        if (isActive) MaterialTheme.colorScheme.surface
+                        else Color.Transparent
+                    )
+                    .border(
+                        width = if (isActive) 1.dp else 0.dp,
+                        color = if (isActive) MuseHubColors.NeonPurple else Color.Transparent,
+                        shape = RoundedCornerShape(topStart = 12.dp, topEnd = 12.dp),
+                    )
+                    .clickable { onTabClick(account) }
+                    .padding(horizontal = 10.dp, vertical = 8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Box {
+                    AccountAvatar(
+                        initial = account.avatarInitial,
+                        accentColor = accent,
+                        size = 28.dp,
+                        bitmap = account.avatarBitmap,
+                    )
+                    if (account.unreadCount > 0) {
+                        Badge(
+                            containerColor = MuseHubColors.Danger,
+                            modifier = Modifier
+                                .align(Alignment.TopEnd)
+                                .size(14.dp),
+                        ) {
+                            Text(
+                                text = if (account.unreadCount > 9) "9+" else account.unreadCount.toString(),
+                                style = MaterialTheme.typography.bodySmall,
+                                fontSize = MaterialTheme.typography.bodySmall.fontSize,
+                            )
+                        }
+                    }
+                }
+                Spacer(modifier = Modifier.width(8.dp))
+                Text(
+                    text = account.displayName,
+                    style = MaterialTheme.typography.labelMedium,
+                    fontWeight = if (isActive) FontWeight.Bold else FontWeight.Normal,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                Spacer(modifier = Modifier.width(4.dp))
+                // Titik merah kecil sebagai penanda tambahan bila ada unread.
+                if (account.unreadCount > 0) {
+                    Box(
+                        modifier = Modifier
+                            .size(8.dp)
+                            .clip(CircleShape)
+                            .background(MuseHubColors.Danger)
+                    )
+                }
+            }
+        }
+    }
+    // Garis pemisah bawah tab bar.
+    Spacer(
+        modifier = Modifier
+            .fillMaxWidth()
+            .height(1.dp)
+            .background(MaterialTheme.colorScheme.outline)
+    )
+}

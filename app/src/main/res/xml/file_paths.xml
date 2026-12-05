@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  FileProvider paths untuk Muse Hub.
+  - "downloads": folder Download publik (file hasil download WebView
+    + file lain di Downloads) — dipakai RealFileRepository untuk
+    ACTION_VIEW / ACTION_SEND.
+  - "internal": filesDir aplikasi (cadangan — mis. avatar/file internal
+    bila kelak dibagikan lewat FileProvider).
+-->
+<paths>
+    <external-path
+        name="downloads"
+        path="Download/" />
+    <files-path
+        name="internal"
+        path="." />
+</paths>
