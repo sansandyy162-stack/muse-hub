@@ -15,8 +15,8 @@ data class Account(
     val email: String,
     /** Sisa token free, 0..100 (%). */
     val freeTokenPercent: Int,
-    /** Pemakaian token tambahan, 0..100 (% dari total token tambahan). */
-    val extraTokenUsedPercent: Int,
+    /** Pemakaian token tambahan, 0..100 (% dari total token tambahan). null = belum terbaca (bukan 0% palsu). */
+    val extraTokenUsedPercent: Int?,
     /** Total token tambahan, mis. "29B". Ditampilkan apa adanya. */
     val extraTokenTotalLabel: String,
     /** Jumlah pesan belum dibaca; 0 = tidak ada badge. */

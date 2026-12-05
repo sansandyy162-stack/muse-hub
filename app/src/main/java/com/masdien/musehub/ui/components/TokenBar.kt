@@ -7,7 +7,6 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
@@ -26,11 +25,20 @@ import com.masdien.musehub.ui.theme.MuseHubColors
  *   merah <20%).
  * - Extra Token: JUMLAH PEMAKAIAN dari total token tambahan
  *   ("Extra: terpakai 1% dari 29B").
+ *
+ * Aturan tampilan (bug v1.0.0 — jumlah token tambahan tidak muncul):
+ * - Baris Extra SELALU tampil, di baris SENDIRI (sebelumnya sebaris
+ *   dengan Free sehingga bisa terpotong di kartu sempit).
+ * - Ada data → tampilkan nilainya. Tidak ada data
+ *   (`extraTokenUsedPercent == null`) → "Extra: belum terbaca".
+ * - JANGAN pernah menampilkan 0% palsu sebagai data asli: 0% asli
+ *   (terbaca 0% terpakai) dan "belum terbaca" (null) dibedakan.
+ * - Bar tipis pemakaian Extra hanya tampil bila ada data.
  */
 @Composable
 fun TokenBar(
     freeTokenPercent: Int,
-    extraTokenUsedPercent: Int,
+    extraTokenUsedPercent: Int?,
     extraTokenTotalLabel: String,
     modifier: Modifier = Modifier,
 ) {
@@ -47,12 +55,6 @@ fun TokenBar(
                 style = MaterialTheme.typography.bodyMedium,
                 fontWeight = FontWeight.Bold,
                 color = tokenColor,
-            )
-            Spacer(modifier = Modifier.width(16.dp))
-            Text(
-                text = "Extra: terpakai $extraTokenUsedPercent% dari $extraTokenTotalLabel",
-                style = MaterialTheme.typography.bodyMedium,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
         }
         Spacer(modifier = Modifier.height(6.dp))
@@ -72,22 +74,38 @@ fun TokenBar(
                     .background(tokenColor)
             )
         }
-        // Bar pemakaian token tambahan (tipis, warna aksen ungu).
-        Spacer(modifier = Modifier.height(4.dp))
-        Box(
-            modifier = Modifier
-                .fillMaxWidth()
-                .height(4.dp)
-                .clip(RoundedCornerShape(2.dp))
-                .background(MaterialTheme.colorScheme.surfaceVariant)
-        ) {
+        // Baris Extra — selalu tampil, baris sendiri.
+        Spacer(modifier = Modifier.height(6.dp))
+        Text(
+            text = when {
+                extraTokenUsedPercent != null && extraTokenTotalLabel.isNotBlank() ->
+                    "Extra: terpakai $extraTokenUsedPercent% dari $extraTokenTotalLabel"
+                extraTokenUsedPercent != null ->
+                    "Extra: terpakai $extraTokenUsedPercent%"
+                else -> "Extra: belum terbaca"
+            },
+            style = MaterialTheme.typography.bodyMedium,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+        // Bar pemakaian token tambahan (tipis, warna aksen ungu) —
+        // hanya bila ada data.
+        if (extraTokenUsedPercent != null) {
+            Spacer(modifier = Modifier.height(4.dp))
             Box(
                 modifier = Modifier
-                    .fillMaxWidth(extraTokenUsedPercent / 100f)
+                    .fillMaxWidth()
                     .height(4.dp)
                     .clip(RoundedCornerShape(2.dp))
-                    .background(Color(0xFF8B5CF6))
-            )
+                    .background(MaterialTheme.colorScheme.surfaceVariant)
+            ) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth(extraTokenUsedPercent / 100f)
+                        .height(4.dp)
+                        .clip(RoundedCornerShape(2.dp))
+                        .background(Color(0xFF8B5CF6))
+                )
+            }
         }
     }
 }

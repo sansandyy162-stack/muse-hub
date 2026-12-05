@@ -69,6 +69,10 @@ interface TokenProvider {
  * → used = 1, total = `"29B"`. `"Tanpa batas"` / `"Never expires"` →
  * null / `""` (tidak ada pemakaian yang bisa dihitung).
  *
+ * Toleransi (bug v1.0.0): label live tidak selalu berbentuk kanonik —
+ * terima juga bentuk `"used 1%"` dan label tanpa `%` sama sekali
+ * (saat itu pemakaian = null/"belum terbaca", BUKAN 0% palsu).
+ *
  * Satu-satunya tempat parse ini hidup — dipakai [ServerActionTokenProvider]
  * dan [TokenBridge] supaya keduanya menafsirkan teks yang sama dengan
  * cara yang sama.
@@ -78,15 +82,21 @@ internal fun parseExtraUsedPercent(extraText: String): Int? {
         extraText.contains("never expires", ignoreCase = true)
     ) return null
     val match = Regex("""(\d+)\s*%\s*used""", RegexOption.IGNORE_CASE).find(extraText)
+        ?: Regex("""used\s*(\d+)\s*%""", RegexOption.IGNORE_CASE).find(extraText)
         ?: return null
     val value = match.groupValues[1].toIntOrNull() ?: return null
     return value.coerceIn(0, 100)
 }
 
-/** Label total token tambahan dari `extraText`, mis. `"29B"` dari `"1% used (29B tokens left)"`. */
+/**
+ * Label total token tambahan dari `extraText`, mis. `"29B"` dari
+ * `"1% used (29B tokens left)"` maupun dari `"29B tokens left"`
+ * tanpa kurung (bug v1.0.0: label tanpa kurung sebelumnya gagal
+ * di-parse sehingga total tampil kosong).
+ */
 internal fun parseExtraTotalLabel(extraText: String): String {
     val match = Regex(
-        """\(\s*(\d+(?:\.\d+)?\s*[A-Za-z]*)\s+tokens?\s+left\s*\)""",
+        """\(?\s*(\d+(?:\.\d+)?\s*[A-Za-z]*)\s+tokens?\s+left\s*\)?""",
         RegexOption.IGNORE_CASE,
     ).find(extraText) ?: return ""
     return match.groupValues[1].replace(" ", "")

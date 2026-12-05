@@ -46,6 +46,7 @@ import com.masdien.musehub.model.Account
 import com.masdien.musehub.ui.components.AccountAvatar
 import com.masdien.musehub.ui.components.SwitchPill
 import com.masdien.musehub.ui.theme.MuseHubColors
+import com.masdien.musehub.ui.theme.isDarkScheme
 
 /**
  * Layar chat — WebView dibatasi, header atas seperti tab browser.
@@ -96,6 +97,9 @@ fun ChatScreen(
                     text = activeAccount?.displayName ?: "Muse",
                     style = MaterialTheme.typography.titleMedium,
                     fontWeight = FontWeight.Bold,
+                    // Warna eksplisit sadar-tema (bug v1.0.0): onSurface
+                    // skema = broken white #F5F5F0 (gelap) / hitam (terang).
+                    color = MaterialTheme.colorScheme.onSurface,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                     modifier = Modifier.weight(1f),
@@ -196,6 +200,14 @@ fun BrowserTabBar(
     onTabClick: (Account) -> Unit,
     modifier: Modifier = Modifier,
 ) {
+    // Warna teks + latar tab aktif yang eksplisit per-tema (bug v1.0.0:
+    // teks tab tidak terlihat di tema gelap). Nilai dicek di Color.kt:
+    // gelap → broken white #F5F5F0 di atas tab aktif 0xFF2A3040
+    // (lebih terang dari bar 0xFF1F2433); terang → hitam di atas putih.
+    val isDark = isDarkScheme()
+    val tabTextColor = if (isDark) MuseHubColors.TabTextDark else MuseHubColors.TabTextLight
+    val activeTabBackground =
+        if (isDark) MuseHubColors.TabActiveDark else MuseHubColors.TabActiveLight
     LazyRow(
         modifier = modifier
             .fillMaxWidth()
@@ -210,7 +222,7 @@ fun BrowserTabBar(
                     .padding(end = 8.dp)
                     .clip(RoundedCornerShape(topStart = 12.dp, topEnd = 12.dp))
                     .background(
-                        if (isActive) MaterialTheme.colorScheme.surface
+                        if (isActive) activeTabBackground
                         else Color.Transparent
                     )
                     .border(
@@ -240,6 +252,8 @@ fun BrowserTabBar(
                                 text = if (account.unreadCount > 9) "9+" else account.unreadCount.toString(),
                                 style = MaterialTheme.typography.bodySmall,
                                 fontSize = MaterialTheme.typography.bodySmall.fontSize,
+                                // Putih di atas merah (Danger) di kedua tema.
+                                color = Color.White,
                             )
                         }
                     }
@@ -249,6 +263,9 @@ fun BrowserTabBar(
                     text = account.displayName,
                     style = MaterialTheme.typography.labelMedium,
                     fontWeight = if (isActive) FontWeight.Bold else FontWeight.Normal,
+                    // Warna eksplisit sadar-tema (bug v1.0.0) — jangan
+                    // andalkan warna default yang diwariskan.
+                    color = tabTextColor,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                 )

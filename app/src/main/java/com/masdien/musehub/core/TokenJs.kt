@@ -247,16 +247,63 @@ object TokenJs {
       plan = rawPlan.replace(/\s+plan\s*$/i, '');
       plan = plan.charAt(0).toUpperCase() + plan.slice(1);
     }
+    // --- Token tambahan: cari label dari beberapa nama field yang
+    // mungkin (bentuk respons SA bisa berubah), lalu normalisasi ke
+    // bentuk kanonik "X% used (YT tokens left)" bila bisa dihitung.
+    // Bug v1.0.0: label live tidak selalu mengandung '%' sehingga
+    // pemakaian tidak pernah ter-parse di Kotlin.
     var additionalText = '';
-    var addPct = null;
-    if (typeof sub.topupRowValueLabel === 'string') additionalText = sub.topupRowValueLabel;
-    else if (typeof usage.topupRowValueLabel === 'string') additionalText = usage.topupRowValueLabel;
-    addPct = pctFromLabel(additionalText);
-    if (addPct === null && typeof usage.topupTotal === 'number' &&
-        typeof usage.topupBalance === 'number' && usage.topupTotal > 0) {
-      addPct = Math.round(100 * (1 - usage.topupBalance / usage.topupTotal));
-      additionalText = addPct + '% used (' + usage.topupBalance + ' tokens left)';
+    var topupLabelCandidates = [
+      sub.topupRowValueLabel, usage.topupRowValueLabel,
+      sub.topupRowLabel, usage.topupRowLabel,
+      sub.topupUsageLabel, usage.topupUsageLabel,
+      sub.additionalTokensLabel, usage.additionalTokensLabel
+    ];
+    for (var ti = 0; ti < topupLabelCandidates.length; ti++) {
+      if (typeof topupLabelCandidates[ti] === 'string' && topupLabelCandidates[ti]) {
+        additionalText = topupLabelCandidates[ti];
+        break;
+      }
     }
+    var addPct = pctFromLabel(additionalText);
+    // Jumlah token dari angka maupun string bersufiks ("29B", "1.5B",
+    // "500M", "12000") — total/saldo bisa berbentuk string di respons.
+    function tokensAmount(v) {
+      if (typeof v === 'number' && isFinite(v)) return v;
+      if (typeof v !== 'string') return null;
+      var m = v.replace(/,/g, '').match(/(\d+(?:\.\d+)?)\s*([KMB])?/i);
+      if (!m) return null;
+      var n = parseFloat(m[1]);
+      var suf = (m[2] || '').toUpperCase();
+      if (suf === 'B') n *= 1e9;
+      else if (suf === 'M') n *= 1e6;
+      else if (suf === 'K') n *= 1e3;
+      return n;
+    }
+    function tokensShortLabel(v) {
+      if (typeof v === 'string' && v) return v.replace(/,/g, '').trim();
+      if (typeof v === 'number' && isFinite(v)) {
+        if (v >= 1e9) return (Math.round(v / 1e8) / 10) + 'B';
+        if (v >= 1e6) return (Math.round(v / 1e5) / 10) + 'M';
+        return String(Math.round(v));
+      }
+      return '';
+    }
+    if (addPct === null) {
+      var topTotal = tokensAmount(usage.topupTotal);
+      if (topTotal === null) topTotal = tokensAmount(sub.topupTotal);
+      var topBal = tokensAmount(usage.topupBalance);
+      if (topBal === null) topBal = tokensAmount(sub.topupBalance);
+      if (topTotal !== null && topTotal > 0 && topBal !== null && topBal >= 0) {
+        addPct = Math.round(100 * (1 - topBal / topTotal));
+        if (addPct < 0) addPct = 0;
+        if (addPct > 100) addPct = 100;
+        additionalText = addPct + '% used (' + tokensShortLabel(topBal) + ' tokens left)';
+      }
+    }
+    // Label mentah "29B tokens left" (tanpa %) tetap dibawa apa adanya
+    // — Kotlin mem-parse totalnya; pemakaian jadi null ("belum terbaca")
+    // bila tidak bisa dihitung, bukan 0% palsu.
     var unlimited = !!(usage.unlimited || sub.unlimited ||
       (typeof sub.usageRowValueLabel === 'string' && /unlimited/i.test(sub.usageRowValueLabel)) ||
       (typeof additionalText === 'string' && /unlimited/i.test(additionalText)));

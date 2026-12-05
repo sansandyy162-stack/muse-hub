@@ -34,6 +34,20 @@ object MuseHubColors {
     val LightTextSecondary = Color(0xFF5B6478)
     val LightTopBar = Color(0xFFFFFFFF)
 
+    // Teks header tab WebView — keputusan user 5 Des 2026 (bug v1.0.0):
+    // tema gelap → broken white, tema terang → hitam. Dipakai eksplisit
+    // di ChatScreen + sebagai onSurface/onBackground skema (Theme.kt),
+    // supaya teks otomatis ikut tema dan tidak pernah gelap-di-atas-hitam.
+    val TabTextDark = Color(0xFFF5F5F0)
+    val TabTextLight = Color(0xFF000000)
+
+    // Latar tab AKTIF di header tab browser (ChatScreen): harus jelas
+    // beda dari latar bar (surfaceVariant) di KEDUA tema.
+    // Dark: 0xFF2A3040 lebih terang dari bar 0xFF1F2433.
+    // Light: putih, beda dari bar 0xFFEDEFF7.
+    val TabActiveDark = Color(0xFF2A3040)
+    val TabActiveLight = Color(0xFFFFFFFF)
+
     // Status.
     val Danger = Color(0xFFEF4444)
     val Warning = Color(0xFFEAB308)

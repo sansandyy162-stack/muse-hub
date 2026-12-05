@@ -13,8 +13,8 @@ private val DarkScheme = darkColorScheme(
     background = MuseHubColors.DarkBackground,
     surface = MuseHubColors.DarkSurface,
     surfaceVariant = MuseHubColors.DarkSurfaceVariant,
-    onBackground = MuseHubColors.DarkText,
-    onSurface = MuseHubColors.DarkText,
+    onBackground = MuseHubColors.TabTextDark,
+    onSurface = MuseHubColors.TabTextDark,
     onSurfaceVariant = MuseHubColors.DarkTextSecondary,
     outline = MuseHubColors.DarkBorder,
     error = MuseHubColors.Danger,
@@ -27,12 +27,23 @@ private val LightScheme = lightColorScheme(
     background = MuseHubColors.LightBackground,
     surface = MuseHubColors.LightSurface,
     surfaceVariant = MuseHubColors.LightSurfaceVariant,
-    onBackground = MuseHubColors.LightText,
-    onSurface = MuseHubColors.LightText,
+    onBackground = MuseHubColors.TabTextLight,
+    onSurface = MuseHubColors.TabTextLight,
     onSurfaceVariant = MuseHubColors.LightTextSecondary,
     outline = MuseHubColors.LightBorder,
     error = MuseHubColors.Danger,
 )
+
+/**
+ * True bila skema GELAP sedang aktif. Dikenali dari warna background
+ * skema (kedua skema memakai background yang berbeda) — bukan dari
+ * sistem, karena tema Muse Hub dikendalikan toggle di drawer, bukan
+ * mengikuti sistem. Dipakai komponen yang butuh warna eksplisit
+ * per-tema (mis. latar tab aktif di ChatScreen).
+ */
+@Composable
+fun isDarkScheme(): Boolean =
+    MaterialTheme.colorScheme.background == MuseHubColors.DarkBackground
 
 /**
  * Tema Muse Hub. Dark neon adalah tema utama (default); light tersedia

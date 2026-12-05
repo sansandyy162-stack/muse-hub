@@ -50,7 +50,10 @@ fun loadDashboardAccounts(context: Context): List<Account> {
             email = store.getEmail(entry.slotId),
             // -1 = belum terbaca; kartu menanganinya secara eksplisit.
             freeTokenPercent = token.remainingPct,
-            extraTokenUsedPercent = parseExtraUsedPercent(token.extraText) ?: 0,
+            // null = belum terbaca — JANGAN di-coerce ke 0 (bug v1.0.0:
+            // 0% palsu + total kosong membuat jumlah token tambahan
+            // tidak pernah muncul).
+            extraTokenUsedPercent = parseExtraUsedPercent(token.extraText),
             extraTokenTotalLabel = parseExtraTotalLabel(token.extraText),
             unreadCount = stats.unread,
             lastOpenedLabel = formatRelativeTime(stats.lastOpenedAt),
