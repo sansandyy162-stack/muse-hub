@@ -9,6 +9,11 @@
     <uses-permission android:name="android.permission.READ_MEDIA_IMAGES" />
     <uses-permission android:name="android.permission.READ_MEDIA_VIDEO" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <!-- R2 relay (v1.0.9): foreground service round relay
+         (RelayService, dataSync) — round tetap berjalan saat aplikasi
+         di background. -->
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />
     <!-- v1.0.8: instalasi APK dari menu File Download (Android 8+).
          Tanpa ini, ACTION_VIEW .apk dari aplikasi ditolak sistem. -->
     <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
@@ -99,6 +104,16 @@
             android:configChanges="orientation|screenSize|keyboardHidden"
             android:exported="false"
             android:process=":acc_10" />
+
+        <!-- R2 relay (v1.0.9): foreground service round relay antar agen.
+             Proses utama (bukan :acc_*) — engine + RoomStore dipakai
+             bersama UI; cookie tiap akun dibaca dari file WebView-nya.
+             dataSync: round diminta user dari UI room, bisa berjalan
+             lama (10 giliran × ~90 dtk streaming). -->
+        <service
+            android:name=".core.relay.RelayService"
+            android:foregroundServiceType="dataSync"
+            android:exported="false" />
 
         <!-- FileProvider untuk membuka/membagikan file download.
              CATATAN: file res/xml/file_paths.xml dibuat pekerja lain;
