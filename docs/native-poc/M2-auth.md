@@ -5,9 +5,8 @@ dapatkan kredensial gateway (wake → lease-vm → token → notary
 cadangan), dengan cache 240 detik dan deteksi CVM.
 
 Status: **SELESAI — kode + unit test hermetic + CI hijau** (run
-PENDING — isi nomor run setelah CI selesai; lihat "Bukti" di bawah).
-Tidak ada APK yang dirilis untuk M2. Tidak ada perubahan pada alur
-WebView / Dashboard / Chat.
+47523024334). Tidak ada APK yang dirilis untuk M2. Tidak ada
+perubahan pada alur WebView / Dashboard / Chat.
 
 > Acuan: `docs/ldjx7-feasibility.md` §2 (cookie + header) dan §3
 > (`fetch_gateway_creds`), plus `protocol_muse.rs` di
@@ -121,7 +120,9 @@ Yang diuji (27 test — gabung dengan 8 test M1 = 35 test total):
 ## Bukti
 
 - CI GitHub Actions (workflow `build-apk.yml`, langkah
-  `testDebugUnitTest`): run **PENDING — isi setelah push**.
+  `testDebugUnitTest`): run **47523024334 HIJAU** —
+  `testDebugUnitTest` (35/35 test: 27 M2 + 8 M1) + `assembleRelease`.
+  Commit `6ae9d25` (main).
 - Lokal: tidak bisa dijalankan — VM ini tidak punya Java/Android
   SDK dan `muse.ai` diblokir dari VM, jadi CI adalah satu-satunya
   verifikasi build+test.
@@ -143,8 +144,10 @@ Yang diuji (27 test — gabung dengan 8 test M1 = 35 test total):
   (`ComparisonFailure: expected dummy-auth-token but was tok-1`).
   Akar masalah: bug TEST, bukan kode — test memakai token stub
   `tok-1` tapi `assertOutcomeOk` default mengharapkan
-  `dummy-auth-token`. Perbaikan (commit PENDING): teruskan
+  `dummy-auth-token`. Perbaikan (commit `6ae9d25`): teruskan
   `authToken = "tok-1"` ke assert.
+- Run 47523024334 (commit `6ae9d25`): **HIJAU** —
+  `testDebugUnitTest` 35/35 (27 M2 + 8 M1) + `assembleRelease`.
 
 ## Yang BUTUH tes live di HP (untuk M4)
 
