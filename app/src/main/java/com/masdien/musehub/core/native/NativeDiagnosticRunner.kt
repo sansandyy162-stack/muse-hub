@@ -455,7 +455,7 @@ class NativeDiagnosticRunner(
 
         // Langkah 4 + 5 — WS + handshake, lalu kirim "OK".
         return runSendSteps(
-            slotId, accountName, steps, emit,
+            slotId, accountName, steps, { step -> emit(step) },
             getCreds = { force -> authClient.fetchGatewayCreds(cookie, force) },
         )
     }
@@ -516,7 +516,9 @@ class NativeDiagnosticRunner(
         }
         val duration = clock.nowMillis() - start
         return finishSendSteps(
-            emit, report, result, start, firstTextAtMs, duration,
+            { step -> emit(step) },
+            { pendingResult, replyResult -> report(pendingResult, replyResult) },
+            result, start, firstTextAtMs, duration,
             approvalStep = true,
         )
     }
@@ -548,7 +550,9 @@ class NativeDiagnosticRunner(
         }
         val duration = clock.nowMillis() - start
         return finishSendSteps(
-            emit, report, result, start, firstTextAtMs, duration,
+            emit,
+            { pendingResult, replyResult -> report(pendingResult, replyResult) },
+            result, start, firstTextAtMs, duration,
             approvalStep = false,
         )
     }
@@ -559,8 +563,8 @@ class NativeDiagnosticRunner(
      * APPROVAL bila outcome NeedsApproval.
      */
     private fun finishSendSteps(
-        emit: (DiagnosticStepResult) -> Unit,
-        report: (PendingApprovalInfo?, String?) -> DiagnosticReport,
+        emitStep: (DiagnosticStepResult) -> Unit,
+        buildReport: (PendingApprovalInfo?, String?) -> DiagnosticReport,
         result: StreamReplyResult,
         start: Long,
         firstTextAtMs: Long?,
@@ -570,19 +574,19 @@ class NativeDiagnosticRunner(
         if (result.attemptIndex < 0) {
             // Koneksi WS + handshake tidak pernah terbentuk.
             val status = outcomeStatus(result.outcome)
-            emit(
+            emitStep(
                 DiagnosticStepResult(
                     DiagnosticStepId.WS_HANDSHAKE, status, result.connectDurationMs,
                     outcomeMessage(result.outcome),
                 ),
             )
-            emit(
+            emitStep(
                 DiagnosticStepResult(
                     DiagnosticStepId.SEND_REPLY, DiagnosticStepStatus.SKIPPED, null,
                     "Dilewati karena koneksi WS gagal",
                 ),
             )
-            return report(null, null)
+            return buildReport(null, null)
         }
         val wsDetail = "percobaan ${result.attemptIndex + 1} " +
             if (result.usedDefaultUrl) {
@@ -591,7 +595,7 @@ class NativeDiagnosticRunner(
                 "(gateway lease ${result.gatewayHost ?: "?"}) · " +
                     "wss://${result.gatewayHost ?: "(host tidak dikenal)"}/v1/noise · handshake Noise OK"
             }
-        emit(
+        emitStep(
             DiagnosticStepResult(
                 DiagnosticStepId.WS_HANDSHAKE, DiagnosticStepStatus.OK,
                 result.connectDurationMs, wsDetail,
@@ -605,7 +609,7 @@ class NativeDiagnosticRunner(
         val finishDetail = result.finishNote ?: "—"
         when (val outcome = result.outcome) {
             is NativeOutcome.Ok -> {
-                emit(
+                emitStep(
                     DiagnosticStepResult(
                         DiagnosticStepId.SEND_REPLY, DiagnosticStepStatus.OK, streamDuration,
                         "balasan diterima · $firstTextDetail · $finishDetail · $decodeDetail · " +
@@ -613,14 +617,14 @@ class NativeDiagnosticRunner(
                     ),
                 )
                 if (approvalStep) {
-                    emit(
+                    emitStep(
                         DiagnosticStepResult(
                             DiagnosticStepId.APPROVAL, DiagnosticStepStatus.OK, duration,
                             "keputusan allow_once terkirim, streaming dilanjutkan sampai selesai",
                         ),
                     )
                 }
-                return report(null, outcome.data)
+                return buildReport(null, outcome.data)
             }
             is NativeOutcome.NeedsApproval -> {
                 val pending = PendingApprovalInfo(
@@ -631,7 +635,7 @@ class NativeDiagnosticRunner(
                     messageRevision = outcome.approval.messageRevision,
                     allowAlwaysScope = outcome.approval.allowAlwaysScope,
                 )
-                emit(
+                emitStep(
                     DiagnosticStepResult(
                         DiagnosticStepId.SEND_REPLY, DiagnosticStepStatus.NEEDS_APPROVAL,
                         streamDuration,
@@ -639,48 +643,48 @@ class NativeDiagnosticRunner(
                             "teks sejauh ini: “${DiagnosticRedaction.truncateReply(outcome.partialText, 200)}”",
                     ),
                 )
-                emit(
+                emitStep(
                     DiagnosticStepResult(
                         DiagnosticStepId.APPROVAL, DiagnosticStepStatus.NEEDS_APPROVAL, null,
                         "${outcome.approval.summary} · opsi: ${pending.optionLabels.joinToString(", ")} · " +
                             "ketuk “Izinkan sekali” hanya bila Anda setuju — tidak ada keputusan otomatis",
                     ),
                 )
-                return report(pending, outcome.partialText)
+                return buildReport(pending, outcome.partialText)
             }
             is NativeOutcome.NeedsAuth -> {
-                emit(
+                emitStep(
                     DiagnosticStepResult(
                         DiagnosticStepId.SEND_REPLY, DiagnosticStepStatus.NEEDS_AUTH,
                         streamDuration, "${outcome.message} · $decodeDetail",
                     ),
                 )
                 if (approvalStep) {
-                    emit(
+                    emitStep(
                         DiagnosticStepResult(
                             DiagnosticStepId.APPROVAL, DiagnosticStepStatus.NEEDS_AUTH,
                             duration, outcome.message,
                         ),
                     )
                 }
-                return report(null, null)
+                return buildReport(null, null)
             }
             is NativeOutcome.FallbackWebView -> {
-                emit(
+                emitStep(
                     DiagnosticStepResult(
                         DiagnosticStepId.SEND_REPLY, DiagnosticStepStatus.FALLBACK,
                         streamDuration, "${outcome.message} · $decodeDetail",
                     ),
                 )
                 if (approvalStep) {
-                    emit(
+                    emitStep(
                         DiagnosticStepResult(
                             DiagnosticStepId.APPROVAL, DiagnosticStepStatus.FALLBACK,
                             duration, outcome.message,
                         ),
                     )
                 }
-                return report(null, null)
+                return buildReport(null, null)
             }
         }
     }
