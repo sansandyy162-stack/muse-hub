@@ -63,10 +63,10 @@ object DiagnosticRedaction {
     fun truncateReply(text: String, maxChars: Int = 500): String =
         if (text.length <= maxChars) text else text.take(maxChars) + "…"
 
-    /** Format durasi milidetik untuk tampilan ("120 mdtk" / "1,2 dtk"). */
+    /** Format durasi milidetik untuk tampilan ("120 mdtk" / "1,5 dtk"). */
     fun formatDuration(durationMs: Long?): String {
         if (durationMs == null || durationMs < 0) return "—"
         return if (durationMs < 1_000) "$durationMs mdtk"
-        else "%.1f dtk".format(durationMs / 1_000.0)
+        else String.format(java.util.Locale("in", "ID"), "%.1f dtk", durationMs / 1_000.0)
     }
 }
