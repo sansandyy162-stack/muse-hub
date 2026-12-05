@@ -22,15 +22,26 @@ class SymmetricState(protocolName: String) {
 
     private val cipherState = CipherState()
 
-    /** Chaining key — awalnya HASH(protocol_name). */
+    /** Chaining key — awalnya nama protokol di-padding nol (atau HASH-nya bila > 32 byte). */
     private var ck: ByteArray
 
     /** Handshake hash — awalnya sama dengan ck. */
     private var h: ByteArray
 
     init {
-        val initial = MessageDigest.getInstance("SHA-256")
-            .digest(protocolName.toByteArray(Charsets.UTF_8))
+        // §5.2 InitializeSymmetric: bila nama protokol ≤ HASHLEN (32),
+        // h = nama + byte nol sampai 32 byte — BUKAN HASH(nama). Hash
+        // hanya dipakai bila nama LEBIH PANJANG dari HASHLEN.
+        // "Noise_XX_25519_AESGCM_SHA256" = 29 byte → di-padding nol.
+        // Versi lama di sini memakai SHA-256(nama): kedua sisi tetap
+        // cocok satu sama lain (round-trip lolos) tapi semua byte mutlak
+        // menyimpang dari spesifikasi → vektor resmi gagal.
+        val nameBytes = protocolName.toByteArray(Charsets.UTF_8)
+        val initial = if (nameBytes.size <= 32) {
+            nameBytes + ByteArray(32 - nameBytes.size)
+        } else {
+            MessageDigest.getInstance("SHA-256").digest(nameBytes)
+        }
         ck = initial.copyOf()
         h = initial.copyOf()
     }

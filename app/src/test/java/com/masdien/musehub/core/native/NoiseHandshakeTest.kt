@@ -334,7 +334,9 @@ class NoiseHandshakeTest {
         assertThrows(NoiseException::class.java) { respRecv.decrypt(ciphertext.copyOf(10)) }
 
         // Kunci salah (transport arah berlawanan) harus gagal.
-        val (_, respSend) = resp.split()
+        // split() responder = (send=c2, receive=c1): elemen PERTAMA
+        // adalah kunci kirim responder (c2), bukan yang kedua.
+        val (respSend, _) = resp.split()
         assertThrows(NoiseException::class.java) { respSend.decryptWithNonce(0, ciphertext) }
 
         // Setelah semua kegagalan itu, ciphertext asli tetap bisa dibaca:
