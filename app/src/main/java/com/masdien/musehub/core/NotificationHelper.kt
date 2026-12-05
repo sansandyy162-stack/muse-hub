@@ -159,20 +159,22 @@ object NotificationHelper {
      * `res/drawable/ic_notification_large.xml`); selama belum ada,
      * return null dan notifikasi tampil dengan small icon saja.
      */
-    private fun largeIconBitmap(context: Context): Bitmap? = try {
-        val resId = context.resources.getIdentifier(
-            "ic_notification_large", "drawable", context.packageName,
-        )
-        if (resId == 0) return null
-        val drawable = context.getDrawable(resId) ?: return null
-        val bitmap = Bitmap.createBitmap(
-            LARGE_ICON_SIZE_PX, LARGE_ICON_SIZE_PX, Bitmap.Config.ARGB_8888,
-        )
-        val canvas = Canvas(bitmap)
-        drawable.setBounds(0, 0, LARGE_ICON_SIZE_PX, LARGE_ICON_SIZE_PX)
-        drawable.draw(canvas)
-        bitmap
-    } catch (e: Exception) {
-        null
+    private fun largeIconBitmap(context: Context): Bitmap? {
+        return try {
+            val resId = context.resources.getIdentifier(
+                "ic_notification_large", "drawable", context.packageName,
+            )
+            if (resId == 0) return null
+            val drawable = context.getDrawable(resId) ?: return null
+            val bitmap = Bitmap.createBitmap(
+                LARGE_ICON_SIZE_PX, LARGE_ICON_SIZE_PX, Bitmap.Config.ARGB_8888,
+            )
+            val canvas = Canvas(bitmap)
+            drawable.setBounds(0, 0, LARGE_ICON_SIZE_PX, LARGE_ICON_SIZE_PX)
+            drawable.draw(canvas)
+            bitmap
+        } catch (e: Exception) {
+            null
+        }
     }
 }

@@ -9,14 +9,17 @@ import android.content.IntentFilter
 import android.net.Uri
 import android.os.Bundle
 import android.webkit.CookieManager
-import android.webkit.FileChooserParams
 import android.webkit.ValueCallback
 import android.webkit.WebChromeClient
+import android.webkit.WebChromeClient.FileChooserParams
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import androidx.activity.ComponentActivity
+import androidx.activity.OnBackPressedCallback
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.setValue
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.Lifecycle
 import com.masdien.musehub.BuildConfig
@@ -78,6 +81,10 @@ open class ChatActivity : ComponentActivity() {
          * `setRangeText` + dispatch event `input` (bubbles).
          */
         const val ENTER_NEWLINE_JS = """(function(){if(window.__museEnterNewline)return;window.__museEnterNewline=true;document.addEventListener('keydown',function(e){if(e.key!=='Enter'||e.shiftKey||e.ctrlKey||e.altKey||e.metaKey)return;if(!e.isTrusted)return;var t=e.target;if(!t)return;var editable=t.tagName==='TEXTAREA'||t.isContentEditable;if(!editable)return;e.preventDefault();e.stopPropagation();try{if(document.execCommand('insertText',false,'\n'))return;}catch(err){}try{if(typeof t.setRangeText==='function'){var s=t.selectionStart,en=t.selectionEnd;t.setRangeText('\n',s,en,'end');t.dispatchEvent(new Event('input',{bubbles:true}));}}catch(err2){}},true);})();"""
+
+        /** Nama prefs tema (dibagi dengan MainActivity). */
+        const val THEME_PREFS = "muse_hub_prefs"
+        const val KEY_DARK_THEME = "dark_theme"
     }
 
     protected lateinit var slotId: String
@@ -170,15 +177,20 @@ open class ChatActivity : ComponentActivity() {
         )
 
         // Back: WebView bisa kembali → goBack, kalau tidak → keluar.
-        onBackPressedDispatcher.addCallback(this) {
-            val webView = attachedWebView
-            if (webView?.canGoBack() == true) {
-                webView.goBack()
-            } else {
-                isEnabled = false
-                onBackPressedDispatcher.onBackPressed()
-            }
-        }
+        onBackPressedDispatcher.addCallback(
+            this,
+            object : OnBackPressedCallback(true) {
+                override fun handleOnBackPressed() {
+                    val webView = attachedWebView
+                    if (webView?.canGoBack() == true) {
+                        webView.goBack()
+                    } else {
+                        isEnabled = false
+                        onBackPressedDispatcher.onBackPressed()
+                    }
+                }
+            },
+        )
 
         val darkTheme = getSharedPreferences(THEME_PREFS, Context.MODE_PRIVATE)
             .getBoolean(KEY_DARK_THEME, true)
@@ -248,7 +260,7 @@ open class ChatActivity : ComponentActivity() {
 
     override fun onRequestPermissionsResult(
         requestCode: Int,
-        permissions: Array<out String>,
+        permissions: Array<String>,
         grantResults: IntArray,
     ) {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults)
@@ -339,11 +351,6 @@ open class ChatActivity : ComponentActivity() {
         }
     }
 
-    companion object {
-        /** Nama prefs tema (dibagi dengan MainActivity). */
-        const val THEME_PREFS = "muse_hub_prefs"
-        const val KEY_DARK_THEME = "dark_theme"
-    }
 }
 
 // ----------------------------------------------------------------------
