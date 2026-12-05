@@ -196,37 +196,27 @@ object RoomDisplay {
     }
 
     // ------------------------------------------------------------------
-    // Leader room (keputusan user 6 Des 2026, 00:25 WIB)
+    // Leader room (keputusan user 6 Des 2026, 00:25 WIB + generisitas
+    // 6 Des 00:42 WIB)
     // ------------------------------------------------------------------
 
     /**
-     * Leader default saat buat room: anggota pertama yang dipilih.
      * Leader = peran per-room yang memegang memori room; bisa akun
-     * mana saja (termasuk Dhy) dan bisa diganti kapan saja tanpa
-     * kehilangan memori (memori = store aplikasi, bukan chat akun).
+     * mana saja dan bisa diganti kapan saja tanpa kehilangan memori
+     * (memori = store aplikasi, bukan chat akun).
+     *
+     * GENERIK (6 Des 00:42 WIB): TIDAK ADA leader default dan TIDAK
+     * ADA akun default — nama akun di setup user ini bukan patokan,
+     * pengguna lain punya akun lain. Pemilihan leader HARUS eksplisit
+     * (user mengetuk satu anggota); tidak ada pre-select anggota
+     * pertama. [leaderIsValid] adalah satu-satunya aturan leader di
+     * lapisan tampilan: pilihan valid = slotId yang dipilih user DAN
+     * masih anggota yang dicentang. Resolusi leader room yang sudah
+     * jadi ada di model ([RelayRoom.Room.effectiveLeaderId] —
+     * migrasi room lama tanpa leaderId, wilayah core/relay).
      */
-    fun defaultLeader(selectedSlotIds: List<String>): String? =
-        selectedSlotIds.firstOrNull()
-
-    /**
-     * Leader efektif dari pilihan + daftar anggota — dipakai layar
-     * buat room (belum ada objek Room saat memilih). Padanan model:
-     * [RelayRoom.Room.effectiveLeaderId] (dipakai layar chat room).
-     * Pilihan tersimpan bila slot itu masih anggota, bila tidak =
-     * anggota pertama. Tiap room SELALU punya leader — leader tidak
-     * boleh hilang. Return null hanya bila tanpa anggota (tidak valid).
-     */
-    fun resolveLeader(
+    fun leaderIsValid(
         leaderSlotId: String?,
-        members: List<RelayRoom.Member>,
-    ): String? {
-        if (members.isEmpty()) return null
-        return if (leaderSlotId != null &&
-            members.any { it.slotId == leaderSlotId }
-        ) {
-            leaderSlotId
-        } else {
-            members.first().slotId
-        }
-    }
+        selectedSlotIds: Set<String>,
+    ): Boolean = leaderSlotId != null && leaderSlotId in selectedSlotIds
 }

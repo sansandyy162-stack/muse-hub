@@ -38,10 +38,10 @@ baru). Versi TIDAK di-bump (tetap 1.0.8).
 
 1. Drawer → **Ruang Relay** → daftar room (kosong = ajakan buat room).
 2. **Buat room** → isi nama + centang minimal 2 akun yang sedang
-   login + peran tiap anggota + **pilih LEADER room** (radio di antara
-   anggota yang dicentang, default anggota pertama; leader = akun yang
-   memegang memori room, bisa akun mana saja) → "Lanjut — verifikasi
-   identitas" → layar verifikasi menampilkan nama terdeteksi LIVE per
+   login + peran tiap anggota + **pilih LEADER room secara eksplisit**
+   (radio di antara anggota yang dicentang — TIDAK ADA yang terpilih
+   otomatis; tombol lanjut/buat nonaktif sampai user mengetuk memilih
+   leader) → "Lanjut — verifikasi identitas" → layar verifikasi menampilkan nama terdeteksi LIVE per
    slot (+ peringatan kuning bila belum terdeteksi) + leader yang
    dipilih → "Ya, buat room ini". Tanpa konfirmasi,
    `createRoom(identityConfirmed = true)` tidak pernah dipanggil
@@ -61,16 +61,36 @@ baru). Versi TIDAK di-bump (tetap 1.0.8).
    … Memori room tetap tersimpan di aplikasi.").
    **Lonceng** → pusat notifikasi yang sudah ada (v1.0.5).
 
-## Leader room + memori (keputusan user 6 Des 2026, 00:25 WIB)
+## Leader room + memori (keputusan user 6 Des 2026, 00:25 WIB + generisitas 00:42 WIB)
 
 - Tiap room punya akun LEADER — peran per-room yang dipilih user
-  saat buat room (bisa akun mana saja, termasuk Dhy), bisa diganti
-  kapan saja dari detail room tanpa kehilangan memori.
+  saat buat room (bisa akun mana saja), bisa diganti kapan saja
+  dari detail room tanpa kehilangan memori.
 - Memori room disimpan di aplikasi (source of truth) — bukan di
   chat akun mana pun.
-- **STATUS WIRING (6 Des 00:35 WIB): API domain memori SUDAH
-  mendarat (commit c13f6b2) dan R3 SUDAH beralih** — penyimpanan
-  leader sementara `RoomLeaderPrefs` DIHAPUS:
+- **GENERIK (6 Des 00:42 WIB): TIDAK ADA leader default, TIDAK ADA
+  akun default.** Nama akun di setup user ini bukan patokan —
+  pengguna lain punya akun lain. Pemilihan leader di layar buat room
+  HARUS eksplisit: tidak ada radio yang terpilih otomatis, tombol
+  "Lanjut — verifikasi identitas" dan "Ya, buat room ini" tetap
+  nonaktif sampai user mengetuk memilih satu anggota sebagai leader;
+  bila leader yang dipilih batal dicentang, pilihan leader kembali
+  kosong (tidak diganti otomatis ke anggota lain). Aturan validasi
+  ada di `RoomDisplay.leaderIsValid` (pilihan user + masih anggota
+  yang dicentang) + guard ganda di `onConfirm` sebelum
+  `createRoom` dipanggil. Nama tampil anggota hanya label dari sesi
+  (resolve live via `displayNameFor`) — identitas dipegang slotId,
+  jadi tampilan bekerja untuk akun dengan nama apa pun.
+- **STATUS WIRING:** leader dikirim eksplisit sebagai
+  `createRoom(..., leaderSlotId = <pilihan user, non-null>)` —
+  siap untuk perubahan API generisitas yang akan MEWAJIBKAN
+  `leaderSlotId` (tanpa leader ditolak): pemanggilan R3 sudah
+  non-null, jadi tidak perlu diubah lagi saat signature itu mendarat.
+  Saat ini (6 Des 00:44 WIB) signature di main masih
+  `leaderSlotId: String? = null` — worker generisitas sedang
+  mengubahnya paralel; R3 tidak mengubah file `core/relay/`.
+- **Wiring ke API memori R1b (commit c13f6b2):** penyimpanan leader
+  sementara `RoomLeaderPrefs` SUDAH DIHAPUS.
   - Buat room: leader pilihan user dikirim ke
     `createRoom(..., leaderSlotId = …)` — tersimpan sebagai
     `Room.leaderId` (audit awal LEADER_CHANGED tercatat).
@@ -82,9 +102,6 @@ baru). Versi TIDAK di-bump (tetap 1.0.8).
     tercatat di audit log memori (LEADER_CHANGED) + tetap dicatat
     juga sebagai entri `[Sistem]` di transkrip supaya terlihat di
     layar chat.
-  - Logika murni JVM `RoomDisplay.resolveLeader` / `defaultLeader`
-    tetap dipakai layar buat room (belum ada objek Room saat
-    memilih); padanan modelnya `Room.effectiveLeaderId()`.
 - Layar kelola memori (daftar fakta, pin, retract + alasan, riwayat
   audit) BELUM dibangun — API-nya tersedia
   (`listMemories`/`setMemoryPinned`/`retractMemory`/`listMemoryAudit`)

@@ -84,8 +84,9 @@ fun CreateRoomScreen(
     var loading by remember { mutableStateOf(true) }
     var selected by remember { mutableStateOf(setOf<String>()) }
     var roles by remember { mutableStateOf(mapOf<String, String>()) }
-    // Leader room (keputusan user 6 Des 00:25 WIB): dipilih di antara
-    // anggota yang dicentang, default anggota pertama. Dikirim ke
+    // Leader room (keputusan user 6 Des 00:25 WIB + generisitas
+    // 6 Des 00:42 WIB): dipilih EKSPLISIT di antara anggota yang
+    // dicentang — TIDAK ADA default / pre-select. Dikirim ke
     // createRoom(leaderSlotId = …) — API memori R1b (leader tersimpan
     // di model Room, source of truth = store aplikasi).
     var leader by remember { mutableStateOf<String?>(null) }
@@ -115,12 +116,16 @@ fun CreateRoomScreen(
             RelayRoomManager.MemberInput(slotId, roles[slotId].orEmpty())
         }
 
-    /** Leader efektif: pilihan user bila masih dicentang, bila tidak = anggota pertama. */
-    fun effectiveLeader(): String? =
-        RoomDisplay.resolveLeader(
-            leader,
-            selected.sorted().map { RelayRoom.Member(it) },
-        )
+    /**
+     * Leader = pilihan EKSPLISIT user (keputusan generisitas 6 Des
+     * 00:42 WIB): TIDAK ADA leader default / pre-select. `null` =
+     * user belum memilih — tombol lanjut/buat tetap nonaktif sampai
+     * user mengetuk memilih satu anggota sebagai leader. Leader
+     * dipilih dari akun-akun yang login di aplikasi itu; tidak ada
+     * akun default (nama akun apa pun bisa jadi leader).
+     */
+    fun chosenLeader(): String? =
+        leader?.takeIf { RoomDisplay.leaderIsValid(it, selected) }
 
     /** Nama tampil live satu slot (untuk pemilih leader + preview). */
     fun displayNameOf(slotId: String): String =
@@ -167,14 +172,14 @@ fun CreateRoomScreen(
                 onToggleMember = { slotId ->
                     val next = if (slotId in selected) selected - slotId else selected + slotId
                     selected = next
-                    // Leader yang tidak lagi dicentang diganti anggota pertama.
-                    if (leader != null && leader !in next) {
-                        leader = RoomDisplay.defaultLeader(next.sorted())
-                    }
+                    // Leader yang tidak lagi dicentang = tidak ada
+                    // leader (TIDAK diganti otomatis ke anggota lain —
+                    // pilihan leader eksplisit, tanpa default).
+                    if (leader != null && leader !in next) leader = null
                 },
                 roles = roles,
                 onRoleChange = { slotId, role -> roles = roles + (slotId to role) },
-                leaderSlotId = effectiveLeader(),
+                leaderSlotId = chosenLeader(),
                 onLeaderChange = { leader = it },
                 error = error,
                 onNext = {
@@ -183,6 +188,8 @@ fun CreateRoomScreen(
                         roomName.isBlank() -> error = "Nama room tidak boleh kosong."
                         selected.size < RelayRoomManager.MIN_MEMBERS ->
                             error = "Pilih minimal ${RelayRoomManager.MIN_MEMBERS} anggota."
+                        chosenLeader() == null ->
+                            error = "Pilih leader room dulu — ketuk satu anggota di bawah."
                         else -> scope.launch {
                             val result = runCatching {
                                 withContext(Dispatchers.IO) { manager.previewMembers(inputs()) }
@@ -201,11 +208,21 @@ fun CreateRoomScreen(
 
             else -> CreateRoomPreview(
                 roomName = roomName,
-                leaderName = effectiveLeader()?.let { displayNameOf(it) },
+                leaderName = chosenLeader()?.let { displayNameOf(it) },
+                leaderChosen = chosenLeader() != null,
                 preview = preview,
                 error = error,
                 creating = creating,
                 onConfirm = {
+                    // Guard ganda: tombol buat sudah nonaktif tanpa
+                    // leader, tapi jangan pernah memanggil createRoom
+                    // tanpa leaderSlotId eksplisit (API generisitas
+                    // akan MEWAJIBKANNYA — tanpa leader ditolak).
+                    val chosen = chosenLeader()
+                    if (chosen == null) {
+                        error = "Pilih leader room dulu."
+                        return@CreateRoomPreview
+                    }
                     error = null
                     creating = true
                     scope.launch {
@@ -213,7 +230,7 @@ fun CreateRoomScreen(
                             withContext(Dispatchers.IO) {
                                 manager.createRoom(
                                     roomName, inputs(), identityConfirmed = true,
-                                    leaderSlotId = effectiveLeader(),
+                                    leaderSlotId = chosen,
                                 )
                             }
                         }
@@ -336,16 +353,17 @@ private fun CreateRoomForm(
         if (selected.isNotEmpty()) {
             item {
                 Text(
-                    text = "Leader room",
+                    text = "Leader room (wajib dipilih)",
                     style = MaterialTheme.typography.titleSmall,
                     fontWeight = FontWeight.Bold,
                 )
             }
             item {
                 Text(
-                    text = "Leader = akun yang memegang memori room. Bisa akun mana " +
-                        "saja, dan bisa diganti kapan saja dari detail room tanpa " +
-                        "kehilangan memori.",
+                    text = "Leader = akun yang memegang memori room. Ketuk satu " +
+                        "anggota di bawah — tidak ada leader otomatis, dan room " +
+                        "tidak bisa dibuat sebelum leader dipilih. Leader bisa " +
+                        "diganti kapan saja dari detail room tanpa kehilangan memori.",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
@@ -386,7 +404,9 @@ private fun CreateRoomForm(
         item {
             Button(
                 onClick = onNext,
-                enabled = eligible.isNotEmpty(),
+                // Tombol lanjut nonaktif sampai leader dipilih secara
+                // eksplisit (tanpa leader default).
+                enabled = eligible.isNotEmpty() && leaderSlotId != null,
                 modifier = Modifier.fillMaxWidth(),
             ) { Text("Lanjut — verifikasi identitas") }
             Spacer(modifier = Modifier.height(8.dp))
@@ -404,6 +424,7 @@ private fun CreateRoomForm(
 private fun CreateRoomPreview(
     roomName: String,
     leaderName: String?,
+    leaderChosen: Boolean,
     preview: List<RelayRoomManager.MemberPreview>,
     error: String?,
     creating: Boolean,
@@ -482,7 +503,9 @@ private fun CreateRoomPreview(
         item {
             Button(
                 onClick = onConfirm,
-                enabled = !creating,
+                // Tombol buat nonaktif sampai leader dipilih secara
+                // eksplisit (tanpa leader default).
+                enabled = !creating && leaderChosen,
                 modifier = Modifier.fillMaxWidth(),
             ) {
                 if (creating) {

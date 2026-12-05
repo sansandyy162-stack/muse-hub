@@ -187,29 +187,20 @@ class RoomDisplayTest {
     }
 
     // ------------------------------------------------------------------
-    // Leader room (keputusan user 6 Des 2026, 00:25 WIB)
+    // Leader room (keputusan user 6 Des 2026, 00:25 WIB + generisitas
+    // 6 Des 00:42 WIB — TIDAK ADA leader default / pre-select)
     // ------------------------------------------------------------------
 
     @Test
-    fun leader_defaultAnggotaPertamaYangDipilih() {
-        assertEquals("acc_dhy", RoomDisplay.defaultLeader(listOf("acc_dhy", "acc_elio")))
-        assertEquals(null, RoomDisplay.defaultLeader(emptyList()))
-    }
-
-    @Test
-    fun leader_resolve_pilihanValidMenangBilaTidakAnggotaPertama() {
-        val members = listOf(
-            RelayRoom.Member("acc_dhy", "penulis naskah"),
-            RelayRoom.Member("acc_elio", "editor"),
-            RelayRoom.Member("acc_myon", "riset"),
-        )
-        // Leader bisa akun mana saja — termasuk bukan anggota pertama.
-        assertEquals("acc_elio", RoomDisplay.resolveLeader("acc_elio", members))
-        assertEquals("acc_myon", RoomDisplay.resolveLeader("acc_myon", members))
-        // Pilihan tersimpan yang bukan anggota lagi -> anggota pertama.
-        assertEquals("acc_dhy", RoomDisplay.resolveLeader("acc_hilang", members))
-        assertEquals("acc_dhy", RoomDisplay.resolveLeader(null, members))
-        // Room tanpa anggota -> tidak ada leader.
-        assertEquals(null, RoomDisplay.resolveLeader("acc_dhy", emptyList()))
+    fun leader_hanyaPilihanEksplisitYangValid() {
+        val selected = setOf("acc_dhy", "acc_elio")
+        // Tidak ada yang terpilih = tidak valid (tombol buat nonaktif).
+        assertFalse(RoomDisplay.leaderIsValid(null, selected))
+        // Pilihan user yang masih anggota = valid — akun mana saja.
+        assertTrue(RoomDisplay.leaderIsValid("acc_elio", selected))
+        assertTrue(RoomDisplay.leaderIsValid("acc_dhy", selected))
+        // Pilihan yang bukan anggota / tidak dicentang = tidak valid.
+        assertFalse(RoomDisplay.leaderIsValid("acc_myon", selected))
+        assertFalse(RoomDisplay.leaderIsValid("acc_elio", emptySet()))
     }
 }
