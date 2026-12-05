@@ -7,7 +7,7 @@ Protobuf tulisan tangan, kirim `POST /chat/subscribe` +
 plus sinyal approval dan fungsi decide (Sentinel).
 
 Status: **SELESAI — kode + unit test hermetic + CI hijau** (run
-`TBD` — diisi setelah run hijau; lihat § Bukti). Tidak ada APK
+47525120268). Tidak ada APK
 yang dirilis untuk M3. Tidak ada perubahan pada alur WebView /
 Dashboard / Chat. M1/M2 tidak diubah kecuali `NativeOutcome`
 bertambah satu varian (`NeedsApproval`, sudah diantisipasi dok
@@ -93,16 +93,29 @@ Total baru M3: **91 test** (35 lama M1+M2 → 126 total).
 ## Bukti
 
 - CI GitHub Actions (workflow `build-apk.yml`, langkah
-  `testDebugUnitTest`): run **TBD HIJAU** —
+  `testDebugUnitTest`): run **47525120268 HIJAU** —
   `testDebugUnitTest` (126/126 test: 91 M3 + 35 M1+M2) +
-  `assembleRelease`. Commit `TBD` (main).
+  `assembleRelease`. Commit `c9cef1b` (main).
 - Lokal: tidak bisa dijalankan — VM ini tidak punya Java/Android
   SDK dan `muse.ai` diblokir dari VM, jadi CI adalah satu-satunya
   verifikasi build+test.
 
 ### Riwayat CI (jujur)
 
-- (Diisi bila run pertama merah.)
+- Run 47524506056 (commit `df0c04e`): **MERAH** —
+  `compileDebugKotlin`: dua `companion object` di
+  `MuseNoiseClient`, `ByteString.of(bytes)` tanpa spread, dan
+  `break`/`continue` di dalam lambda inline `run {}`
+  (eksperimental). Perbaikan (commit `9065046`): gabung
+  companion, `ByteString.of(*bytes)`, tanpa break/continue di
+  lambda inline.
+- Run 47524790951 (commit `9065046`): **MERAH** —
+  `compileDebugUnitTestKotlin`: `MuseProtobufTest.kt:63`
+  `buildAppRequestHeaders("POST", "{}")` — argumen String,
+  yang diminta ByteArray. Perbaikan (commit `c9cef1b`):
+  `"{}".toByteArray(Charsets.UTF_8)`.
+- Run 47525120268 (commit `c9cef1b`): **HIJAU** —
+  `testDebugUnitTest` 126/126 + `assembleRelease`.
 
 ## Yang BUTUH tes live di HP (untuk M4 — layar "Native PoC")
 
