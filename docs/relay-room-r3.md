@@ -25,8 +25,9 @@ baru). Versi TIDAK di-bump (tetap 1.0.8).
 
 | File | Isi |
 |---|---|
-| `ui/relay/RoomDisplay.kt` | Logika tampilan MURNI JVM: label header, cuplikan daftar, pemetaan transkrip → kartu/bubble/sistem, status kirim, deteksi round basi |
+| `ui/relay/RoomDisplay.kt` | Logika tampilan MURNI JVM: label header, cuplikan daftar, pemetaan transkrip → kartu/bubble/sistem, status kirim, deteksi round basi, resolve leader |
 | `ui/relay/RelayServiceCheck.kt` | Cek `RelayService` berjalan via ActivityManager (service milik sendiri) |
+| `ui/relay/RoomLeaderPrefs.kt` | Penyimpanan leader SEMENTARA (SharedPreferences per roomId) sampai API memori mendarat — lalu DIHAPUS |
 | `ui/relay/RoomListScreen.kt` | Daftar room (nama, "N Akun Aktif", cuplikan + jam, lencana "Round berjalan") + FAB buat room |
 | `ui/relay/CreateRoomScreen.kt` | Buat room: form → verifikasi identitas → konfirmasi |
 | `ui/relay/RoomChatScreen.kt` | Layar chat room (header dinamis, pesan, input, spanduk status, detail room) |
@@ -38,12 +39,14 @@ baru). Versi TIDAK di-bump (tetap 1.0.8).
 
 1. Drawer → **Ruang Relay** → daftar room (kosong = ajakan buat room).
 2. **Buat room** → isi nama + centang minimal 2 akun yang sedang
-   login + peran tiap anggota → "Lanjut — verifikasi identitas" →
-   layar verifikasi menampilkan nama terdeteksi LIVE per slot (+
-   peringatan kuning bila belum terdeteksi) → "Ya, buat room ini".
-   Tanpa konfirmasi, `createRoom(identityConfirmed = true)` tidak
-   pernah dipanggil (manager menolak). Sesudah dibuat, langsung masuk
-   layar chat room itu.
+   login + peran tiap anggota + **pilih LEADER room** (radio di antara
+   anggota yang dicentang, default anggota pertama; leader = akun yang
+   memegang memori room, bisa akun mana saja) → "Lanjut — verifikasi
+   identitas" → layar verifikasi menampilkan nama terdeteksi LIVE per
+   slot (+ peringatan kuning bila belum terdeteksi) + leader yang
+   dipilih → "Ya, buat room ini". Tanpa konfirmasi,
+   `createRoom(identityConfirmed = true)` tidak pernah dipanggil
+   (manager menolak). Sesudah dibuat, langsung masuk layar chat room itu.
 3. **Kirim pesan** → ketik pesan (boleh `@NamaAnggota` untuk
    mengarahkan giliran ke satu anggota, R2) → kirim → round dimulai
    (`RelayService.startRound`, maxTurns = 10); balasan + entri
@@ -53,8 +56,34 @@ baru). Versi TIDAK di-bump (tetap 1.0.8).
    menu [+] → "Hentikan round"). Stop berlaku di batas giliran
    berikutnya — giliran yang sedang streaming diselesaikan dulu
    (balasannya tetap dicatat).
-5. **Info (i)** → dialog detail room (anggota + peran, nama live).
+5. **Info (i)** → dialog detail room (anggota + peran, nama live) +
+   **ganti leader**: ketuk radio anggota lain — pergantian dicatat
+   sebagai entri `[Sistem]` di transkrip ("Leader room diganti ke
+   … Memori room tetap tersimpan di aplikasi.").
    **Lonceng** → pusat notifikasi yang sudah ada (v1.0.5).
+
+## Leader room + memori (keputusan user 6 Des 2026, 00:25 WIB)
+
+- Tiap room punya akun LEADER — peran per-room yang dipilih user
+  saat buat room (bisa akun mana saja, termasuk Dhy), bisa diganti
+  kapan saja dari detail room tanpa kehilangan memori.
+- Memori room disimpan di aplikasi (source of truth) — bukan di
+  chat akun mana pun.
+- **STATUS WIRING (6 Des 00:27 WIB): API domain memori BELUM
+  mendarat** — tidak ada `docs/relay-room-memory.md`, tidak ada kata
+  "leader" di `core/relay/` saat R3 ini ditulis. Maka UI leader
+  dibangun penuh tapi penyimpanannya SEMENTARA lokal di lapisan UI
+  (`ui/relay/RoomLeaderPrefs.kt`, SharedPreferences per roomId):
+  pemilih leader di layar buat room (disimpan saat room dibuat) +
+  ganti leader di detail room. Logika resolve leader murni JVM di
+  `RoomDisplay.resolveLeader` / `defaultLeader` (pilihan valid menang;
+  bila pilihan bukan anggota lagi → anggota pertama; room selalu
+  punya leader).
+- **Yang harus dilakukan begitu API memori tersedia** (oleh R3
+  lanjutan / R4): kirim leader ke `createRoom(leaderSlotId = …)`,
+  ganti leader lewat `setLeader`/`changeLeader`, baca leader dari
+  model Room — lalu HAPUS `RoomLeaderPrefs.kt`. Tidak ada file
+  `core/relay/` yang diubah R3 (wilayah worker memori).
 
 ## Keputusan yang didokumentasikan
 

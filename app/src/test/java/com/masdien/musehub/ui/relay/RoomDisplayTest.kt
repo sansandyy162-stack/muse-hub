@@ -185,4 +185,31 @@ class RoomDisplayTest {
         // tidak boleh crash untuk slot apa pun.
         RoomDisplay.avatarAccentArgb("acc_myon")
     }
+
+    // ------------------------------------------------------------------
+    // Leader room (keputusan user 6 Des 2026, 00:25 WIB)
+    // ------------------------------------------------------------------
+
+    @Test
+    fun leader_defaultAnggotaPertamaYangDipilih() {
+        assertEquals("acc_dhy", RoomDisplay.defaultLeader(listOf("acc_dhy", "acc_elio")))
+        assertEquals(null, RoomDisplay.defaultLeader(emptyList()))
+    }
+
+    @Test
+    fun leader_resolve_pilihanValidMenangBilaTidakAnggotaPertama() {
+        val members = listOf(
+            RelayRoom.Member("acc_dhy", "penulis naskah"),
+            RelayRoom.Member("acc_elio", "editor"),
+            RelayRoom.Member("acc_myon", "riset"),
+        )
+        // Leader bisa akun mana saja — termasuk bukan anggota pertama.
+        assertEquals("acc_elio", RoomDisplay.resolveLeader("acc_elio", members))
+        assertEquals("acc_myon", RoomDisplay.resolveLeader("acc_myon", members))
+        // Pilihan tersimpan yang bukan anggota lagi -> anggota pertama.
+        assertEquals("acc_dhy", RoomDisplay.resolveLeader("acc_hilang", members))
+        assertEquals("acc_dhy", RoomDisplay.resolveLeader(null, members))
+        // Room tanpa anggota -> tidak ada leader.
+        assertEquals(null, RoomDisplay.resolveLeader("acc_dhy", emptyList()))
+    }
 }

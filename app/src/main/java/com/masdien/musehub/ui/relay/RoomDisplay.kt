@@ -194,4 +194,37 @@ object RoomDisplay {
         SendState.EmptyMessage -> null
         SendState.Ready -> null
     }
+
+    // ------------------------------------------------------------------
+    // Leader room (keputusan user 6 Des 2026, 00:25 WIB)
+    // ------------------------------------------------------------------
+
+    /**
+     * Leader default saat buat room: anggota pertama yang dipilih.
+     * Leader = peran per-room yang memegang memori room; bisa akun
+     * mana saja (termasuk Dhy) dan bisa diganti kapan saja tanpa
+     * kehilangan memori (memori = store aplikasi, bukan chat akun).
+     */
+    fun defaultLeader(selectedSlotIds: List<String>): String? =
+        selectedSlotIds.firstOrNull()
+
+    /**
+     * Leader efektif room: pilihan tersimpan bila slot itu masih
+     * anggota room, bila tidak = anggota pertama. Tiap room SELALU
+     * punya leader — leader tidak boleh hilang. Return null hanya
+     * bila room tanpa anggota (tidak valid).
+     */
+    fun resolveLeader(
+        leaderSlotId: String?,
+        members: List<RelayRoom.Member>,
+    ): String? {
+        if (members.isEmpty()) return null
+        return if (leaderSlotId != null &&
+            members.any { it.slotId == leaderSlotId }
+        ) {
+            leaderSlotId
+        } else {
+            members.first().slotId
+        }
+    }
 }

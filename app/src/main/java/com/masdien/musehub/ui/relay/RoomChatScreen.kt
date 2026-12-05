@@ -35,6 +35,7 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
+import androidx.compose.material3.RadioButton
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -110,6 +111,9 @@ fun RoomChatScreen(
     var names by remember { mutableStateOf(mapOf<String, String>()) }
     var otherRunningRoom by remember { mutableStateOf<String?>(null) }
     var serviceRunning by remember { mutableStateOf(true) }
+    // Leader room (keputusan user 6 Des 00:25 WIB): pilihan tersimpan
+    // lokal dulu (RoomLeaderPrefs) sampai API memori mendarat.
+    var leaderSlotId by remember { mutableStateOf<String?>(null) }
     var message by remember { mutableStateOf("") }
     var notice by remember { mutableStateOf<String?>(null) }
     var showPlusMenu by remember { mutableStateOf(false) }
@@ -134,6 +138,10 @@ fun RoomChatScreen(
         serviceRunning = fresh.third
         if (fresh.first == null) roomMissing = true
         if (fresh.first != null) {
+            leaderSlotId = RoomDisplay.resolveLeader(
+                RoomLeaderPrefs.getLeaderSlotId(context, roomId),
+                fresh.first!!.members,
+            )
             names = withContext(Dispatchers.IO) { manager.detectedNamesFor(fresh.first!!) }
                 .mapValues { (_, detected) -> RelayRoom.Display.displayName(detected) }
         }
@@ -345,7 +353,28 @@ fun RoomChatScreen(
         }
 
         if (showDetail && currentRoom != null) {
-            RoomDetailDialog(room = currentRoom!!, names = names) { showDetail = false }
+            RoomDetailDialog(
+                room = currentRoom!!,
+                names = names,
+                leaderSlotId = leaderSlotId,
+                onLeaderChange = { newLeader ->
+                    if (newLeader == leaderSlotId) return@RoomDetailDialog
+                    val leaderName = names[newLeader]
+                        ?: RelayRoom.Display.DETECTING_LABEL
+                    scope.launch {
+                        withContext(Dispatchers.IO) {
+                            RoomLeaderPrefs.setLeaderSlotId(context, roomId, newLeader)
+                            manager.appendMessage(
+                                roomId, RelayRoom.SENDER_ADMIN,
+                                "[Sistem] Leader room diganti ke $leaderName. " +
+                                    "Memori room tetap tersimpan di aplikasi.",
+                            )
+                        }
+                        refresh()
+                    }
+                },
+                onDismiss = { showDetail = false },
+            )
         }
     }
 }
@@ -685,11 +714,13 @@ private fun InputBar(
     }
 }
 
-/** Detail room — daftar anggota + peran (nama tampil live). */
+/** Detail room — daftar anggota + peran (nama tampil live) + ganti leader. */
 @Composable
 private fun RoomDetailDialog(
     room: RelayRoom.Room,
     names: Map<String, String>,
+    leaderSlotId: String?,
+    onLeaderChange: (String) -> Unit,
     onDismiss: () -> Unit,
 ) {
     AlertDialog(
@@ -702,20 +733,53 @@ private fun RoomDetailDialog(
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.secondary,
                 )
+                Text(
+                    text = "Leader: " + (
+                        leaderSlotId?.let { names[it] }
+                            ?: RelayRoom.Display.DETECTING_LABEL
+                        ) + " — memegang memori room. Ketuk anggota lain " +
+                        "untuk mengganti leader; memori tidak hilang.",
+                    style = MaterialTheme.typography.bodySmall,
+                )
                 room.members.forEach { member ->
-                    Column {
-                        Text(
-                            text = names[member.slotId]
-                                ?: RelayRoom.Display.DETECTING_LABEL,
-                            style = MaterialTheme.typography.titleSmall,
-                            fontWeight = FontWeight.Bold,
+                    val isLeader = member.slotId == leaderSlotId
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        RadioButton(
+                            selected = isLeader,
+                            onClick = { onLeaderChange(member.slotId) },
                         )
-                        Text(
-                            text = (if (member.role.isNotBlank()) member.role + " — " else "") +
-                                member.slotId,
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
+                        Column(modifier = Modifier.weight(1f)) {
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                Text(
+                                    text = names[member.slotId]
+                                        ?: RelayRoom.Display.DETECTING_LABEL,
+                                    style = MaterialTheme.typography.titleSmall,
+                                    fontWeight = FontWeight.Bold,
+                                )
+                                if (isLeader) {
+                                    Spacer(modifier = Modifier.width(6.dp))
+                                    Surface(
+                                        color = MuseHubColors.NeonPurple,
+                                        shape = MaterialTheme.shapes.small,
+                                    ) {
+                                        Text(
+                                            text = "Leader",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = Color.White,
+                                            modifier = Modifier.padding(
+                                                horizontal = 8.dp, vertical = 4.dp,
+                                            ),
+                                        )
+                                    }
+                                }
+                            }
+                            Text(
+                                text = (if (member.role.isNotBlank()) member.role + " — " else "") +
+                                    member.slotId,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
                     }
                 }
                 Text(

@@ -25,6 +25,7 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.RadioButton
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBar
@@ -83,6 +84,11 @@ fun CreateRoomScreen(
     var loading by remember { mutableStateOf(true) }
     var selected by remember { mutableStateOf(setOf<String>()) }
     var roles by remember { mutableStateOf(mapOf<String, String>()) }
+    // Leader room (keputusan user 6 Des 00:25 WIB): dipilih di antara
+    // anggota yang dicentang, default anggota pertama. Disimpan lokal
+    // dulu (RoomLeaderPrefs) sampai API memori mendarat — lihat
+    // RoomLeaderPrefs.
+    var leader by remember { mutableStateOf<String?>(null) }
     var preview by remember {
         mutableStateOf<List<RelayRoomManager.MemberPreview>>(emptyList())
     }
@@ -108,6 +114,18 @@ fun CreateRoomScreen(
         selected.sorted().map { slotId ->
             RelayRoomManager.MemberInput(slotId, roles[slotId].orEmpty())
         }
+
+    /** Leader efektif: pilihan user bila masih dicentang, bila tidak = anggota pertama. */
+    fun effectiveLeader(): String? =
+        RoomDisplay.resolveLeader(
+            leader,
+            selected.sorted().map { RelayRoom.Member(it) },
+        )
+
+    /** Nama tampil live satu slot (untuk pemilih leader + preview). */
+    fun displayNameOf(slotId: String): String =
+        eligible.firstOrNull { it.slotId == slotId }?.displayName
+            ?: manager.displayNameFor(slotId)
 
     Scaffold(
         modifier = modifier,
@@ -147,10 +165,17 @@ fun CreateRoomScreen(
                 eligible = eligible,
                 selected = selected,
                 onToggleMember = { slotId ->
-                    selected = if (slotId in selected) selected - slotId else selected + slotId
+                    val next = if (slotId in selected) selected - slotId else selected + slotId
+                    selected = next
+                    // Leader yang tidak lagi dicentang diganti anggota pertama.
+                    if (leader != null && leader !in next) {
+                        leader = RoomDisplay.defaultLeader(next.sorted())
+                    }
                 },
                 roles = roles,
                 onRoleChange = { slotId, role -> roles = roles + (slotId to role) },
+                leaderSlotId = effectiveLeader(),
+                onLeaderChange = { leader = it },
                 error = error,
                 onNext = {
                     error = null
@@ -176,6 +201,7 @@ fun CreateRoomScreen(
 
             else -> CreateRoomPreview(
                 roomName = roomName,
+                leaderName = effectiveLeader()?.let { displayNameOf(it) },
                 preview = preview,
                 error = error,
                 creating = creating,
@@ -191,7 +217,15 @@ fun CreateRoomScreen(
                             }
                         }
                         creating = false
-                        result.onSuccess { onRoomCreated(it.id) }
+                        result.onSuccess { room ->
+                            // Leader disimpan lokal dulu (RoomLeaderPrefs)
+                            // sampai API memori mendarat — lihat
+                            // RoomLeaderPrefs.
+                            effectiveLeader()?.let { slotId ->
+                                RoomLeaderPrefs.setLeaderSlotId(context, room.id, slotId)
+                            }
+                            onRoomCreated(room.id)
+                        }
                             .onFailure { error = it.message ?: "Gagal membuat room." }
                     }
                 },
@@ -219,6 +253,8 @@ private fun CreateRoomForm(
     onToggleMember: (String) -> Unit,
     roles: Map<String, String>,
     onRoleChange: (String, String) -> Unit,
+    leaderSlotId: String?,
+    onLeaderChange: (String) -> Unit,
     error: String?,
     onNext: () -> Unit,
     modifier: Modifier = Modifier,
@@ -302,6 +338,56 @@ private fun CreateRoomForm(
                 )
             }
         }
+        if (selected.isNotEmpty()) {
+            item {
+                Text(
+                    text = "Leader room",
+                    style = MaterialTheme.typography.titleSmall,
+                    fontWeight = FontWeight.Bold,
+                )
+            }
+            item {
+                Text(
+                    text = "Leader = akun yang memegang memori room. Bisa akun mana " +
+                        "saja, dan bisa diganti kapan saja dari detail room tanpa " +
+                        "kehilangan memori.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+            items(
+                eligible.filter { it.slotId in selected }.sortedBy { it.slotId },
+                key = { it.slotId },
+            ) { account ->
+                Card(
+                    colors = CardDefaults.cardColors(
+                        containerColor = MaterialTheme.colorScheme.surface,
+                    ),
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier.padding(12.dp),
+                    ) {
+                        RadioButton(
+                            selected = account.slotId == leaderSlotId,
+                            onClick = { onLeaderChange(account.slotId) },
+                        )
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = account.displayName,
+                                style = MaterialTheme.typography.titleMedium,
+                                fontWeight = FontWeight.Bold,
+                            )
+                            Text(
+                                text = account.slotId,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                    }
+                }
+            }
+        }
         item {
             Button(
                 onClick = onNext,
@@ -322,6 +408,7 @@ private fun CreateRoomForm(
 @Composable
 private fun CreateRoomPreview(
     roomName: String,
+    leaderName: String?,
     preview: List<RelayRoomManager.MemberPreview>,
     error: String?,
     creating: Boolean,
@@ -341,6 +428,15 @@ private fun CreateRoomPreview(
                     "di tiap slot — slot bisa bergeser, jadi jangan asal konfirmasi.",
                 style = MaterialTheme.typography.bodyMedium,
             )
+        }
+        if (leaderName != null) {
+            item {
+                Text(
+                    text = "Leader room: $leaderName",
+                    style = MaterialTheme.typography.bodyMedium,
+                    fontWeight = FontWeight.Bold,
+                )
+            }
         }
         items(preview, key = { it.slotId }) { member ->
             Card(
