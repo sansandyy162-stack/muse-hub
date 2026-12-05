@@ -209,10 +209,12 @@ object RoomDisplay {
         selectedSlotIds.firstOrNull()
 
     /**
-     * Leader efektif room: pilihan tersimpan bila slot itu masih
-     * anggota room, bila tidak = anggota pertama. Tiap room SELALU
-     * punya leader — leader tidak boleh hilang. Return null hanya
-     * bila room tanpa anggota (tidak valid).
+     * Leader efektif dari pilihan + daftar anggota — dipakai layar
+     * buat room (belum ada objek Room saat memilih). Padanan model:
+     * [RelayRoom.Room.effectiveLeaderId] (dipakai layar chat room).
+     * Pilihan tersimpan bila slot itu masih anggota, bila tidak =
+     * anggota pertama. Tiap room SELALU punya leader — leader tidak
+     * boleh hilang. Return null hanya bila tanpa anggota (tidak valid).
      */
     fun resolveLeader(
         leaderSlotId: String?,

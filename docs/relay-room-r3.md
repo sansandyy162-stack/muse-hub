@@ -27,7 +27,6 @@ baru). Versi TIDAK di-bump (tetap 1.0.8).
 |---|---|
 | `ui/relay/RoomDisplay.kt` | Logika tampilan MURNI JVM: label header, cuplikan daftar, pemetaan transkrip → kartu/bubble/sistem, status kirim, deteksi round basi, resolve leader |
 | `ui/relay/RelayServiceCheck.kt` | Cek `RelayService` berjalan via ActivityManager (service milik sendiri) |
-| `ui/relay/RoomLeaderPrefs.kt` | Penyimpanan leader SEMENTARA (SharedPreferences per roomId) sampai API memori mendarat — lalu DIHAPUS |
 | `ui/relay/RoomListScreen.kt` | Daftar room (nama, "N Akun Aktif", cuplikan + jam, lencana "Round berjalan") + FAB buat room |
 | `ui/relay/CreateRoomScreen.kt` | Buat room: form → verifikasi identitas → konfirmasi |
 | `ui/relay/RoomChatScreen.kt` | Layar chat room (header dinamis, pesan, input, spanduk status, detail room) |
@@ -69,21 +68,27 @@ baru). Versi TIDAK di-bump (tetap 1.0.8).
   kapan saja dari detail room tanpa kehilangan memori.
 - Memori room disimpan di aplikasi (source of truth) — bukan di
   chat akun mana pun.
-- **STATUS WIRING (6 Des 00:27 WIB): API domain memori BELUM
-  mendarat** — tidak ada `docs/relay-room-memory.md`, tidak ada kata
-  "leader" di `core/relay/` saat R3 ini ditulis. Maka UI leader
-  dibangun penuh tapi penyimpanannya SEMENTARA lokal di lapisan UI
-  (`ui/relay/RoomLeaderPrefs.kt`, SharedPreferences per roomId):
-  pemilih leader di layar buat room (disimpan saat room dibuat) +
-  ganti leader di detail room. Logika resolve leader murni JVM di
-  `RoomDisplay.resolveLeader` / `defaultLeader` (pilihan valid menang;
-  bila pilihan bukan anggota lagi → anggota pertama; room selalu
-  punya leader).
-- **Yang harus dilakukan begitu API memori tersedia** (oleh R3
-  lanjutan / R4): kirim leader ke `createRoom(leaderSlotId = …)`,
-  ganti leader lewat `setLeader`/`changeLeader`, baca leader dari
-  model Room — lalu HAPUS `RoomLeaderPrefs.kt`. Tidak ada file
-  `core/relay/` yang diubah R3 (wilayah worker memori).
+- **STATUS WIRING (6 Des 00:35 WIB): API domain memori SUDAH
+  mendarat (commit c13f6b2) dan R3 SUDAH beralih** — penyimpanan
+  leader sementara `RoomLeaderPrefs` DIHAPUS:
+  - Buat room: leader pilihan user dikirim ke
+    `createRoom(..., leaderSlotId = …)` — tersimpan sebagai
+    `Room.leaderId` (audit awal LEADER_CHANGED tercatat).
+  - Layar chat room: leader dibaca dari model
+    (`room.effectiveLeaderId()` — room lama tanpa leaderId =
+    anggota pertama).
+  - Ganti leader: `manager.setLeader(roomId, slotBaru)` — memori
+    di-key by roomId jadi tidak ikut pindah/hilang; pergantian
+    tercatat di audit log memori (LEADER_CHANGED) + tetap dicatat
+    juga sebagai entri `[Sistem]` di transkrip supaya terlihat di
+    layar chat.
+  - Logika murni JVM `RoomDisplay.resolveLeader` / `defaultLeader`
+    tetap dipakai layar buat room (belum ada objek Room saat
+    memilih); padanan modelnya `Room.effectiveLeaderId()`.
+- Layar kelola memori (daftar fakta, pin, retract + alasan, riwayat
+  audit) BELUM dibangun — API-nya tersedia
+  (`listMemories`/`setMemoryPinned`/`retractMemory`/`listMemoryAudit`)
+  dan siap dipakai R4/R5.
 
 ## Keputusan yang didokumentasikan
 
@@ -123,9 +128,16 @@ baru). Versi TIDAK di-bump (tetap 1.0.8).
 ## Yang siap dipakai R4/R5
 
 - Seluruh permukaan UI room: daftar, buat (dengan verifikasi
-  identitas), chat, kirim/berhenti/reset, detail room.
+  identitas + pemilih leader), chat, kirim/berhenti/reset, detail
+  room + ganti leader — leader kini tersimpan di model Room via API
+  memori R1b (`createRoom(leaderSlotId)`, `setLeader`,
+  `room.effectiveLeaderId()`).
 - `RoomDisplay` murni JVM — R4 bisa menambah pemetaan tampilan
   (mis. status giliran per anggota) tanpa menyentuh Compose.
+- API memori siap dipakai R4/R5 untuk layar kelola memori room
+  (daftar fakta, pin, retract + alasan, riwayat audit):
+  `listMemories` / `setMemoryPinned` / `retractMemory` /
+  `listMemoryAudit` / `recordDecision` — layar ini BELUM dibangun.
 - Sisa yang masih butuh tes live di HP (belum bisa dibuktikan dari
   VM): tampilan kartu/bubble di kedua tema, auto-scroll saat round
   berjalan panjang, spanduk round basi + reset (butuh service

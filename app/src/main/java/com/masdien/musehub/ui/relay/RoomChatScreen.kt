@@ -111,8 +111,9 @@ fun RoomChatScreen(
     var names by remember { mutableStateOf(mapOf<String, String>()) }
     var otherRunningRoom by remember { mutableStateOf<String?>(null) }
     var serviceRunning by remember { mutableStateOf(true) }
-    // Leader room (keputusan user 6 Des 00:25 WIB): pilihan tersimpan
-    // lokal dulu (RoomLeaderPrefs) sampai API memori mendarat.
+    // Leader room (keputusan user 6 Des 00:25 WIB): dibaca dari model
+    // Room (API memori R1b) — room.effectiveLeaderId(), room lama
+    // tanpa leaderId = anggota pertama.
     var leaderSlotId by remember { mutableStateOf<String?>(null) }
     var message by remember { mutableStateOf("") }
     var notice by remember { mutableStateOf<String?>(null) }
@@ -138,10 +139,7 @@ fun RoomChatScreen(
         serviceRunning = fresh.third
         if (fresh.first == null) roomMissing = true
         if (fresh.first != null) {
-            leaderSlotId = RoomDisplay.resolveLeader(
-                RoomLeaderPrefs.getLeaderSlotId(context, roomId),
-                fresh.first!!.members,
-            )
+            leaderSlotId = fresh.first!!.effectiveLeaderId()
             names = withContext(Dispatchers.IO) { manager.detectedNamesFor(fresh.first!!) }
                 .mapValues { (_, detected) -> RelayRoom.Display.displayName(detected) }
         }
@@ -363,7 +361,11 @@ fun RoomChatScreen(
                         ?: RelayRoom.Display.DETECTING_LABEL
                     scope.launch {
                         withContext(Dispatchers.IO) {
-                            RoomLeaderPrefs.setLeaderSlotId(context, roomId, newLeader)
+                            // Ganti leader via API memori R1b — memori
+                            // di-key by roomId, jadi tidak ikut pindah /
+                            // hilang; pergantian juga tercatat di audit
+                            // log memori (LEADER_CHANGED).
+                            manager.setLeader(roomId, newLeader)
                             manager.appendMessage(
                                 roomId, RelayRoom.SENDER_ADMIN,
                                 "[Sistem] Leader room diganti ke $leaderName. " +

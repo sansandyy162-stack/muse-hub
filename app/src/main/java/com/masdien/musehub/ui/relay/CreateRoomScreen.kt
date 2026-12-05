@@ -85,9 +85,9 @@ fun CreateRoomScreen(
     var selected by remember { mutableStateOf(setOf<String>()) }
     var roles by remember { mutableStateOf(mapOf<String, String>()) }
     // Leader room (keputusan user 6 Des 00:25 WIB): dipilih di antara
-    // anggota yang dicentang, default anggota pertama. Disimpan lokal
-    // dulu (RoomLeaderPrefs) sampai API memori mendarat — lihat
-    // RoomLeaderPrefs.
+    // anggota yang dicentang, default anggota pertama. Dikirim ke
+    // createRoom(leaderSlotId = …) — API memori R1b (leader tersimpan
+    // di model Room, source of truth = store aplikasi).
     var leader by remember { mutableStateOf<String?>(null) }
     var preview by remember {
         mutableStateOf<List<RelayRoomManager.MemberPreview>>(emptyList())
@@ -213,17 +213,12 @@ fun CreateRoomScreen(
                             withContext(Dispatchers.IO) {
                                 manager.createRoom(
                                     roomName, inputs(), identityConfirmed = true,
+                                    leaderSlotId = effectiveLeader(),
                                 )
                             }
                         }
                         creating = false
                         result.onSuccess { room ->
-                            // Leader disimpan lokal dulu (RoomLeaderPrefs)
-                            // sampai API memori mendarat — lihat
-                            // RoomLeaderPrefs.
-                            effectiveLeader()?.let { slotId ->
-                                RoomLeaderPrefs.setLeaderSlotId(context, room.id, slotId)
-                            }
                             onRoomCreated(room.id)
                         }
                             .onFailure { error = it.message ?: "Gagal membuat room." }
