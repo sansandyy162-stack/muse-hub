@@ -44,7 +44,6 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import com.masdien.musehub.model.Account
 import com.masdien.musehub.ui.components.AccountAvatar
-import com.masdien.musehub.ui.components.SwitchPill
 import com.masdien.musehub.ui.theme.MuseHubColors
 import com.masdien.musehub.ui.theme.isDarkScheme
 
@@ -52,7 +51,7 @@ import com.masdien.musehub.ui.theme.isDarkScheme
  * Layar chat — WebView dibatasi, header atas seperti tab browser.
  * Visi user (5 Des 2026): satu tab per akun (avatar kecil + nama),
  * tab aktif ter-highlight, pindah akun tinggal klik tab; bubble/titik
- * merah di tab yang ada pesan belum dibaca; switch pill draggable.
+ * merah di tab yang ada pesan belum dibaca.
  *
  * CATATAN VERIFIKASI: muse.ai DIBLOKIR dari VM ini, jadi tampilan
  * WebView TIDAK bisa diverifikasi di sini — verifikasi visual hanya
@@ -177,14 +176,6 @@ fun ChatScreen(
                 }
             }
         }
-
-        // Switch pill draggable di tepi kanan.
-        SwitchPill(
-            onClick = onBackToDashboard,
-            modifier = Modifier
-                .align(Alignment.CenterEnd)
-                .padding(end = 8.dp),
-        )
     }
 }
 

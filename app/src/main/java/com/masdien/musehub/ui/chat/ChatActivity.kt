@@ -29,6 +29,7 @@ import com.masdien.musehub.core.BadgeHelper
 import com.masdien.musehub.core.DownloadBridge
 import com.masdien.musehub.core.DownloadJs
 import com.masdien.musehub.core.FilePermissionHelper
+import com.masdien.musehub.core.LoginAutofillJs
 import com.masdien.musehub.core.MuseAccountBridge
 import com.masdien.musehub.core.NotifyBridge
 import com.masdien.musehub.core.NotifyJs
@@ -325,6 +326,21 @@ open class ChatActivity : ComponentActivity() {
             val isLoginPage = u.contains("login") || u.contains("signin") ||
                 u.contains("sign-in") || u.contains("/auth")
             DashboardStore.setLoggedIn(this@ChatActivity, slotId, !isLoginPage)
+            // Auto-fill email login (v1.0.3): hanya di halaman login dan
+            // bila email tersimpan untuk slot ini (dialog tambah akun).
+            // JS-nya defensif — kalau field/tombol tidak ketemu, halaman
+            // dibiarkan untuk input manual. Kode OTP tetap diketik
+            // manual user.
+            if (isLoginPage) {
+                val email = AccountStore(this@ChatActivity).getEmail(slotId)
+                if (email.isNotBlank()) {
+                    try {
+                        view.evaluateJavascript(LoginAutofillJs.build(email), null)
+                    } catch (e: Exception) {
+                        // Abaikan — login manual tetap bisa jalan.
+                    }
+                }
+            }
             injectBridges(view)
         }
     }
