@@ -19,8 +19,12 @@ alur WebView / Dashboard / Chat yang sudah jalan.
 
 ### R4b — slotId adalah WADAH, bukan identitas (5 Des 2026)
 
-Identitas akun = siapa pun yang login di WebView slot itu; slot bisa
-bergeser (pola geser-satu: Dhy jatuh ke acc_elio, Elio ke acc_myon).
+Identitas akun = siapa pun yang login di WebView slot itu; slot
+adalah KURSI TETAP (klarifikasi 6 Des 2026 00:43 WIB — desain kursi
+tetap, bukan bug pemetaan): label kursi (acc_dhy/acc_elio/acc_myon/
+acc_04..acc_10) adalah nama lama dari masa sesi dibuat, bukan
+identitas penghuni sekarang. JANGAN PERNAH memindah sesi antar kursi,
+me-rename, atau memigrasi slotId — itu merusak login.
 DisplayName saat ini bisa salah karena prioritas nama manual > nama
 terdeteksi. Maka:
 
@@ -81,8 +85,13 @@ val preview = manager.previewMembers(listOf(
 // preview[i].displayName = nama terdeteksi live; preview[i].warning
 // terisi bila nama belum terdeteksi.
 
-// 2. Buat room (hanya sesudah user mengonfirmasi preview):
-val room = manager.createRoom("Sosmed automation", inputs, identityConfirmed = true)
+// 2. Buat room (hanya sesudah user mengonfirmasi preview; leader
+//    WAJIB dipilih eksplisit — R1c: tanpa leader ditolak, tidak ada
+//    leader default):
+val room = manager.createRoom(
+    "Sosmed automation", inputs, identityConfirmed = true,
+    leaderSlotId = "acc_dhy",
+)
 // room.threadsBySlot = {"acc_dhy": "local:<roomId>", ...}
 // room.transcript[0] = brief admin (topik, peran, anggota).
 
@@ -95,7 +104,7 @@ manager.appendMessage(room.id, "acc_dhy", balasanAgen, round = 1)
 val ringkasan = manager.buildRolloverSummary(room, manager.detectedNamesFor(room))
 
 // 5. Nama tampil live untuk render header/kartu (R3):
-manager.displayNameFor("acc_dhy") // "Dhy Asli" atau "Mendeteksi…"
+manager.displayNameFor("acc_dhy") // nama terdeteksi live, atau "Mendeteksi…"
 // Header: room.name + room.activeLabel ("3 Akun Aktif").
 
 // 6. threadUrl WebView — HANYA bila terbukti pesan native mendarat di sana:
@@ -113,13 +122,54 @@ manager.setThreadUrl(room.id, slotId, "https://…")
   sudah ada tidak boleh diganti nilai lain (naik tingkat lokal → URL
   yang terbukti diizinkan).
 
+## Tambahan R1c — generisitas, tanpa leader/akun default (6 Des 2026)
+
+Klarifikasi user 6 Des 2026 00:42 WIB: TIDAK ADA akun default /
+leader default — leader room dan semua identitas generik.
+
+- **Leader wajib eksplisit:** `createRoom(..., leaderSlotId: String)`
+  — parameter kini non-null dan wajib; tanpa leader / leader bukan
+  anggota = `IllegalArgumentException` ("Leader room wajib dipilih
+  eksplisit..."). Default diam-diam ke anggota pertama DIHAPUS.
+  `Room.effectiveLeaderId()` (fallback anggota pertama) dipertahankan
+  HANYA sebagai jalur migrasi room lama sebelum R1b (tanpa leaderId)
+  — bukan default produk; UI tidak pernah menampilkannya sebagai
+  pilihan default / pre-select.
+- **Kursi tetap (klarifikasi 6 Des 2026 00:43 WIB):** slot adalah
+  kursi tetap; label kursi (acc_dhy/acc_elio/acc_myon/acc_04..acc_10)
+  adalah nama lama, bukan identitas penghuni sekarang. JANGAN PERNAH
+  memindah sesi antar kursi, me-rename, atau memigrasi slotId.
+- **Identitas = slotId (audit R1c, terverifikasi):** transkrip
+  (`sender` = slotId / "admin"), audit log (`actor` = slotId /
+  "admin"), routing giliran, recall/rollover, memori (`createdBy` =
+  slotId, keyed by roomId) — semuanya keyed by slotId / roomId, tidak
+  ada yang menyimpan / mencari anggota berdasarkan nama tampil.
+  Nama tampil hanya label live dari sesi, di-resolve segar tiap render
+  / prompt; brief room menampilkan slotId di samping nama live hanya
+  sebagai routing key (supaya `@slotId` bisa dipakai di mention).
+- **Mention hanya transien:** `parseMentionTargets` me-resolusi nama
+  ketikan → slotId segar tiap round dari nama terdeteksi live; hasil
+  tidak pernah disimpan sebagai identitas. Nama yang ambigu (dua
+  anggota punya nama tampil / nama depan yang sama) TIDAK cocok lewat
+  nama → round jadi broadcast; sebut nama lengkap yang unik atau
+  slotId untuk menarget satu anggota. Anggota yang namanya belum
+  terdeteksi tetap bisa di-mention lewat `@slotId`.
+- **Di luar modul relay (wilayah R4, jangan disentuh di sini):**
+  `AccountRegistry` (label slot / `defaultName`) dan `NotifyBridge`
+  (map hardcode slot→nama) masih memakai nama; perbaikan label kursi
+  yang menyesatkan (mis. tampilkan "Slot N" di Monitor/diagnostik)
+  juga wilayah R4.
+
 ## Tambahan R1b/R2b — leader + memori room (6 Des 2026)
 
 Lihat detail di `docs/relay-room-memory.md`. Ringkasnya:
 
 - `Room.leaderId` (nullable; room lama → `effectiveLeaderId()` =
-  anggota pertama). `createRoom(..., leaderSlotId = ...)` — default
-  anggota pertama; `RelayRoomManager.setLeader` mengganti leader kapan
+  anggota pertama — JALUR MIGRASI saja, bukan default produk, R1c).
+  `createRoom(..., leaderSlotId = ...)` — leader WAJIB dipilih
+  eksplisit, tanpa leader / leader bukan anggota = ditolak
+  (`IllegalArgumentException`); TIDAK ADA default ke anggota
+  pertama. `RelayRoomManager.setLeader` mengganti leader kapan
   saja tanpa kehilangan memori.
 - Memori room di file terpisah `filesDir/relay/memories.json`
   (`RoomMemoryStore`, pola yang sama dengan `RoomStore`); memori

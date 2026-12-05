@@ -21,21 +21,27 @@ import java.util.Locale
  * - **Nama room wajib tidak kosong** (maks [RelayRoom.MAX_NAME_LENGTH]
  *   karakter, dipotong bila lebih). Peran teks bebas, boleh kosong.
  *
- * KOREKSI R4b (temuan terverifikasi, 5 Des 2026) — slotId adalah
- * WADAH, bukan identitas. Identitas akun = siapa pun yang login di
- * WebView slot itu, dan slot bisa bergeser (pola geser-satu: Dhy jatuh
- * ke acc_elio, Elio ke acc_myon). Maka:
+ * KOREKSI R4b (temuan terverifikasi, 5 Des 2026; diklarifikasi
+ * 6 Des 00:43 WIB — DESAIN KURSI TETAP, bukan bug pemetaan) —
+ * slotId adalah WADAH, bukan identitas. Satu slot = satu KURSI
+ * TETAP: akun yang login menempati kursi itu, dan label kursi
+ * (acc_dhy/acc_elio/acc_myon/acc_04..acc_10) adalah nama lama dari
+ * masa sesi dibuat — BUKAN identitas penghuni sekarang (urutan tambah
+ * akun user: Myong→acc_dhy, Dhy→acc_elio, Elio→acc_myon). Maka
+ * JANGAN PERNAH memindah sesi antar kursi, me-rename, atau
+ * memigrasi slotId — itu merusak login. Yang diperbaiki hanya
+ * lapisan tampil:
  * - Member TIDAK menyimpan snapshot displayName/avatar — nama tampil
  *   di-resolve LIVE dari detectedName sesi ([RelayRoom.Display]) tiap
  *   kali render (R3) dan tiap kali membangun brief/ringkasan/konteks
  *   prompt. Prioritas lama (nama manual > terdeteksi) TIDAK dipakai —
- *   nama manual bisa milik penghuni slot sebelumnya.
+ *   nama manual / label kursi bisa menunjuk akun lain (label kursi
+ *   adalah nama lama, bukan penghuni sekarang).
  * - Buat room WAJIB lewat langkah verifikasi identitas: [previewMembers]
  *   menampilkan nama terdeteksi per slot, user mengonfirmasi
  *   pemetaannya, baru [createRoom] dipanggil dengan
  *   `identityConfirmed = true`. Tanpa konfirmasi, room ditolak.
- * - JANGAN rename/migrasi slotId (nama proses + WebView data dir) —
- *   yang diperbaiki hanya lapisan tampil.
+ * - JANGAN rename/migrasi slotId (nama proses + WebView data dir).
  *
  * KOREKSI R2 (temuan terverifikasi, 5 Des 2026) — TIDAK ADA cara
  * native membuat chat baru: tidak ada endpoint /chat/create, tidak
@@ -73,6 +79,18 @@ import java.util.Locale
  *   (pin dulu) + ringkasan transkrip; saat transkrip melewati ambang
  *   R2 (12.000 karakter), prompt giliran berikutnya memakai
  *   ringkasan ini sebagai seed (itulah "chat baru" di jalur stateless).
+ *
+ * KOREKSI R1c — LEADER WAJIB EKSPLISIT (keputusan user 6 Des 2026,
+ * 00:42 WIB: tidak ada akun default / leader default):
+ * - [createRoom] MENOLAK room tanpa [leaderSlotId] eksplisit
+ *   (kosong/blank = [IllegalArgumentException]); TIDAK ADA lagi
+ *   default diam-diam ke anggota pertama. Leader harus salah satu
+ *   anggota room.
+ * - [RelayRoom.Room.effectiveLeaderId] dipertahankan HANYA sebagai
+ *   jalur MIGRASI untuk room lama sebelum R1b (tanpa leaderId) —
+ *   BUKAN default produk: UI tidak pernah menampilkannya sebagai
+ *   pilihan default / pre-select, dan room baru SELALU punya
+ *   leaderId eksplisit.
  *
  * [memoryStore] boleh null (konstruktor JVM tanpa file) — bila null,
  * operasi memori melempar [IllegalStateException] dan konteks prompt
@@ -213,17 +231,20 @@ class RelayRoomManager(
      * nama terdeteksi live saat itu) supaya rekaman room lengkap sejak
      * awal.
      *
-     * [leaderSlotId] = slotId leader room (R1b) — HARUS salah satu
-     * anggota; bila null, default = anggota PERTAMA dalam daftar.
-     * Leader bisa diganti kapan saja via [setLeader] tanpa kehilangan
-     * memori (memori di-key by roomId).
+     * [leaderSlotId] = slotId leader room (R1b) — WAJIB dipilih
+     * EKSPLISIT oleh user (R1c, keputusan user 6 Des 2026 00:42 WIB:
+     * tidak ada akun default / leader default). Tanpa leader, atau
+     * leader bukan anggota room = [IllegalArgumentException]; TIDAK
+     * ADA default diam-diam ke anggota pertama. Leader bisa diganti
+     * kapan saja via [setLeader] tanpa kehilangan memori (memori
+     * di-key by roomId).
      *
      * Validasi (gagal = [IllegalArgumentException]):
      * - nama kosong / hanya spasi;
      * - anggota kurang dari [MIN_MEMBERS];
      * - slotId ganda;
      * - slotId tidak dikenal / akun belum terdaftar atau belum login;
-     * - leader bukan anggota room.
+     * - leader kosong / bukan anggota room.
      * Tanpa `identityConfirmed = true` = [IllegalStateException]:
      * verifikasi identitas ([previewMembers] + konfirmasi user) wajib
      * dilakukan dulu (R4b).
@@ -232,7 +253,7 @@ class RelayRoomManager(
         name: String,
         members: List<MemberInput>,
         identityConfirmed: Boolean,
-        leaderSlotId: String? = null,
+        leaderSlotId: String,
         now: Long = System.currentTimeMillis(),
     ): RelayRoom.Room {
         check(identityConfirmed) {
@@ -243,8 +264,11 @@ class RelayRoomManager(
         val cleanName = name.trim().take(RelayRoom.MAX_NAME_LENGTH)
         require(cleanName.isNotBlank()) { "Nama room tidak boleh kosong." }
         val cleanMembers = validateMembers(members)
-        val leader = leaderSlotId?.trim().orEmpty().ifBlank { null }
-            ?: cleanMembers.first().slotId
+        val leader = leaderSlotId.trim()
+        require(leader.isNotBlank()) {
+            "Leader room wajib dipilih eksplisit: berikan leaderSlotId " +
+                "salah satu anggota room. Tidak ada leader default."
+        }
         require(cleanMembers.any { it.slotId == leader }) {
             "Leader $leader bukan anggota room."
         }
@@ -286,7 +310,7 @@ class RelayRoomManager(
                 timestamp = now,
                 action = RoomMemory.AuditAction.LEADER_CHANGED,
                 actor = RelayRoom.SENDER_ADMIN,
-                detail = "Leader awal: $leader (dipilih saat buat room).",
+                detail = "Leader awal: $leader (dipilih eksplisit saat buat room).",
             ),
         )
         return brief
@@ -381,7 +405,15 @@ class RelayRoomManager(
     // Leader room (R1b)
     // ------------------------------------------------------------------
 
-    /** SlotId leader yang berlaku untuk room ini (room lama -> anggota pertama). */
+    /**
+     * SlotId leader yang berlaku untuk room ini. Room baru SELALU
+     * punya leaderId eksplisit (R1c — [createRoom] menolak tanpa
+     * leader); fallback ke anggota pertama di
+     * [RelayRoom.Room.effectiveLeaderId] HANYA untuk room lama
+     * sebelum R1b (tanpa leaderId) — itu jalur MIGRASI, bukan default
+     * produk, dan UI tidak pernah menampilkannya sebagai pilihan
+     * default.
+     */
     fun leaderSlotId(room: RelayRoom.Room): String = room.effectiveLeaderId()
 
     /** True bila slot ini leader room yang berlaku. */

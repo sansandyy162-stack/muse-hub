@@ -2,8 +2,11 @@
 
 Status: **selesai (kode + unit test), commit + CI MENUNGGU konfirmasi user**
 — lihat laporan R1b/R2b. Modul `app/src/main/java/com/masdien/musehub/core/relay/`
-— tidak mengubah alur WebView / Dashboard / Chat yang sudah jalan, dan
-tidak mengubah UI R3 (panggilan `createRoom` lama tetap jalan).
+— tidak mengubah alur WebView / Dashboard / Chat yang sudah jalan.
+**R1c (6 Des 2026):** leader wajib dipilih eksplisit — `createRoom`
+tanpa `leaderSlotId` kini DITOLAK (tidak ada default ke anggota
+pertama); `effectiveLeaderId()` hanya jalur migrasi room lama.
+Pemanggilan `createRoom` lama TANPA leader tidak lagi jalan.
 
 ## Keputusan arsitektur user (6 Des 2026, jangan diubah)
 
@@ -12,7 +15,7 @@ tidak mengubah UI R3 (panggilan `createRoom` lama tetap jalan).
    chat room-nya sendiri), dan memori tidak boleh hilang kalau akun leader
    logout/diganti.
 2. **Pengelola memori = akun LEADER** — peran per-room yang dipilih user
-   saat buat room (bisa akun mana saja, termasuk akun Dhy; bisa diganti
+   saat buat room (bisa akun mana saja; bisa diganti
    kapan saja TANPA kehilangan memori). Leader yang merangkum, memutuskan
    mana yang jadi fakta/keputusan; chat room leader menerima brief
    lengkap (recall) dari memori room; anggota lain menerima brief sesuai
@@ -71,6 +74,9 @@ Memori disimpan di file **TERPISAH** `filesDir/relay/memories.json`
 
 - Room lama **tanpa `leaderId`** → `Room.effectiveLeaderId()` = anggota
   pertama (dipakai manager + engine); tidak ada migrasi paksa file.
+  Ini JALUR MIGRASI saja (R1c) — BUKAN default produk: room baru
+  SELALU punya `leaderId` eksplisit, dan UI tidak pernah
+  menampilkannya sebagai pilihan default / pre-select.
   `setLeader` di room lama tetap jalan dan menulis `leaderId` eksplisit.
 - Room lama **tanpa memori** → daftar kosong (file `memories.json`
   belum ada = state kosong).
@@ -80,8 +86,9 @@ Memori disimpan di file **TERPISAH** `filesDir/relay/memories.json`
 ```kotlin
 val manager = RelayRoomManager.forContext(context)
 
-// 1. Buat room dengan leader (leader HARUS anggota; bila tidak
-//    diberikan, default = anggota pertama):
+// 1. Buat room dengan leader (leader WAJIB dipilih eksplisit —
+//    R1c: tanpa leader / leader bukan anggota = ditolak
+//    IllegalArgumentException; TIDAK ADA default ke anggota pertama):
 val room = manager.createRoom(
     "Sosmed automation", inputs, identityConfirmed = true,
     leaderSlotId = "acc_dhy",
@@ -185,11 +192,11 @@ sebagai seed giliran berikutnya (itulah "chat baru" di jalur stateless)
 ## Yang siap dipakai R3 (UI)
 
 - `createRoom(..., leaderSlotId = ...)` — panggil dengan leader yang
-  dipilih user di layar buat room. **Catatan:** UI R3 saat ini menyimpan
-  leader sementara di `RoomLeaderPrefs` (SharedPreferences) "sampai API
-  memori mendarat" — API-nya kini sudah mendarat: R3 bisa memanggil
-  `createRoom(leaderSlotId = ...)` saat konfirmasi dan menghapus
-  `RoomLeaderPrefs` (bukan bagian tugas R1b — jangan disentuh worker lain).
+  dipilih user di layar buat room. **Selesai di R3 (e814450):** UI
+  kini mewajibkan pilihan leader eksplisit (tanpa default /
+  pre-select) dan `RoomLeaderPrefs` sudah dihapus — pemanggil WAJIB
+  meneruskan `leaderSlotId` non-null, kalau tidak `createRoom`
+  menolak.
 - `manager.setLeader(roomId, slotBaru)` — layar ganti leader di room.
 - `manager.recordMemory / recordDecision / retractMemory /
   setMemoryPinned / listMemories / listMemoryAudit` — layar kelola

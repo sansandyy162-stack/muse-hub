@@ -61,7 +61,8 @@ class RoomMemoryTest {
         RelayRoomManager.MemberInput("acc_elio", "editor"),
     )
 
-    private fun makeRoom(leader: String? = null): RelayRoom.Room =
+    /** Buat room dengan leader EKSPLISIT (R1c: tanpa leader ditolak). */
+    private fun makeRoom(leader: String = "acc_dhy"): RelayRoom.Room =
         manager.createRoom(
             "Sosmed automation", twoMembers(), identityConfirmed = true,
             leaderSlotId = leader, now = 1000L,
@@ -83,10 +84,19 @@ class RoomMemoryTest {
     }
 
     @Test
-    fun createRoom_tanpaLeader_defaultAnggotaPertama() {
-        val room = makeRoom()
-        assertEquals("acc_dhy", room.leaderId)
-        assertEquals("acc_dhy", manager.leaderSlotId(room))
+    fun createRoom_tanpaLeader_ditolak_tidakAdaDefault() {
+        // R1c: default diam-diam ke anggota pertama DIHAPUS — leader
+        // kosong ditolak dengan pesan jelas, room tidak tersimpan.
+        // (null tidak bisa diuji dari Kotlin: leaderSlotId kini
+        // non-null, jadi null = error kompilasi.)
+        val error = assertThrows(IllegalArgumentException::class.java) {
+            manager.createRoom(
+                "R", twoMembers(), identityConfirmed = true,
+                leaderSlotId = "", now = 1000L,
+            )
+        }
+        assertTrue(error.message!!.contains("wajib dipilih eksplisit"))
+        assertTrue(store.listRooms().isEmpty())
     }
 
     @Test

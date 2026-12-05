@@ -39,14 +39,18 @@ object RelayRoom {
     /**
      * Satu anggota room.
      *
-     * [slotId] = ROUTING KEY, bukan identitas. Slot adalah WADAH:
-     * identitas akun = siapa pun yang login di WebView slot itu, dan
-     * slot bisa bergeser (pola geser-satu: akun Dhy bisa jatuh ke
-     * acc_elio, Elio ke acc_myon). Karena itu member TIDAK menyimpan
-     * snapshot displayName/avatar — nama tampil WAJIB di-resolve LIVE
-     * dari detectedName sesi ([RelayRoomDisplay]) setiap kali
-     * di-render (header R3, kartu pesan, brief). JANGAN pernah
-     * snapshot nama saat room dibuat (temuan R4b, 5 Des 2026).
+     * [slotId] = ROUTING KEY, bukan identitas. Slot adalah KURSI
+     * TETAP (klarifikasi 6 Des 2026 00:43 WIB — desain kursi tetap,
+     * bukan bug pemetaan): akun yang login menempati kursi itu, dan
+     * label kursi (acc_dhy/acc_elio/acc_myon/acc_04..acc_10) adalah
+     * nama lama dari masa sesi dibuat — BUKAN identitas penghuni
+     * sekarang. JANGAN PERNAH memindah sesi antar kursi, me-rename,
+     * atau memigrasi slotId — itu merusak login. Karena itu member
+     * TIDAK menyimpan snapshot displayName/avatar — nama tampil
+     * WAJIB di-resolve LIVE dari detectedName sesi
+     * ([RelayRoomDisplay]) setiap kali di-render (header R3, kartu
+     * pesan, brief). JANGAN pernah snapshot nama saat room dibuat
+     * (temuan R4b, 5 Des 2026).
      * [role] = peran teks bebas di room ini (mis. "penulis naskah").
      *
      * JANGAN rename/migrasi slotId (nama proses + WebView data dir) —
@@ -82,12 +86,13 @@ object RelayRoom {
      * Aturan: nama terdeteksi dari sesi
      * (`DashboardStore.getAccountInfo(slotId).detectedName`) SELALU
      * menang. Prioritas lama (nama manual > nama terdeteksi) bisa
-     * salah karena slot bergeser — nama manual milik penghuni slot
-     * sebelumnya. Bila nama belum terdeteksi, tampilkan
-     * [DETECTING_LABEL] (jangan tebak dari nama default slot / nama
-     * manual) — identitas yang belum terverifikasi harus kelihatan
-     * belum terverifikasi. Dipakai R3 saat render header + kartu pesan,
-     * dan R2 saat membangun brief/ringkasan.
+     * salah karena label kursi adalah nama lama, bukan penghuni
+     * sekarang (kursi tetap, 6 Des 00:43 WIB). Bila nama belum
+     * terdeteksi, tampilkan [DETECTING_LABEL] (jangan tebak dari
+     * nama default slot / nama manual) — identitas yang belum
+     * terverifikasi harus kelihatan belum terverifikasi. Dipakai R3
+     * saat render header + kartu pesan, dan R2 saat membangun
+     * brief/ringkasan.
      */
     object Display {
         /** Label bila nama akun di slot itu belum terdeteksi dari sesi. */
@@ -194,8 +199,14 @@ object RelayRoom {
          * lengkap (recall) dari memori room. Peran per-room, dipilih
          * user saat buat room; bisa diganti kapan saja via
          * [RelayRoomManager.setLeader] TANPA kehilangan memori —
-         * memori di-key by roomId, bukan leader. Null = room lama
-         * (sebelum R1b): pakai [effectiveLeaderId] (anggota pertama).
+         * memori di-key by roomId, bukan leader.
+         *
+         * R1c (keputusan user 6 Des 2026 00:42 WIB — tidak ada leader
+         * default): room BARU selalu punya leaderId eksplisit —
+         * [RelayRoomManager.createRoom] MENOLAK room tanpa leader.
+         * Null = HANYA room lama (sebelum R1b) yang belum punya
+         * leader; jalurnya [effectiveLeaderId] (migrasi, bukan
+         * default produk).
          */
         val leaderId: String? = null,
     ) {
@@ -221,10 +232,16 @@ object RelayRoom {
             members.isNotEmpty() && members.all { hasLocalMarker(it.slotId) }
 
         /**
-         * SlotId leader yang berlaku (R1b): [leaderId] bila masih
-         * anggota room, bila tidak (room lama tanpa leader / leader
-         * bukan anggota lagi) = anggota pertama. Dipakai manager +
-         * engine supaya room lama tetap jalan tanpa migrasi paksa.
+         * SlotId leader yang berlaku (R1b).
+         *
+         * JALUR MIGRASI SAJA (R1c): fallback ke anggota pertama
+         * HANYA berlaku untuk room lama sebelum R1b (leaderId null
+         * / leader bukan anggota lagi) supaya room lama tetap jalan
+         * tanpa migrasi paksa file. Ini BUKAN default produk:
+         * room baru SELALU punya leaderId eksplisit (createRoom
+         * menolak tanpa leader), dan UI TIDAK PERNAH menampilkan
+         * hasil fallback ini sebagai pilihan default / pre-select
+         * saat buat room.
          */
         fun effectiveLeaderId(): String =
             leaderId?.takeIf { id -> members.any { it.slotId == id } }

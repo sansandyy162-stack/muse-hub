@@ -55,7 +55,10 @@ class RelayEngineTest {
     )
 
     private fun makeRoom(members: List<RelayRoomManager.MemberInput> = threeMembers()): RelayRoom.Room =
-        manager.createRoom("Sosmed automation", members, identityConfirmed = true)
+        manager.createRoom(
+            "Sosmed automation", members, identityConfirmed = true,
+            leaderSlotId = "acc_dhy",
+        )
 
     /** Pengirim mock: balasan per slot + prompt yang ditangkap. */
     private class FakeSender(
@@ -195,6 +198,65 @@ class RelayEngineTest {
         assertEquals(
             listOf("acc_dhy", "acc_elio", "acc_myon"),
             engine.parseMentionTargets("@SiapaIni tolong jawab.", room, names)
+                .map { it.slotId },
+        )
+    }
+
+    @Test
+    fun `mention nama ambigu (dua anggota bernama sama) jadi broadcast`() {
+        // R1c: nama hanya menarget bila UNIK di room. Dua anggota
+        // bernama tampil sama -> mention nama itu ambigu -> broadcast.
+        detected["acc_elio"] = "Dhy Asli"
+        val room = makeRoom()
+        val engine = RelayEngine(manager, FakeSender())
+        val names = manager.detectedNamesFor(room)
+        assertEquals(
+            listOf("acc_dhy", "acc_elio", "acc_myon"),
+            engine.parseMentionTargets("@Dhy Asli tolong jawab.", room, names)
+                .map { it.slotId },
+        )
+        // Nama depan yang sama di dua anggota juga ambigu.
+        detected["acc_elio"] = "Elio Asli"
+        detected["acc_myon"] = "Dhy Pratama"
+        val names2 = manager.detectedNamesFor(room)
+        assertEquals(
+            listOf("acc_dhy", "acc_elio", "acc_myon"),
+            engine.parseMentionTargets("@Dhy tolong jawab.", room, names2)
+                .map { it.slotId },
+        )
+        // Tapi nama LENGKAP yang unik tetap menarget satu anggota.
+        assertEquals(
+            listOf("acc_myon"),
+            engine.parseMentionTargets("@Dhy Pratama tolong jawab.", room, names2)
+                .map { it.slotId },
+        )
+        // Dan slotId selalu unik — menarget pemiliknya meski namanya sama.
+        assertEquals(
+            listOf("acc_elio"),
+            engine.parseMentionTargets("@acc_elio tolong jawab.", room, names)
+                .map { it.slotId },
+        )
+    }
+
+    @Test
+    fun `mention slotId tetap jalan saat nama belum terdeteksi`() {
+        // R1c: anggota "Mendeteksi…" tidak punya kandidat nama, tapi
+        // mention @slotId tetap menarget pemiliknya (dulu: anggota
+        // tanpa nama terdeteksi terlempar dari filter sepenuhnya).
+        detected["acc_myon"] = ""
+        val room = makeRoom()
+        val engine = RelayEngine(manager, FakeSender())
+        val names = manager.detectedNamesFor(room)
+        assertEquals("Mendeteksi…", RelayRoom.Display.displayName(names["acc_myon"]))
+        assertEquals(
+            listOf("acc_myon"),
+            engine.parseMentionTargets("tolong @acc_myon revisi.", room, names)
+                .map { it.slotId },
+        )
+        // Mention nama yang belum terdeteksi = tidak cocok -> broadcast.
+        assertEquals(
+            listOf("acc_dhy", "acc_elio", "acc_myon"),
+            engine.parseMentionTargets("@Myon cek datanya ya.", room, names)
                 .map { it.slotId },
         )
     }

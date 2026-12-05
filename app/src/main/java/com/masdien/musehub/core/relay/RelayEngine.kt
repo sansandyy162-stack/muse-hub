@@ -339,6 +339,23 @@ class RelayEngine(
      * SEMUA anggota mendapat giliran (broadcast). Anggota yang
      * namanya belum terdeteksi ("Mendeteksi…") tidak bisa di-mention
      * dengan nama — sebut slotId-nya, atau tunggu namanya terdeteksi.
+     *
+     * RESOLUSI MENTION HANYA TRANSIEN (R1c): nama ketikan di
+     * [adminMessage] di-resolusi ke slotId SEGAR tiap round dari nama
+     * terdeteksi live saat itu — hasilnya (daftar slotId sasaran)
+     * tidak pernah disimpan sebagai identitas, dan nama tampil TIDAK
+     * PERNAH dipakai sebagai key penyimpanan / routing / atribusi
+     * (transkrip + audit + memori selalu keyed by slotId / roomId).
+     * Bila nama berubah, mention nama lama otomatis tidak cocok lagi
+     * (→ broadcast) — tidak ada pemetaan nama lama yang tersimpan.
+     *
+     * AMBIGUITAS NAMA (R1c): satu kandidat nama (tampil / terdeteksi /
+     * nama depan) hanya menarget anggota bila UNIK di room. Bila dua
+     * anggota punya nama tampil yang sama (atau nama depan yang sama),
+     * mention nama itu AMBIGU — keduanya TIDAK cocok lewat nama dan
+     * round jadi broadcast; sebut nama LENGKAP yang unik (bila ada)
+     * atau slotId untuk menarget satu anggota. slotId selalu unik,
+     * jadi mention @slotId selalu menarget pemiliknya.
      */
     fun parseMentionTargets(
         adminMessage: String,
@@ -346,17 +363,37 @@ class RelayEngine(
         detectedNameBySlot: Map<String, String> = emptyMap(),
     ): List<RelayRoom.Member> {
         val names = RelayRoom.Display.memberNames(room, detectedNameBySlot)
+        // Kandidat NAMA per anggota (transien — dihitung segar tiap
+        // round dari nama live; tidak pernah disimpan). Anggota yang
+        // namanya belum terdeteksi tidak punya kandidat nama, tapi
+        // tetap bisa di-mention lewat slotId (lihat filter di bawah).
+        val nameCandidates: Map<String, Set<String>> =
+            room.members.associate { member ->
+                val display = names.getValue(member.slotId)
+                val candidates = mutableSetOf<String>()
+                if (display != RelayRoom.Display.DETECTING_LABEL) {
+                    candidates += display
+                    val raw = (detectedNameBySlot[member.slotId] ?: "").trim()
+                    if (raw.isNotBlank()) candidates += raw
+                    val firstName = display.substringBefore(" ").trim()
+                    if (firstName.isNotBlank()) candidates += firstName
+                }
+                member.slotId to candidates
+            }
+        // Hitung pemilik tiap kandidat nama: hanya nama dengan SATU
+        // pemilik yang boleh menarget (nama milik ≥2 anggota = ambigu).
+        val ownersByName: Map<String, Int> =
+            nameCandidates.values.flatten()
+                .groupingBy { it.lowercase() }
+                .eachCount()
         val matched = room.members.filter { member ->
-            val display = names.getValue(member.slotId)
-            if (display == RelayRoom.Display.DETECTING_LABEL) return@filter false
-            val raw = (detectedNameBySlot[member.slotId] ?: "").trim()
-            val candidates = mutableListOf<String>()
-            candidates += display
-            if (raw.isNotBlank() && raw != display) candidates += raw
-            val firstName = display.substringBefore(" ").trim()
-            if (firstName.isNotBlank() && firstName != display) candidates += firstName
-            candidates += member.slotId
-            candidates.any { name -> containsMention(adminMessage, name) }
+            // slotId selalu unik — mention @slotId menarget pemiliknya,
+            // termasuk bila namanya belum terdeteksi ("Mendeteksi…").
+            if (containsMention(adminMessage, member.slotId)) return@filter true
+            nameCandidates.getValue(member.slotId).any { name ->
+                ownersByName[name.lowercase()] == 1 &&
+                    containsMention(adminMessage, name)
+            }
         }
         return if (matched.isEmpty()) room.members else matched
     }
@@ -370,7 +407,7 @@ class RelayEngine(
             if (idx < 0) return false
             val after = idx + needle.length
             // Batas sesudah nama: akhir teks, spasi, atau tanda baca —
-            // "@Dhy" tidak boleh cocok dengan "@Dhyana".
+            // "@Budi" tidak boleh cocok dengan "@Budiman".
             if (after >= text.length || !text[after].isLetterOrDigit()) return true
             from = idx + 1
         }

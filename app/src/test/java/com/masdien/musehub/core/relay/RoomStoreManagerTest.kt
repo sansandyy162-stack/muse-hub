@@ -60,7 +60,7 @@ class RoomStoreManagerTest {
 
     @Test
     fun createRoom_valid_penandaLokalDanBrief() {
-        val room = manager.createRoom("Sosmed automation", twoMembers(), true, now = 1000L)
+        val room = manager.createRoom("Sosmed automation", twoMembers(), true, leaderSlotId = "acc_dhy", now = 1000L)
         assertEquals("Sosmed automation", room.name)
         assertEquals(2, room.members.size)
         assertEquals("local:${room.id}", room.threadFor("acc_dhy"))
@@ -78,7 +78,7 @@ class RoomStoreManagerTest {
     @Test
     fun createRoom_tanpaKonfirmasiIdentitas_ditolak() {
         assertThrows(IllegalStateException::class.java) {
-            manager.createRoom("R", twoMembers(), false)
+            manager.createRoom("R", twoMembers(), false, leaderSlotId = "acc_dhy")
         }
         assertTrue(store.listRooms().isEmpty())
     }
@@ -86,14 +86,30 @@ class RoomStoreManagerTest {
     @Test
     fun createRoom_namaKosong_ditolak() {
         assertThrows(IllegalArgumentException::class.java) {
-            manager.createRoom("   ", twoMembers(), true)
+            manager.createRoom("   ", twoMembers(), true, leaderSlotId = "acc_dhy")
         }
+    }
+
+    @Test
+    fun createRoom_leaderKosong_ditolak_tanpaDefault() {
+        // R1c: TIDAK ADA leader default — leader kosong/blank ditolak,
+        // room tidak tersimpan. (null tidak bisa diuji dari Kotlin:
+        // leaderSlotId kini non-null, jadi null = error kompilasi.)
+        val error = assertThrows(IllegalArgumentException::class.java) {
+            manager.createRoom("R", twoMembers(), true, leaderSlotId = "   ")
+        }
+        assertTrue(error.message!!.contains("wajib dipilih eksplisit"))
+        assertTrue(store.listRooms().isEmpty())
+        assertThrows(IllegalArgumentException::class.java) {
+            manager.createRoom("R", twoMembers(), true, leaderSlotId = "")
+        }
+        assertTrue(store.listRooms().isEmpty())
     }
 
     @Test
     fun createRoom_satuAnggota_ditolak() {
         assertThrows(IllegalArgumentException::class.java) {
-            manager.createRoom("R", listOf(RelayRoomManager.MemberInput("acc_dhy")), true)
+            manager.createRoom("R", listOf(RelayRoomManager.MemberInput("acc_dhy")), true, leaderSlotId = "acc_dhy")
         }
     }
 
@@ -107,6 +123,7 @@ class RoomStoreManagerTest {
                     RelayRoomManager.MemberInput("acc_dhy"),
                 ),
                 true,
+                leaderSlotId = "acc_dhy",
             )
         }
     }
@@ -121,6 +138,7 @@ class RoomStoreManagerTest {
                     RelayRoomManager.MemberInput("acc_tidak_ada"),
                 ),
                 true,
+                leaderSlotId = "acc_dhy",
             )
         }
     }
@@ -136,6 +154,7 @@ class RoomStoreManagerTest {
                     RelayRoomManager.MemberInput("acc_04"),
                 ),
                 true,
+                leaderSlotId = "acc_dhy",
             )
         }
     }
@@ -161,7 +180,7 @@ class RoomStoreManagerTest {
 
     @Test
     fun persist_bacaUlang_sama() {
-        val room = manager.createRoom("R Persist", twoMembers(), true, now = 5000L)
+        val room = manager.createRoom("R Persist", twoMembers(), true, leaderSlotId = "acc_dhy", now = 5000L)
         // Baca ulang lewat instance store baru di file yang sama.
         val rooms = RoomStore(file).listRooms()
         assertEquals(1, rooms.size)
@@ -172,7 +191,7 @@ class RoomStoreManagerTest {
 
     @Test
     fun deleteRoom_menghapus() {
-        val room = manager.createRoom("R Hapus", twoMembers(), true)
+        val room = manager.createRoom("R Hapus", twoMembers(), true, leaderSlotId = "acc_dhy")
         assertTrue(manager.deleteRoom(room.id))
         assertTrue(store.listRooms().isEmpty())
         assertFalse(manager.deleteRoom(room.id))
@@ -184,7 +203,7 @@ class RoomStoreManagerTest {
 
     @Test
     fun appendMessage_adminDanAnggota_masukTranskrip() {
-        val room = manager.createRoom("R Chat", twoMembers(), true, now = 1000L)
+        val room = manager.createRoom("R Chat", twoMembers(), true, leaderSlotId = "acc_dhy", now = 1000L)
         val updated = manager.appendMessage(room.id, "acc_dhy", "Draf pertama", round = 1, now = 2000L)
         assertNotNull(updated)
         assertEquals(2, updated!!.transcript.size)
@@ -207,7 +226,7 @@ class RoomStoreManagerTest {
 
     @Test
     fun setThread_nodeIdUuidDitelak_urlDiterima() {
-        val room = manager.createRoom("R Thread", twoMembers(), true)
+        val room = manager.createRoom("R Thread", twoMembers(), true, leaderSlotId = "acc_dhy")
         // UUID telanjang (node_id) = ID pesan, BUKAN identitas thread.
         assertNull(
             store.setThread(room.id, "acc_dhy", "550e8400-e29b-41d4-a716-446655440000"),
@@ -231,7 +250,7 @@ class RoomStoreManagerTest {
 
     @Test
     fun markLocal_idempotent() {
-        val room = manager.createRoom("R Mark", twoMembers(), true)
+        val room = manager.createRoom("R Mark", twoMembers(), true, leaderSlotId = "acc_dhy")
         val again = store.markLocal(room.id, "acc_dhy")
         assertEquals("local:${room.id}", again?.threadFor("acc_dhy"))
         assertNull(store.markLocal(room.id, "acc_myon"))
@@ -240,7 +259,7 @@ class RoomStoreManagerTest {
 
     @Test
     fun setRoundStatus_berubah() {
-        val room = manager.createRoom("R Ronde", twoMembers(), true)
+        val room = manager.createRoom("R Ronde", twoMembers(), true, leaderSlotId = "acc_dhy")
         val running = store.setRoundStatus(room.id, RelayRoom.RoundStatus.RUNNING)
         assertEquals(RelayRoom.RoundStatus.RUNNING, running?.roundStatus)
         assertNull(store.setRoundStatus("room_tidak_ada", RelayRoom.RoundStatus.RUNNING))
@@ -256,14 +275,14 @@ class RoomStoreManagerTest {
         assertTrue(RoomStore(file).listRooms().isEmpty())
         assertNull(RoomStore(file).getRoom("x"))
         // Setelah rusak, tulis baru tetap bisa (store pulih).
-        val room = manager.createRoom("R Pulih", twoMembers(), true)
+        val room = manager.createRoom("R Pulih", twoMembers(), true, leaderSlotId = "acc_dhy")
         assertEquals(1, RoomStore(file).listRooms().size)
         assertEquals(room.id, RoomStore(file).listRooms().first().id)
     }
 
     @Test
     fun fileCampuran_entriRusakDilewati_yangBaikSelamat() {
-        val good = manager.createRoom("R Baik", twoMembers(), true)
+        val good = manager.createRoom("R Baik", twoMembers(), true, leaderSlotId = "acc_dhy")
         val raw = file.readText()
         // Sisipkan satu entri rusak di depan array.
         file.writeText("[{\"id\": 123, \"members\": \"bukan-array\"}," + raw.removePrefix("["))
@@ -278,7 +297,7 @@ class RoomStoreManagerTest {
 
     @Test
     fun buildRolloverSummary_memuatNamaPeranDanPosisiTerakhir() {
-        val room = manager.createRoom("R Ringkas", twoMembers(), true, now = 1000L)
+        val room = manager.createRoom("R Ringkas", twoMembers(), true, leaderSlotId = "acc_dhy", now = 1000L)
         manager.appendMessage(room.id, "acc_dhy", "Draf sudah jadi", round = 1, now = 2000L)
         val fresh = manager.getRoom(room.id)!!
         val summary = manager.buildRolloverSummary(fresh, manager.detectedNamesFor(fresh))
@@ -290,7 +309,7 @@ class RoomStoreManagerTest {
 
     @Test
     fun memberPromptContext_memuatPeranDanRiwayat() {
-        val room = manager.createRoom("R Konteks", twoMembers(), true, now = 1000L)
+        val room = manager.createRoom("R Konteks", twoMembers(), true, leaderSlotId = "acc_dhy", now = 1000L)
         manager.appendMessage(room.id, "acc_dhy", "Draf sudah jadi", round = 1, now = 2000L)
         val fresh = manager.getRoom(room.id)!!
         val ctx = manager.memberPromptContext(
