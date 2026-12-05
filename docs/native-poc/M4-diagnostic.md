@@ -5,9 +5,12 @@ aplikasi yang menjalankan M1–M3 untuk SATU akun dan menampilkan
 hasil langkah demi langkah, supaya user bisa tes live di HP-nya.
 
 Status: **SELESAI — kode + unit test hermetic + CI hijau** (run
-PENDING — diisi setelah CI hijau). APK uji **v1.0.7** dirilis
-untuk tes live. Tidak ada perubahan pada alur WebView / Dashboard /
-Chat — M4 hanya menambah satu rute + satu entri drawer.
+47527797670). APK uji **v1.0.7** dirilis untuk tes live
+(49.015.872 byte, SHA-256
+`6c8208520c5e4a99c295665261c9d792918b4b8418f0c4e5a87b25dab7ae6168`,
+[rilis v1.0.7](https://github.com/sansandyy162-stack/muse-hub/releases/tag/v1.0.7),
+aset `app-release.apk`). Tidak ada perubahan pada alur WebView /
+Dashboard / Chat — M4 hanya menambah satu rute + satu entri drawer.
 
 > Acuan: `M2-auth.md` §"Yang BUTUH tes live di HP" (7 titik) +
 > `M3-chat.md` §"Yang BUTUH tes live di HP" (10 titik) — keduanya
@@ -90,7 +93,7 @@ M1–M3).
 
 Hermetic (tanpa jaringan): fake HTTP (pola M2) + soket antrean
 + server palsu (pola M3, handshake responder sungguhan).
-Total baru M4: **14 test** (126 lama M1+M2+M3 → 140 total).
+Total baru M4: **13 test** (126 lama M1+M2+M3 → 139 total).
 
 - **Redaksi (4)**: token hanya 4 terakhir + panjang (token ≤4
   karakter tidak tampil sama sekali); URL WS tanpa query;
@@ -118,10 +121,31 @@ Total baru M4: **14 test** (126 lama M1+M2+M3 → 140 total).
 ## Bukti
 
 - CI GitHub Actions (workflow `build-apk.yml`, langkah
-  `testDebugUnitTest`): run **PENDING** — `testDebugUnitTest`
-  (140/140 test) + `assembleRelease`. Commit PENDING (main).
-- APK v1.0.7: PENDING (ukuran + SHA-256 + link rilis diisi
-  setelah CI hijau).
+  `testDebugUnitTest`): run **47527797670 HIJAU** —
+  `testDebugUnitTest` (139/139 test: 13 M4 + 126 M1+M2+M3) +
+  `assembleRelease`. Commit `7659418` (main).
+- APK v1.0.7: 49.015.872 byte, SHA-256
+  `6c8208520c5e4a99c295665261c9d792918b4b8418f0c4e5a87b25dab7ae6168`,
+  rilis GitHub
+  [v1.0.7](https://github.com/sansandyy162-stack/muse-hub/releases/tag/v1.0.7)
+  (aset `app-release.apk`); salinan lokal
+  `~/workspace/muse-hub-releases/MuseHub-v1.0.7.apk` (SHA sama).
+
+### Riwayat CI (jujur)
+
+- Run 47526925797 (commit `527af89`): **MERAH** —
+  `compileDebugKotlin`: fungsi lokal `emit`/`report` dipassing
+  sebagai value dengan nama telanjang — Kotlin menganggapnya
+  pemanggilan tanpa argumen. Perbaikan (commit `204710b`):
+  passing sebagai lambda (`{ step -> emit(step) }`).
+- Run 47527413624 (commit `204710b`): **MERAH** —
+  `testDebugUnitTest`, 1 gagal:
+  `redaction_formatDuration_and_truncateReply` — `%.1f` memakai
+  locale default CI (en_US → "1.5", test mengharap "1,5").
+  Perbaikan (commit `7659418`): `formatDuration` memakai
+  `Locale("in", "ID")` eksplisit.
+- Run 47527797670 (commit `7659418`): **HIJAU** —
+  `testDebugUnitTest` 139/139 + `assembleRelease`.
 
 ## Cara mengetes live di HP (titik uji — gabungan M2 + M3)
 
