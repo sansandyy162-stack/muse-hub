@@ -1,0 +1,44 @@
+{
+  "protocol": "Noise_XX_25519_AESGCM_SHA256",
+  "prologue": "",
+  "init_static": "202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f",
+  "init_ephemeral": "404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f",
+  "resp_static": "606162636465666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f",
+  "resp_ephemeral": "808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9f",
+  "msg1": "79a631eede1bf9c98f12032cdeadd0e7a079398fc786b88cc846ec89af85a51a",
+  "msg2": "493e82fc74464a59268817623d2053c5eb8e2cc4a988b4fee179ec6b010d531db3807191787daf00d2f46beaa8be16e650fa4c3de86a5b80748e55b02ed2f75264a2156f4a79e9d1fde411785ebff495aac6b7f7baeffabead6f1eadf819f9f6",
+  "msg3": "d779c85fe260829e1d40b62c312c831920c74d59d5f1026ffab20b6aa651c15e3b2ff0f84976c33205f59fb9a464242d23afa06eddc73ec348f6e5547c816158",
+  "handshake_hash": "77a958da3220f1e08c9c6ce4734448094575da8e4733eba0360f42c56b635d23",
+  "transport": [
+    {
+      "from": "init",
+      "nonce": 0,
+      "plaintext": "68616c6f206461726920696e69746961746f722030",
+      "ciphertext": "aebb972cff2f5eaf2ce35ce89cbc249492b2a6eafea56692759002bff50929dd5475ece22a"
+    },
+    {
+      "from": "resp",
+      "nonce": 0,
+      "plaintext": "68616c6f206461726920726573706f6e6465722030",
+      "ciphertext": "2e5091108e811b57747144e8c789ac86dac86bf26d1ec562e5ea189045c20d3c54d3beb44b"
+    },
+    {
+      "from": "init",
+      "nonce": 1,
+      "plaintext": "68616c6f206461726920696e69746961746f722031",
+      "ciphertext": "1381ce1dec157e875b3b78d68e41e8e661f8680963b5bd7b16bf78fc0781ac114f5ac89d85"
+    },
+    {
+      "from": "resp",
+      "nonce": 1,
+      "plaintext": "68616c6f206461726920726573706f6e6465722031",
+      "ciphertext": "47bd2fe7ce5bca67da0e79fcee8340324ce9c2059affff4606bd742671c15d6ffb16cff7db"
+    },
+    {
+      "from": "init",
+      "nonce": 2,
+      "plaintext": "706573616e206b657469676120696e69746961746f72",
+      "ciphertext": "1c20dd7fd7a43db6f40b3bb0f4a0d1d3ce4a863b77338519d8e44c7a0f0515f453e55744c36a"
+    }
+  ]
+}
