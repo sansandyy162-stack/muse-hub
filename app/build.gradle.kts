@@ -37,10 +37,10 @@ android {
             // + release.keystore ditulis workflow di root repo, bukan di app/.
             // Kalau keystore.properties tidak ada (build lokal), semua null
             // → release dibangun tanpa signing (unsigned).
-            storeFile = (keystoreProperties["storeFile"] as? String)?.let { rootProject.file(it) }
-            storePassword = keystoreProperties["storePassword"]
-            keyAlias = keystoreProperties["keyAlias"]
-            keyPassword = keystoreProperties["keyPassword"]
+            storeFile = keystoreProperties.getProperty("storeFile")?.let { rootProject.file(it) }
+            storePassword = keystoreProperties.getProperty("storePassword")
+            keyAlias = keystoreProperties.getProperty("keyAlias")
+            keyPassword = keystoreProperties.getProperty("keyPassword")
         }
     }
 
