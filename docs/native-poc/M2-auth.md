@@ -126,6 +126,19 @@ Yang diuji (27 test — gabung dengan 8 test M1 = 35 test total):
   SDK dan `muse.ai` diblokir dari VM, jadi CI adalah satu-satunya
   verifikasi build+test.
 
+### Riwayat CI (jujur)
+
+- Run 47522365705 (commit `c6f8570`): **MERAH** —
+  `testDebugUnitTest`, 27 test M2, **23 gagal**, semuanya dengan
+  `java.lang.RuntimeException: Method optString/has in
+  org.json.JSONObject not mocked`. Akar masalah: `org.json` bawaan
+  Android hanya stub di `android.jar` — di unit test JVM,
+  `JSONObject` melempar, bukan mem-parse. Bukan bug logika
+  (4 test yang tidak menyentuh `JSONObject` lolos).
+  Perbaikan (commit PENDING): `testImplementation("org.json:json:20240303")`
+  — org.json asli HANYA di classpath test; di APK tetap dipakai
+  org.json framework Android.
+
 ## Yang BUTUH tes live di HP (untuk M4)
 
 Tidak satu pun request sungguhan yang bisa diverifikasi dari VM

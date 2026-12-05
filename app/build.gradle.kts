@@ -117,4 +117,11 @@ dependencies {
 
     // M1: unit test Noise (JUnit 4).
     testImplementation("junit:junit:4.13.2")
+
+    // M2: org.json ASLI untuk unit test JVM. org.json bawaan Android
+    // hanya stub di android.jar — di unit test, JSONObject.optString /
+    // has / put melempar "Method ... not mocked" (RuntimeException).
+    // testImplementation ini menimpa stub HANYA di classpath test;
+    // di APK tetap dipakai org.json framework Android.
+    testImplementation("org.json:json:20240303")
 }
