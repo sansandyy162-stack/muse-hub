@@ -126,6 +126,12 @@ class OkHttpNoiseSocketFactory(
         /**
          * Client khusus WS: connect 12 dtk; read timeout 0 (tidak
          * ada — koneksi Noise idle lama antar event); write 15 dtk.
+         *
+         * R4: [connectTimeout] di sini hanya DEFAULT. [open]
+         * membangun client per percobaan dengan connectTimeout =
+         * [connectTimeoutMs] yang diminta — angka timeout percobaan
+         * (mis. 24 dtk / 5 dtk) sebelumnya TIDAK berlaku untuk
+         * TCP/TLS karena client ini mengunci 12 dtk.
          */
         fun defaultWsClient(): OkHttpClient = OkHttpClient.Builder()
             .connectTimeout(12, TimeUnit.SECONDS)
@@ -137,10 +143,26 @@ class OkHttpNoiseSocketFactory(
     override fun open(url: String, connectTimeoutMs: Long): NoiseSocket {
         val socket = OkHttpNoiseSocket()
         val request = Request.Builder().url(url).build()
-        client.newWebSocket(request, socket.listener)
+        // R4: client per percobaan — connectTimeout mengikuti
+        // timeout percobaan, bukan 12 dtk yang dikunci di atas.
+        // newBuilder() berbagi connection pool/dispatcher dengan
+        // client dasar, jadi tidak ada soket/pool baru yang bocor.
+        val attemptClient = client.newBuilder()
+            .connectTimeout(connectTimeoutMs, TimeUnit.MILLISECONDS)
+            .build()
+        attemptClient.newWebSocket(request, socket.listener)
         if (!socket.awaitOpen(connectTimeoutMs)) {
             socket.closeQuietly()
-            throw IOException("Koneksi WebSocket Noise gagal/timeout")
+            // R4: teruskan exception ASLI dari onFailure (kelas +
+            // pesan penyebab — DNS gagal / TCP timeout / TLS-SNI
+            // gagal / penolakan HTTP upgrade bisa dibedakan di
+            // jejak diagnostik), bukan pesan generik. Bila tidak
+            // ada kegagalan yang tercatat, artinya murni timeout
+            // menunggu onOpen — laporkan begitu.
+            throw socket.openFailure()
+                ?: IOException(
+                    "Koneksi WebSocket Noise timeout setelah ${connectTimeoutMs} mdtk",
+                )
         }
         return socket
     }
@@ -187,11 +209,26 @@ class OkHttpNoiseSocket internal constructor() : NoiseSocket {
         }
 
         override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
-            openFailed = IOException("WebSocket Noise gagal", t)
+            // R4: simpan penyebab ASLI (bukan wrapper generik) —
+            // kelasnya membedakan DNS gagal (UnknownHostException),
+            // TCP timeout (SocketTimeoutException), TLS gagal
+            // (SSLHandshakeException), dan penolakan upgrade HTTP
+            // (IOException "Expected HTTP 101 … 401/403"). Pesan
+            // penyebab TIDAK berisi URL lengkap/token (OkHttp tidak
+            // menyertakannya); lapisan pemanggil tetap meredaksi
+            // pesan lewat DiagnosticRedaction sebelum ditampilkan.
+            openFailed = (t as? IOException)
+                ?: IOException("WebSocket Noise gagal", t)
             openLatch.countDown()
             queue.put(Item.Failure(openFailed!!))
         }
     }
+
+    /**
+     * Exception asli kegagalan open (R4) — null bila open gagal
+     * murni karena timeout menunggu onOpen (tidak ada onFailure).
+     */
+    fun openFailure(): IOException? = openFailed
 
     /** Tunggu onOpen sampai [timeoutMs]; false = timeout/gagal. */
     fun awaitOpen(timeoutMs: Long): Boolean {

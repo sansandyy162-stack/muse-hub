@@ -27,10 +27,20 @@ data class NoiseConnectResult(
  * berisi URL lengkap, token, atau cookie. [failure] null bila
  * percobaan ini yang berhasil (atau handshake yang gagal dicatat
  * terpisah di [NoiseConnectDetailedResult]).
+ *
+ * R4: [actualHost] = host yang BENAR-BENAR didial percobaan ini
+ * (host URL default untuk percobaan default, host gateway lease
+ * untuk percobaan lease — bila gateway tidak valid, resolver jatuh
+ * ke URL default sehingga actualHost = host default). [gatewayHost]
+ * tetap host lease dari kredensial (untuk perbandingan vs baseline
+ * langkah 2–3). Sebelum R4, [describe] menampilkan [gatewayHost]
+ * untuk SEMUA percobaan — termasuk percobaan default — sehingga
+ * laporan live v1.0.8 salah baca "host SAMA" padahal yang didial
+ * adalah host default.
  */
 data class NoiseAttemptTrace(
     val attemptIndex: Int,
-    /** "lease" | "lease-retry" | "default". */
+    /** "lease" | "default". ("lease-retry" dihapus R4 — lihat rencana percobaan.) */
     val kind: String,
     /** Host gateway dari lease (host saja); null bila tidak diketahui. */
     val gatewayHost: String?,
@@ -38,17 +48,19 @@ data class NoiseAttemptTrace(
     val vmId: String?,
     val usedDefaultUrl: Boolean,
     val timeoutMs: Long,
+    /** Host yang benar-benar didial percobaan ini (R4); null bila tidak diketahui. */
+    val actualHost: String? = null,
     /** "KelasException: pesan wrapper (sudah diredaksi)" — null bila open() sukses. */
     val failure: String? = null,
 ) {
-    /** Satu baris tampil: "percobaan 1 · gateway lease gw1… · OK" / "… · gagal: IOException: …". */
+    /** Satu baris tampil: "percobaan 1 · URL default hatch.metaaivm.com · OK" / "… · gagal: IOException: …". */
     fun describe(): String {
         val label = when (kind) {
-            "lease-retry" -> "ulang gateway lease"
             "default" -> "URL default"
             else -> "gateway lease"
         }
-        val host = gatewayHost ?: "?"
+        // R4: tampilkan host yang BENAR-BENAR didial, bukan host lease.
+        val host = actualHost ?: gatewayHost ?: "?"
         val result = failure?.let { "gagal: $it" } ?: "OK"
         return "percobaan ${attemptIndex + 1} · $label $host · $result"
     }
@@ -95,9 +107,10 @@ data class StreamReplyResult(
  * `send_and_stream_reply()` + `resolve_approval_and_resume()`
  * ldjx7 (`protocol_muse.rs` ~baris 1422–1560, 2094–2160, 2162–2260).
  *
- * Alur `sendAndStreamReply`:
- * 1. Konek WS (maks. 3 percobaan: lease, ulang lease, default)
- *    + handshake Noise XX (initiator, payload kosong) →
+ * Alur `sendAndStreamReply` (R4 — urutan percobaan dibalik dari M5):
+ * 1. Konek WS (maks. 2 percobaan: URL default dulu, lalu gateway
+ *    lease sebagai fallback terakhir dengan timeout pendek) +
+ *    handshake Noise XX (initiator, payload kosong) →
  *    [MuseNoiseConnection].
  * 2. stream_id 1, SERVICE_DAEMON, POST /chat/subscribe,
  *    body `{"delta_stream": true}`.
@@ -127,17 +140,50 @@ class MuseNoiseClient(
         const val SUBSCRIBE_ACK_TIMEOUT_MS = 2_000L
 
         /**
-         * Timeout konek WS untuk percobaan ulang gateway lease (M5):
-         * 2× [NoiseWsUrl.CONNECT_TIMEOUT_MS] — gateway yang sempat
-         * gagal mungkin hanya lambat, bukan mati.
+         * Timeout konek WS untuk percobaan fallback gateway lease
+         * (R4): PENDEK, 5 dtk — bukti live 2 run: lease tidak pernah
+         * berhasil, default selalu berhasil. Lease hanya jalan
+         * terakhir yang murah; menunggu 24 dtk di sana (aturan M5
+         * lama) hanya membuang waktu sebelum fallback.
          */
-        const val LEASE_RETRY_TIMEOUT_MS = 24_000L
+        const val LEASE_FALLBACK_TIMEOUT_MS = 5_000L
+
+        /**
+         * Apakah exception kegagalan open WS menunjukkan kredensial
+         * terbukti basi — penolakan upgrade HTTP 401/403 (OkHttp:
+         * "Expected HTTP 101 response but was '401 …'"). Murni
+         * (tanpa I/O) supaya bisa diuji. Hanya 401/403 yang
+         * memicu refresh kredensial sekali di [connectNoiseDetailed];
+         * DNS gagal / TCP timeout / TLS gagal TIDAK membuktikan
+         * kredensial basi (refresh di sana hanya mengulang wake +
+         * lease + token tanpa guna).
+         */
+        fun looksLikeAuthFailure(failure: Throwable?): Boolean {
+            val msg = failure?.message ?: return false
+            return msg.contains("401") || msg.contains("403")
+        }
+
+        /**
+         * Rencana percobaan konek (R4 — dibalik dari M5) — murni, tanpa I/O:
+         * `[default, lease]`, atau `[default]` saja bila host lease
+         * sama dengan host default (mengulang URL yang sama tidak ada
+         * gunanya).
+         *
+         * Alasan (bukti live v1.0.8, 2 run): percobaan gateway lease
+         * TIDAK PERNAH berhasil, percobaan URL default SELALU
+         * berhasil — jadi default jalan dulu (memangkas ~36 dtk
+         * latensi koneksi per pesan: 12 dtk lease + 24 dtk
+         * lease-retry sebelum default dicoba).
+         */
+        fun planConnectAttempts(leaseIsDefaultHost: Boolean): List<String> =
+            if (leaseIsDefaultHost) listOf("default")
+            else listOf("default", "lease")
 
         /**
          * Apakah host gateway dari lease SAMA dengan host URL
          * default ([NoiseWsUrl.DEFAULT_NOISE_WS]) — murni, tanpa I/O.
-         * Bila sama, percobaan ulang lease dilewati: percobaan
-         * default itu sendiri sudah menjadi ulangan ke host yang sama.
+         * Bila sama, percobaan lease dilewati: percobaan default itu
+         * sendiri sudah mencoba host yang sama.
          */
         fun isDefaultHost(gatewayUrl: String): Boolean {
             val resolvedHost = try {
@@ -153,23 +199,15 @@ class MuseNoiseClient(
             return resolvedHost == defaultHost
         }
 
-        /**
-         * Rencana percobaan konek (M5) — murni, tanpa I/O:
-         * `[lease, lease-retry, default]`, atau `[lease, default]`
-         * bila host lease sama dengan host default.
-         */
-        fun planConnectAttempts(leaseIsDefaultHost: Boolean): List<String> =
-            if (leaseIsDefaultHost) listOf("lease", "default")
-            else listOf("lease", "lease-retry", "default")
-
         private val CONFIDENTIAL_BYTES = "confidential".toByteArray(Charsets.UTF_8)
     }
 
     /**
      * Kirim satu pesan teks dan terima balasannya.
-     * [getCreds] dipanggil dengan `forceRefresh = false` di
-     * percobaan ke-1 (kredensial cache) dan `true` di percobaan
-     * berikutnya (kredensial baru) — produksi meneruskan
+     * [getCreds] dipanggil SEKALI dengan `forceRefresh = false`
+     * (kredensial cache — R4: satu fetch untuk semua percobaan
+     * dalam satu koneksi; refresh hanya bila kegagalan WS
+     * membuktikan kredensial basi, 401/403) — produksi meneruskan
      * `MuseAuthClient::fetchGatewayCreds`.
      * [onProgress] menerima teks balasan sejauh ini saat streaming
      * (throttle ≥8 karakter / 40 ms, ikut ldjx7).
@@ -380,16 +418,18 @@ class MuseNoiseClient(
 
     /**
      * Konek WS + handshake Noise (port `connect_muse_noise()`).
-     * Percobaan WS (M5 — perbaikan langkah 5, hipotesis (a)):
-     * (1) gateway dari lease + kredensial cache,
-     * (2) gateway lease YANG SAMA sekali lagi + kredensial baru +
-     *     timeout lebih panjang (24 dtk),
-     * (3) URL default + kredensial baru.
+     * Percobaan WS (R4 — urutan dibalik dari M5, bukti live 2 run):
+     * (1) URL default + kredensial cache,
+     * (2) gateway dari lease (fallback terakhir, timeout pendek
+     *     5 dtk) + kredensial YANG SAMA.
      * Percobaan (2) dilewati bila host lease SAMA dengan host
-     * default — mengulang URL yang sama tidak ada gunanya, dan
-     * percobaan default itu sendiri sudah menjadi ulangan dengan
-     * kredensial baru. Gagal WS → coba lagi; gagal handshake / CVM
-     * → Fallback langsung (tidak dicoba lagi, ikut ldjx7).
+     * default — mengulang URL yang sama tidak ada gunanya.
+     * Kredensial diambil SEKALI untuk semua percobaan (R4): tiap
+     * percobaan lama memanggil wake + lease + token penuh. Refresh
+     * hanya bila kegagalan WS membuktikan kredensial basi (upgrade
+     * ditolak 401/403) — sekali, lalu percobaan yang sama diulang.
+     * Gagal WS → coba lagi; gagal handshake / CVM → Fallback
+     * langsung (tidak dicoba lagi, ikut ldjx7).
      * NeedsAuth dari kredensial langsung diteruskan.
      */
     fun connectNoise(
@@ -407,48 +447,79 @@ class MuseNoiseClient(
     /**
      * Varian detailed (M4, diagnostik): sama seperti [connectNoise]
      * tapi mengembalikan [NoiseConnectResult] — percobaan mana yang
-     * berhasil (gateway lease vs URL default) + host gateway — plus
+     * berhasil (URL default vs gateway lease) + host gateway — plus
      * jejak tiap percobaan ([NoiseConnectDetailedResult.attempts]),
-     * termasuk alasan gagal percobaan 1 (kelas exception + pesan
-     * wrapper saja, TANPA URL) dan gatewayHost/vmId lease pada
-     * TIAP percobaan.
+     * termasuk alasan gagal percobaan 1 (kelas exception ASLI +
+     * pesan wrapper saja, TANPA URL — R4: `openFailed` diteruskan
+     * dari `OkHttpNoiseSocketFactory`, jadi DNS gagal / TCP timeout
+     * / TLS gagal / penolakan upgrade bisa dibedakan) dan
+     * gatewayHost/vmId/actualHost lease pada TIAP percobaan.
      */
     fun connectNoiseDetailed(
         getCreds: (forceRefresh: Boolean) -> NativeOutcome<MuseGatewayCreds>,
     ): NoiseConnectDetailedResult {
         val traces = mutableListOf<NoiseAttemptTrace>()
         var lastError = "Koneksi WebSocket Noise gagal"
+        // R4: kredensial diambil SEKALI (cache, forceRefresh=false)
+        // dan dipakai semua percobaan — tiap percobaan lama memanggil
+        // wake + lease + token penuh tanpa guna. Refresh hanya bila
+        // kegagalan WS membuktikan kredensial basi (401/403).
+        var creds = when (val r = getCreds(false)) {
+            is NativeOutcome.Ok -> r.data
+            is NativeOutcome.NeedsAuth -> return NoiseConnectDetailedResult(r, traces)
+            is NativeOutcome.FallbackWebView -> return NoiseConnectDetailedResult(r, traces)
+            is NativeOutcome.NeedsApproval ->
+                return NoiseConnectDetailedResult(
+                    NativeOutcome.FallbackWebView("Kredensial gateway tidak terduga"),
+                    traces,
+                )
+        }
+        var refreshedForAuth = false
         // Rencana percobaan ditentukan setelah kredensial pertama
-        // dibaca (host lease baru diketahui di situ): lease →
-        // lease-retry → default, atau lease → default bila host
-        // lease sama dengan host default.
-        var nextKind = "lease"
+        // dibaca (host lease baru diketahui di situ): default →
+        // lease, atau default saja bila host lease sama dengan host
+        // default.
+        val plan = planConnectAttempts(isDefaultHost(creds.gatewayUrl))
         var attemptIndex = 0
-        while (true) {
+        while (attemptIndex < plan.size) {
+            val nextKind = plan[attemptIndex]
             val isDefault = nextKind == "default"
-            val isRetry = nextKind == "lease-retry"
-            val creds = when (val r = getCreds(attemptIndex > 0)) {
-                is NativeOutcome.Ok -> r.data
-                is NativeOutcome.NeedsAuth ->
-                    return NoiseConnectDetailedResult(r, traces)
-                is NativeOutcome.FallbackWebView ->
-                    return NoiseConnectDetailedResult(r, traces)
-                is NativeOutcome.NeedsApproval ->
-                    return NoiseConnectDetailedResult(
-                        NativeOutcome.FallbackWebView("Kredensial gateway tidak terduga"),
-                        traces,
-                    )
-            }
             val leaseHost = gatewayHostOf(creds.gatewayUrl)
-            val timeoutMs = if (isRetry) LEASE_RETRY_TIMEOUT_MS else NoiseWsUrl.CONNECT_TIMEOUT_MS
+            val timeoutMs = if (isDefault) NoiseWsUrl.CONNECT_TIMEOUT_MS else LEASE_FALLBACK_TIMEOUT_MS
             val requestId = UUID.randomUUID().toString()
             // URL mengandung auth_token — jangan pernah di-log.
             val wsUrl = NoiseWsUrl.buildNoiseWsUrl(
                 creds.gatewayUrl, creds, requestId, useDefault = isDefault,
             )
+            // R4: host yang BENAR-BENAR didial (bukan host lease
+            // untuk percobaan default) — sumber salah baca "host
+            // SAMA" di laporan live v1.0.8.
+            val actualHost = actualHostOf(wsUrl)
             val socket = try {
                 socketFactory.open(wsUrl, timeoutMs)
             } catch (e: IOException) {
+                // Kredensial terbukti basi (upgrade ditolak 401/403)
+                // → refresh SEKALI, ulangi percobaan yang sama dengan
+                // kredensial baru (tanpa menambah jejak — jejak
+                // mencatat hasil akhir percobaan ini).
+                if (!refreshedForAuth && looksLikeAuthFailure(e)) {
+                    when (val r = getCreds(true)) {
+                        is NativeOutcome.Ok -> {
+                            creds = r.data
+                            refreshedForAuth = true
+                            continue
+                        }
+                        is NativeOutcome.NeedsAuth ->
+                            return NoiseConnectDetailedResult(r, traces)
+                        is NativeOutcome.FallbackWebView ->
+                            return NoiseConnectDetailedResult(r, traces)
+                        is NativeOutcome.NeedsApproval ->
+                            return NoiseConnectDetailedResult(
+                                NativeOutcome.FallbackWebView("Kredensial gateway tidak terduga"),
+                                traces,
+                            )
+                    }
+                }
                 lastError = "Koneksi WebSocket Noise gagal (percobaan ${attemptIndex + 1})"
                 traces += NoiseAttemptTrace(
                     attemptIndex = attemptIndex,
@@ -457,24 +528,17 @@ class MuseNoiseClient(
                     vmId = creds.vmId,
                     usedDefaultUrl = isDefault,
                     timeoutMs = timeoutMs,
+                    actualHost = actualHost,
+                    // R4: kelas exception ASLI (UnknownHostException /
+                    // SocketTimeoutException / SSLHandshakeException /
+                    // IOException "Expected HTTP 101 …") + pesan yang
+                    // sudah diredaksi — cukup membedakan DNS / TCP /
+                    // TLS / penolakan upgrade, tanpa URL/token.
                     failure = "${e.javaClass.simpleName}: " +
                         DiagnosticRedaction.sanitizeErrorMessage(e.message),
                 )
-                when (nextKind) {
-                    "lease" -> {
-                        nextKind = if (isDefaultHost(creds.gatewayUrl)) "default" else "lease-retry"
-                        attemptIndex++
-                        continue
-                    }
-                    "lease-retry" -> {
-                        nextKind = "default"
-                        attemptIndex++
-                        continue
-                    }
-                    else -> return NoiseConnectDetailedResult(
-                        NativeOutcome.FallbackWebView(lastError), traces,
-                    )
-                }
+                attemptIndex++
+                continue
             }
             // Handshake — kegagalan di sini terminal (ikut ldjx7).
             // Soket ditutup bila handshake gagal (koneksi yang
@@ -508,6 +572,7 @@ class MuseNoiseClient(
                                 vmId = creds.vmId,
                                 usedDefaultUrl = isDefault,
                                 timeoutMs = timeoutMs,
+                                actualHost = actualHost,
                             )
                             NativeOutcome.Ok(
                                 NoiseConnectResult(
@@ -536,6 +601,7 @@ class MuseNoiseClient(
                     vmId = creds.vmId,
                     usedDefaultUrl = isDefault,
                     timeoutMs = timeoutMs,
+                    actualHost = actualHost,
                     failure = "Handshake: ${outcomeMessage(handshakeResult)}",
                 )
                 try {
@@ -545,6 +611,22 @@ class MuseNoiseClient(
                 }
             }
             return NoiseConnectDetailedResult(handshakeResult, traces)
+        }
+        // Semua percobaan WS gagal.
+        return NoiseConnectDetailedResult(
+            NativeOutcome.FallbackWebView(lastError), traces,
+        )
+    }
+
+    /**
+     * Host dari URL WS lengkap (R4) — hanya host, tanpa path/query/
+     * token. Null bila bukan URL valid.
+     */
+    private fun actualHostOf(wsUrl: String): String? {
+        return try {
+            java.net.URI(wsUrl).host?.takeIf { it.isNotBlank() }
+        } catch (e: Exception) {
+            null
         }
     }
 

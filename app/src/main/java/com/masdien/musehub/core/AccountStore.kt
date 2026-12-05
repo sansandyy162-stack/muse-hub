@@ -13,14 +13,39 @@ import java.io.File
  *   [addAccount] memakai slot kosong pertama, nama awal `""` — nama
  *   tampil `"Mendeteksi…"` sampai terdeteksi dari sesi
  *   (`"Chat — <nama>"`, dibaca dari [DashboardStore] oleh pemanggil).
- * - Prioritas nama tampil ([displayName]): **nama manual (override) >
- *   nama terdeteksi dari sesi > nama tersimpan > `"Mendeteksi…"`**.
- *   [load] menyimpan nama mentah supaya [save] tidak menimpa nama
- *   manual dengan nama terdeteksi.
+ *
+ * - KURSI TETAP (kesimpulan verifikasi R4, 6 Des 00:43 WIB):
+ *   [AccountRegistry] punya 10 slot TETAP; tiga nama pertama
+ *   (acc_dhy/acc_elio/acc_myon) adalah label lama dari versi dulu
+ *   supaya sesi lama tidak hilang. [addAccount] memakai slot kosong
+ *   PERTAMA, jadi urutan tambah akun menentukan kursi (Myong dulu →
+ *   acc_dhy, Dhy kedua → acc_elio, Elio ketiga → acc_myon) — itu
+ *   DESAIN, BUKAN bug pemetaan. Nama tampil sudah benar (dari sesi
+ *   yang login di kursi itu); sesi/cookie tiap akun tetap milik akun
+ *   itu, hanya tersimpan di folder kursi tersebut. JANGAN PERNAH
+ *   "memperbaiki" dengan memindah sesi antar kursi, me-rename, atau
+ *   memigrasi slotId — itu merusak login. Suffix slot mentah tidak
+ *   pernah tampil sebagai identitas (lihat
+ *   [AccountRegistry.slotLabel]).
+ *
+ * - Prioritas nama tampil ([displayName], diputus R4):
+ *   **nama terdeteksi dari sesi > nama manual (nickname) > nama
+ *   tersimpan > `"Mendeteksi…"`**. Nama sesi live adalah sumber
+ *   kebenaran tunggal — nama yang diketik user (di dialog tambah
+ *   akun / rename) hanya label/nickname sekunder: ia tampil hanya
+ *   bila nama sesi belum terdeteksi, dan tidak pernah menutupi nama
+ *   sesi. [sessionName] memberi pemanggil nama sesi sebenarnya;
+ *   [nickname] memberi nama manual bila ada.
  * - [setAutoName]: saklar "Ikuti nama akun Muse" — ON hapus tanda
- *   manual, OFF tandai manual. [renameAccount] (long-press kartu)
- *   otomatis mematikan saklar auto-nama. Tanda manual disimpan di
- *   [KEY_MANUAL_NAMES] (StringSet berisi id slot).
+ *   manual, OFF tandai manual. [renameAccount] otomatis mematikan
+ *   saklar auto-nama. Tanda manual disimpan di [KEY_MANUAL_NAMES]
+ *   (StringSet berisi id slot). CATATAN R4: TIDAK ADA UI untuk
+ *   rename / saklar ini di aplikasi saat ini — [renameAccount]
+ *   hanya dipanggil dari alur tambah akun (MainActivity), dan
+ *   [setAutoName] belum punya pemanggil UI sama sekali. Keduanya
+ *   tetap dipertahankan sebagai API store; memasang dialog rename
+ *   + saklar butuh plumbing callback di MainActivity (di luar
+ *   lingkup R4 — lihat docs/r4-fix.md).
  * - Migrasi v0.35 (BUG 7): migrasi v0.34 menandai SEMUA akun lama
  *   sebagai manual. Di Muse Hub tidak ada data v0.34 (install baru),
  *   jadi tidak ada yang perlu dibersihkan — flag
@@ -88,19 +113,74 @@ class AccountStore(context: Context) {
     fun isManual(slotId: String): Boolean = manualSet().contains(slotId)
 
     /**
-     * Nama tampil. Prioritas: manual > terdeteksi > tersimpan >
-     * `"Mendeteksi…"`. [detectedName] dibaca pemanggil dari
+     * Nama tampil. Prioritas (diputus R4): terdeteksi dari sesi >
+     * nama manual (nickname) > nama tersimpan > `"Mendeteksi…"`.
+     * [detectedName] dibaca pemanggil dari
      * `DashboardStore.getAccountInfo(...).detectedName`.
+     * Bila [sessionExpired] true, nama terdeteksi DIABAIKAN — ia
+     * basi (dari sesi yang sudah kedaluwarsa/logout) dan tidak boleh
+     * lagi tampil sebagai identitas.
+     * Logika prioritas murni ada di [resolveDisplayName] (bisa
+     * di-unit-test JVM).
      */
-    fun displayName(slotId: String, detectedName: String? = null): String {
+    fun displayName(
+        slotId: String,
+        detectedName: String? = null,
+        sessionExpired: Boolean = false,
+    ): String {
         val saved = savedName(slotId).trim()
-        if (isManual(slotId)) {
-            return saved.ifBlank { DETECTING_LABEL }
+        return resolveDisplayName(
+            saved = saved,
+            isManual = isManual(slotId),
+            detectedName = detectedName,
+            sessionExpired = sessionExpired,
+        )
+    }
+
+    /**
+     * Nama sesi sebenarnya (R4) — nama akun Muse yang login di
+     * kursi ini, tanpa nickname/manual. "" bila belum terdeteksi.
+     * Dipakai pemanggil yang butuh identitas sesi, bukan label.
+     */
+    fun sessionName(slotId: String, detectedName: String?): String =
+        detectedName?.trim().orEmpty()
+
+    /**
+     * Nickname manual user untuk slot ini (R4) — nama yang diketik
+     * di dialog tambah akun / rename. "" bila tidak ada nama manual.
+     * Nickname TIDAK PERNAH menutupi nama sesi (lihat [displayName]).
+     */
+    fun nickname(slotId: String): String =
+        if (isManual(slotId)) savedName(slotId).trim() else ""
+
+    /**
+     * Label kursi netral slot ini — "Slot N" (R4). Delegasi ke
+     * [AccountRegistry.slotLabel]; suffix slot mentah tidak pernah
+     * tampil sebagai identitas.
+     */
+    fun slotLabel(slotId: String): String = AccountRegistry.slotLabel(slotId)
+
+    /**
+     * Bersihkan identitas basi satu slot (R4): kosongkan nama
+     * terdeteksi + hapus avatar. Dipanggil saat sesi
+     * kedaluwarsa/logout terdeteksi (pembersihan malas dari
+     * [com.masdien.musehub.ui.dashboard.loadDashboardAccounts];
+     * hook live yang berwenang adalah
+     * `MuseAccountBridge.onSessionStatus` — di luar file yang
+     * boleh disentuh R4, lihat docs/r4-fix.md). Best-effort:
+     * kegagalan tulis/hapus tidak dilempar.
+     */
+    fun clearStaleIdentity(context: Context, slotId: String) {
+        try {
+            DashboardStore.setDetectedName(context, slotId, "")
+        } catch (e: Exception) {
+            // Diabaikan — pembersihan best-effort.
         }
-        val detected = detectedName?.trim().orEmpty()
-        if (detected.isNotBlank()) return detected
-        if (saved.isNotBlank()) return saved
-        return DETECTING_LABEL
+        try {
+            AvatarStore.deleteAvatar(context, slotId)
+        } catch (e: Exception) {
+            // Diabaikan — pembersihan best-effort.
+        }
     }
 
     /**
@@ -117,8 +197,13 @@ class AccountStore(context: Context) {
     }
 
     /**
-     * Rename manual (long-press kartu): simpan nama + OTOMATIS
-     * mematikan auto-nama. Return false bila slot tidak terdaftar.
+     * Rename manual: simpan nama + OTOMATIS mematikan auto-nama.
+     * Return false bila slot tidak terdaftar.
+     * CATATAN R4: saat ini hanya dipanggil dari alur tambah akun
+     * (MainActivity — nama yang diketik di dialog). TIDAK ADA dialog
+     * rename di aplikasi (klaim "long-press kartu" di KDoc lama
+     * salah — tidak ada pemanggil UI long-press). Nama manual yang
+     * disimpan di sini adalah nickname sekunder (lihat [displayName]).
      */
     fun renameAccount(slotId: String, name: String): Boolean {
         val saved = loadRaw()
@@ -133,6 +218,10 @@ class AccountStore(context: Context) {
      * Saklar "Ikuti nama akun Muse": ON = hapus tanda manual (nama
      * terdeteksi berlaku lagi), OFF = tandai manual (nama tersimpan
      * yang berlaku). Return false bila slot tidak terdaftar.
+     * CATATAN R4: saklar ini BELUM PUNYA pemanggil UI sama sekali —
+     * tidak ada switch "Ikuti nama akun Muse" di aplikasi.
+     * Dipertahankan sebagai API store; memasangnya butuh plumbing
+     * callback di MainActivity (lihat docs/r4-fix.md).
      */
     fun setAutoName(slotId: String, on: Boolean): Boolean {
         if (!loadRaw().containsKey(slotId)) return false
@@ -245,6 +334,30 @@ class AccountStore(context: Context) {
                 .replace("\r", "")
                 .trim()
                 .take(MAX_NAME_LENGTH)
+
+        /**
+         * Logika prioritas nama tampil, MURNI (R4 — bisa di-unit-test
+         * JVM tanpa Context): nama terdeteksi dari sesi MENANG bila
+         * ada dan sesi tidak kedaluwarsa; bila tidak, nama manual
+         * (nickname) bila ada; bila tidak, nama tersimpan; bila
+         * tidak ada satu pun, [DETECTING_LABEL].
+         *
+         * [isManual] hanya membedakan "nama tersimpan ini nickname
+         * yang diketik user" vs "nama tersimpan lama" — keduanya
+         * jatuh di prioritas yang sama (di bawah nama sesi).
+         */
+        fun resolveDisplayName(
+            saved: String,
+            isManual: Boolean,
+            detectedName: String?,
+            sessionExpired: Boolean = false,
+        ): String {
+            val detected = detectedName?.trim().orEmpty()
+            if (!sessionExpired && detected.isNotBlank()) return detected
+            val savedTrimmed = saved.trim()
+            if (savedTrimmed.isNotBlank()) return savedTrimmed
+            return DETECTING_LABEL
+        }
 
         const val MAX_NAME_LENGTH = 30
     }

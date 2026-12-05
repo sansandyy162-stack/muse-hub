@@ -388,14 +388,20 @@ fun AddAccountDialog(
             Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
                 Text(
                     text = "Akun baru memakai slot kosong pertama. Sesudah " +
-                        "ditambah, sesi Muse-nya terbuka untuk login sekali.",
+                        "ditambah, sesi Muse-nya terbuka untuk login sekali. " +
+                        "Nama akun mengikuti nama sesi Muse setelah login — " +
+                        "yang diketik di sini hanya label sementara.",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
                 OutlinedTextField(
                     value = name,
                     onValueChange = { name = it },
-                    label = { Text("Nama akun") },
+                    // R4 (B.6): label jelas "label saja, bukan
+                    // identitas" — nama yang diketik tidak pernah
+                    // menutupi nama sesi (prioritas displayName:
+                    // terdeteksi > nickname).
+                    label = { Text("Nama label (opsional)") },
                     singleLine = true,
                     modifier = Modifier.fillMaxWidth(),
                 )

@@ -28,6 +28,8 @@ object ProcessMonitor {
         /** CPU% sejak sampel sebelumnya; null = belum ada sampel / tidak jalan. */
         val cpuPercent: Float?,
         val running: Boolean,
+        /** Label kursi netral ("Slot N") untuk baris akun; null untuk proses utama (R4). */
+        val slotLabel: String? = null,
     )
 
     data class DeviceMemory(val totalBytes: Long, val availBytes: Long)
@@ -155,25 +157,42 @@ object ProcessMonitor {
         val accounts = store.accounts().map { entry ->
             val procName = "${appContext.packageName}:${entry.slotId}"
             val proc = running.firstOrNull { it.processName == procName }
+            // R4: nama tampil dari SATU helper yang sama dengan
+            // dashboard — nama terdeteksi dari sesi (bukan nama
+            // tersimpan saja). Label kursi netral "Slot N" ikut
+            // dibawa supaya layar tidak menampilkan suffix mentah.
+            val info = try {
+                DashboardStore.getAccountInfo(appContext, entry.slotId)
+            } catch (e: Exception) {
+                null
+            }
+            val name = store.displayName(
+                entry.slotId,
+                detectedName = info?.detectedName,
+                sessionExpired = info?.sessionExpired ?: false,
+            )
+            val label = store.slotLabel(entry.slotId)
             if (proc != null) {
                 ProcInfo(
                     slotId = entry.slotId,
-                    displayName = store.displayName(entry.slotId),
+                    displayName = name,
                     processName = proc.processName,
                     pid = proc.pid,
                     pssKb = pssByPid[proc.pid] ?: -1L,
                     cpuPercent = cpuByPid[proc.pid],
                     running = true,
+                    slotLabel = label,
                 )
             } else {
                 ProcInfo(
                     slotId = entry.slotId,
-                    displayName = store.displayName(entry.slotId),
+                    displayName = name,
                     processName = procName,
                     pid = -1,
                     pssKb = -1L,
                     cpuPercent = null,
                     running = false,
+                    slotLabel = label,
                 )
             }
         }

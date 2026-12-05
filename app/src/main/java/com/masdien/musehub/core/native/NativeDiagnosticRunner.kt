@@ -1,5 +1,6 @@
 package com.masdien.musehub.core.native
 
+import com.masdien.musehub.core.AccountRegistry
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -13,7 +14,8 @@ import java.util.Locale
  * 1. auth_check live.
  * 2. Lease VM live (wake → lease-vm → token → notary cadangan).
  * 3. Token live (hanya 4 karakter terakhir + panjang yang tampil).
- * 4. Koneksi WS + handshake Noise live (percobaan 1 gateway vs default).
+ * 4. Koneksi WS + handshake Noise live (percobaan 1 URL default,
+ *    percobaan 2 gateway lease — R4, urutan dibalik).
  * 5. Kirim "OK" → terima balasan (teks + durasi + finishNote +
  *    skippedDecodeCount).
  * 6. Approval — HANYA bila muncul: tampilkan ke user, putuskan
@@ -96,7 +98,10 @@ data class DiagnosticReport(
             finishedAtMs.toString()
         }
         val sb = StringBuilder()
-        sb.appendLine("Native PoC — $accountName ($slotId) — $stamp")
+        // R4: suffix slot mentah (acc_dhy/…) TIDAK tampil — label
+        // kursi netral "Slot N" (kursi tetap, penghuni bergeser;
+        // lihat docs/r4-fix.md). Nama tampil tetap detectedName.
+        sb.appendLine("Native PoC — $accountName (${AccountRegistry.slotLabel(slotId)}) — $stamp")
         for (step in steps) {
             val dur = DiagnosticRedaction.formatDuration(step.durationMs)
             val cache = if (step.fromCache) " · dari cache" else ""
@@ -729,11 +734,17 @@ class NativeDiagnosticRunner(
     }
 
     /**
-     * Jejak percobaan konek untuk detail langkah 4 (M5): satu baris
-     * per percobaan ("percobaan 1 · gateway lease gw1… · OK" /
-     * "percobaan 1 · gateway lease gw1… · gagal: IOException: …"),
-     * ditambah perbandingan host/vmId lease tiap percobaan vs
-     * baseline langkah 2–3 ("host sama/beda, vmId sama/beda").
+     * Jejak percobaan konek untuk detail langkah 4 (M5, diperbaiki
+     * R4): satu baris per percobaan ("percobaan 1 · URL default
+     * hatch.metaaivm.com · OK" / "percobaan 2 · gateway lease
+     * gw1… · gagal: IOException: …"), ditambah — HANYA untuk
+     * percobaan lease — perbandingan host/vmId lease vs baseline
+     * langkah 2–3 ("host sama/beda, vmId sama/beda").
+     *
+     * R4: percobaan default TIDAK dibandingkan host/vmId-nya
+     * dengan baseline lease — host default memang BUKAN host lease
+     * (itu desain, bukan temuan), dan membandingkannya yang dulu
+     * melahirkan salah baca "host SAMA" di laporan live v1.0.8.
      * String kosong bila tidak ada jejak. Sudah diredaksi (host
      * saja, tanpa URL/token).
      */
@@ -744,21 +755,26 @@ class NativeDiagnosticRunner(
         if (result.attemptTraces.isEmpty()) return ""
         val (baseHost, baseVmId) = leaseBaseline ?: (null to null)
         return result.attemptTraces.joinToString(" → ") { trace ->
-            val compare = if (baseHost == null && baseVmId == null) {
-                ""
-            } else {
-                val hostCmp = when {
-                    trace.gatewayHost == null -> ""
-                    trace.gatewayHost == baseHost -> "host sama vs langkah 2–3"
-                    else -> "host BEDA vs langkah 2–3"
+            val compare = when {
+                // R4: percobaan default memakai URL default by
+                // design — tidak ada yang perlu dibandingkan dengan
+                // gateway lease langkah 2–3.
+                trace.usedDefaultUrl -> " (URL default, bukan gateway lease langkah 2–3)"
+                baseHost == null && baseVmId == null -> ""
+                else -> {
+                    val hostCmp = when {
+                        trace.gatewayHost == null -> ""
+                        trace.gatewayHost == baseHost -> "host sama vs langkah 2–3"
+                        else -> "host BEDA vs langkah 2–3"
+                    }
+                    val vmCmp = when {
+                        trace.vmId == null -> ""
+                        trace.vmId == baseVmId -> "vmId sama"
+                        else -> "vmId BEDA"
+                    }
+                    listOf(hostCmp, vmCmp).filter { it.isNotEmpty() }
+                        .joinToString(", ").let { if (it.isEmpty()) "" else " ($it)" }
                 }
-                val vmCmp = when {
-                    trace.vmId == null -> ""
-                    trace.vmId == baseVmId -> "vmId sama"
-                    else -> "vmId BEDA"
-                }
-                listOf(hostCmp, vmCmp).filter { it.isNotEmpty() }
-                    .joinToString(", ").let { if (it.isEmpty()) "" else " ($it)" }
             }
             trace.describe() + compare
         }

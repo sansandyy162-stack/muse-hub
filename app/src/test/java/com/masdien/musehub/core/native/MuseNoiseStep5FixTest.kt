@@ -11,17 +11,23 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 /**
- * Unit test M5 — perbaikan langkah 5 PoC native (v1.0.8).
+ * Unit test M5 — perbaikan langkah 5 PoC native (v1.0.8), diperbarui
+ * R4 (v1.0.9, tanpa bump versi): urutan percobaan DIBALIK —
+ * default dulu, lease sebagai fallback terakhir.
  *
  * Hermetic: TIDAK ADA jaringan asli. WS lewat pasangan soket
  * antrean + server palsu (pola M3) yang melakukan handshake Noise
  * responder sungguhan. Semua nilai dummy. Yang diuji:
- * - keputusan retry host (murni): host lease == host default →
- *   tanpa lease-retry; host lease lain → lease, lease-retry, default;
- * - percobaan 1 gagal → ulangan gateway lease YANG SAMA (bukan
- *   langsung default); ulangan gagal juga → baru URL default;
- * - jejak percobaan (alasan gagal + host/vmId tiap percobaan)
- *   diredaksi — tanpa URL/token;
+ * - keputusan retry host (murni): default dulu; lease hanya bila
+ *   host lease != host default; host lease == host default →
+ *   hanya default;
+ * - percobaan default gagal → fallback gateway lease (bukan
+ *   sebaliknya); kredensial diambil SEKALI untuk semua percobaan;
+ * - jejak percobaan membawa actualHost (host yang benar-benar
+ *   didial) + kelas exception ASLI yang diredaksi — tanpa
+ *   URL/token;
+ * - refresh kredensial hanya bila kegagalan WS membuktikan basi
+ *   (401/403);
  * - hitungan diagnostik koneksi (rawWsFrames, decrypt, frame per
  *   jenis, event per stream, subscribeAck, status Response pertama
  *   stream 2, baris subscribe);
@@ -123,35 +129,81 @@ class MuseNoiseStep5FixTest {
             notaryToken = null,
         )
 
-    // ---- Keputusan retry host (murni) ----------------------------------------
+    // ---- Keputusan retry host (murni, R4: default dulu) ----------------------
 
     @Test
-    fun planConnectAttempts_defaultHost_skipsLeaseRetry() {
+    fun planConnectAttempts_defaultHost_onlyDefault() {
         assertTrue(MuseNoiseClient.isDefaultHost("https://hatch.metaaivm.com"))
         assertTrue(MuseNoiseClient.isDefaultHost("https://hatch.metaaivm.com/v1/noise"))
         assertEquals(
-            listOf("lease", "default"),
+            listOf("default"),
             MuseNoiseClient.planConnectAttempts(leaseIsDefaultHost = true),
         )
     }
 
     @Test
-    fun planConnectAttempts_leaseHost_retriesSameLeaseFirst() {
+    fun planConnectAttempts_leaseHost_defaultFirstThenLease() {
         assertFalse(MuseNoiseClient.isDefaultHost("https://gw1.metaaivm.com"))
         assertFalse(MuseNoiseClient.isDefaultHost("https://gw2.metaaivm.com"))
         // Gateway tidak valid → resolver jatuh ke URL default, jadi
-        // dianggap host default (ulangan lease dilewati — benar).
+        // dianggap host default (percobaan lease dilewati — benar).
         assertTrue(MuseNoiseClient.isDefaultHost("bukan-url"))
         assertEquals(
-            listOf("lease", "lease-retry", "default"),
+            listOf("default", "lease"),
             MuseNoiseClient.planConnectAttempts(leaseIsDefaultHost = false),
         )
     }
 
-    // ---- Retry gateway lease (integrasi soket palsu) -------------------------
+    @Test
+    fun looksLikeAuthFailure_only401or403() {
+        assertTrue(
+            MuseNoiseClient.looksLikeAuthFailure(
+                java.io.IOException("Expected HTTP 101 response but was '401 Unauthorized'"),
+            ),
+        )
+        assertTrue(
+            MuseNoiseClient.looksLikeAuthFailure(
+                java.io.IOException("Expected HTTP 101 response but was '403 Forbidden'"),
+            ),
+        )
+        assertFalse(
+            MuseNoiseClient.looksLikeAuthFailure(
+                java.net.UnknownHostException("Unable to resolve host \"gw1.metaaivm.com\""),
+            ),
+        )
+        assertFalse(
+            MuseNoiseClient.looksLikeAuthFailure(
+                java.net.SocketTimeoutException("timeout"),
+            ),
+        )
+        assertFalse(MuseNoiseClient.looksLikeAuthFailure(null))
+    }
 
     @Test
-    fun connect_leaseRetrySameHost_succeeds_tracesRedacted() {
+    fun attemptTrace_describe_showsActualHostNotLeaseHost() {
+        val trace = NoiseAttemptTrace(
+            attemptIndex = 0,
+            kind = "default",
+            gatewayHost = "gw1.metaaivm.com",
+            vmId = "vm-1",
+            usedDefaultUrl = true,
+            timeoutMs = NoiseWsUrl.CONNECT_TIMEOUT_MS,
+            actualHost = "hatch.metaaivm.com",
+            failure = "SocketTimeoutException: timeout",
+        )
+        // R4: yang tampil host yang BENAR-BENAR didial (default),
+        // bukan host lease — inilah sumber salah baca "host SAMA".
+        assertEquals(
+            "percobaan 1 · URL default hatch.metaaivm.com · gagal: SocketTimeoutException: timeout",
+            trace.describe(),
+        )
+        assertFalse(trace.describe().contains("gw1.metaaivm.com"))
+    }
+
+    // ---- Default dulu, lease sebagai fallback (soket palsu) ------------------
+
+    @Test
+    fun connect_defaultSucceedsFirstTry_singleAttempt_singleCredsFetch() {
         val pair = SocketPair()
         val server = FakeServer(pair.serverSocket, chatEvents())
         val serverThread = Thread { server.run() }.also { it.start() }
@@ -159,7 +211,6 @@ class MuseNoiseStep5FixTest {
         val refreshFlags = mutableListOf<Boolean>()
         val factory = NoiseSocketFactory { url, _ ->
             openedUrls.add(url)
-            if (openedUrls.size == 1) throw IOException("fake koneksi gagal")
             pair.clientSocket
         }
         val client = MuseNoiseClient(socketFactory = factory)
@@ -173,30 +224,74 @@ class MuseNoiseStep5FixTest {
         serverThread.join(15_000)
         assertNull(server.error?.let { "server error: $it" }, server.error)
         assertTrue("expected Ok, got ${result.outcome}", result.outcome is NativeOutcome.Ok)
-        // Ulangan memakai gateway lease YANG SAMA, bukan default.
-        assertEquals(listOf(false, true), refreshFlags)
+        // R4: default langsung berhasil — tidak ada percobaan lease,
+        // kredensial hanya diambil sekali (cache).
+        assertEquals(listOf(false), refreshFlags)
+        assertEquals(1, openedUrls.size)
+        assertTrue(openedUrls[0].startsWith(NoiseWsUrl.DEFAULT_NOISE_WS + "?"))
+        assertTrue(result.usedDefaultUrl)
+        assertEquals(0, result.attemptIndex)
+        assertEquals(1, result.attemptTraces.size)
+        val only = result.attemptTraces[0]
+        assertEquals("default", only.kind)
+        assertEquals("hatch.metaaivm.com", only.actualHost)
+        assertEquals("gw1.metaaivm.com", only.gatewayHost)
+        assertEquals(NoiseWsUrl.CONNECT_TIMEOUT_MS, only.timeoutMs)
+        assertNull(only.failure)
+    }
+
+    @Test
+    fun connect_defaultFails_thenLease_succeeds_singleCredsFetch() {
+        val pair = SocketPair()
+        val server = FakeServer(pair.serverSocket, chatEvents())
+        val serverThread = Thread { server.run() }.also { it.start() }
+        val openedUrls = mutableListOf<String>()
+        val refreshFlags = mutableListOf<Boolean>()
+        val factory = NoiseSocketFactory { url, _ ->
+            openedUrls.add(url)
+            if (openedUrls.size == 1) throw java.net.SocketTimeoutException("fake timeout default")
+            pair.clientSocket
+        }
+        val client = MuseNoiseClient(socketFactory = factory)
+        val result = client.sendAndStreamReplyDetailed(
+            getCreds = { force ->
+                refreshFlags.add(force)
+                NativeOutcome.Ok(dummyCreds())
+            },
+            prompt = "OK",
+        )
+        serverThread.join(15_000)
+        assertNull(server.error?.let { "server error: $it" }, server.error)
+        assertTrue("expected Ok, got ${result.outcome}", result.outcome is NativeOutcome.Ok)
+        // R4: kredensial TETAP diambil sekali — percobaan lease
+        // memakai kredensial yang sama, bukan wake+lease+token baru.
+        assertEquals(listOf(false), refreshFlags)
         assertEquals(2, openedUrls.size)
-        assertTrue(openedUrls[0].startsWith("wss://gw1.metaaivm.com/v1/noise?"))
+        assertTrue(openedUrls[0].startsWith(NoiseWsUrl.DEFAULT_NOISE_WS + "?"))
         assertTrue(openedUrls[1].startsWith("wss://gw1.metaaivm.com/v1/noise?"))
         assertFalse(result.usedDefaultUrl)
         assertEquals(1, result.attemptIndex)
-        // Jejak: percobaan 1 gagal (kelas + pesan saja), percobaan 2 OK.
+        // Jejak: percobaan 1 (default) gagal dengan KELAS ASLI +
+        // actualHost default; percobaan 2 (lease) OK, timeout pendek.
         assertEquals(2, result.attemptTraces.size)
         val first = result.attemptTraces[0]
-        assertEquals("lease", first.kind)
+        assertEquals("default", first.kind)
         assertEquals("gw1.metaaivm.com", first.gatewayHost)
+        assertEquals("hatch.metaaivm.com", first.actualHost)
         assertEquals("vm-1", first.vmId)
         assertEquals(NoiseWsUrl.CONNECT_TIMEOUT_MS, first.timeoutMs)
         assertNotNull(first.failure)
-        assertTrue("failure: ${first.failure}", first.failure!!.startsWith("IOException:"))
+        assertTrue("failure: ${first.failure}", first.failure!!.startsWith("SocketTimeoutException:"))
         assertFalse("failure bocor URL/token: ${first.failure}", first.failure!!.contains("wss://"))
         assertFalse(first.failure!!.contains("auth_token"))
         assertFalse(first.failure!!.contains("dummy-auth-token"))
+        assertTrue("describe: ${first.describe()}", first.describe().contains("hatch.metaaivm.com"))
         val second = result.attemptTraces[1]
-        assertEquals("lease-retry", second.kind)
+        assertEquals("lease", second.kind)
         assertEquals("gw1.metaaivm.com", second.gatewayHost)
+        assertEquals("gw1.metaaivm.com", second.actualHost)
         assertEquals("vm-1", second.vmId)
-        assertEquals(MuseNoiseClient.LEASE_RETRY_TIMEOUT_MS, second.timeoutMs)
+        assertEquals(MuseNoiseClient.LEASE_FALLBACK_TIMEOUT_MS, second.timeoutMs)
         assertNull(second.failure)
         // Diagnostik stream ikut terlampir (bukan null).
         assertNotNull(result.diagnostics)
@@ -204,65 +299,31 @@ class MuseNoiseStep5FixTest {
     }
 
     @Test
-    fun connect_leaseRetryFails_thenDefault_succeeds() {
-        val pair = SocketPair()
-        val server = FakeServer(pair.serverSocket, chatEvents())
-        val serverThread = Thread { server.run() }.also { it.start() }
-        val openedUrls = mutableListOf<String>()
-        val factory = NoiseSocketFactory { url, _ ->
-            openedUrls.add(url)
-            if (openedUrls.size <= 2) throw IOException("fake koneksi gagal")
-            pair.clientSocket
-        }
-        val client = MuseNoiseClient(socketFactory = factory)
-        val result = client.sendAndStreamReplyDetailed(
-            { NativeOutcome.Ok(dummyCreds()) },
-            "OK",
-        )
-        serverThread.join(15_000)
-        assertNull(server.error?.let { "server error: $it" }, server.error)
-        assertTrue("expected Ok, got ${result.outcome}", result.outcome is NativeOutcome.Ok)
-        assertEquals(3, openedUrls.size)
-        assertTrue(openedUrls[0].startsWith("wss://gw1.metaaivm.com/v1/noise?"))
-        assertTrue(openedUrls[1].startsWith("wss://gw1.metaaivm.com/v1/noise?"))
-        assertTrue(openedUrls[2].startsWith(NoiseWsUrl.DEFAULT_NOISE_WS + "?"))
-        assertTrue(result.usedDefaultUrl)
-        assertEquals(2, result.attemptIndex)
-        assertEquals(
-            listOf("lease", "lease-retry", "default"),
-            result.attemptTraces.map { it.kind },
-        )
-        assertTrue(result.attemptTraces[2].failure == null)
-    }
-
-    @Test
-    fun connect_leaseHostIsDefault_noExtraRetry() {
-        val pair = SocketPair()
-        val server = FakeServer(pair.serverSocket, chatEvents())
-        val serverThread = Thread { server.run() }.also { it.start() }
-        val openedUrls = mutableListOf<String>()
-        val factory = NoiseSocketFactory { url, _ ->
-            openedUrls.add(url)
-            if (openedUrls.size == 1) throw IOException("fake koneksi gagal")
-            pair.clientSocket
-        }
+    fun connect_leaseHostIsDefault_noLeaseAttempt() {
+        val factory = NoiseSocketFactory { _, _ -> throw java.net.UnknownHostException("fake DNS gagal") }
         val client = MuseNoiseClient(socketFactory = factory)
         val result = client.sendAndStreamReplyDetailed(
             { NativeOutcome.Ok(dummyCreds("https://hatch.metaaivm.com")) },
             "OK",
         )
-        serverThread.join(15_000)
-        assertNull(server.error?.let { "server error: $it" }, server.error)
-        assertTrue("expected Ok, got ${result.outcome}", result.outcome is NativeOutcome.Ok)
-        // Host lease == host default → langsung default, tanpa lease-retry.
-        assertEquals(2, openedUrls.size)
-        assertTrue(openedUrls[1].startsWith(NoiseWsUrl.DEFAULT_NOISE_WS + "?"))
-        assertEquals(listOf("lease", "default"), result.attemptTraces.map { it.kind })
+        assertTrue("expected Fallback, got ${result.outcome}", result.outcome is NativeOutcome.FallbackWebView)
+        assertEquals(-1, result.attemptIndex)
+        // Host lease == host default → hanya 1 percobaan (default).
+        assertEquals(1, result.attemptTraces.size)
+        assertEquals(listOf("default"), result.attemptTraces.map { it.kind })
+        // R4: kelas exception ASLI diteruskan (DNS gagal bisa
+        // dibedakan dari TCP timeout / TLS gagal).
+        assertTrue(
+            "failure: ${result.attemptTraces[0].failure}",
+            result.attemptTraces[0].failure?.startsWith("UnknownHostException:") == true,
+        )
+        assertEquals("hatch.metaaivm.com", result.attemptTraces[0].actualHost)
+        assertNull(result.diagnostics)
     }
 
     @Test
     fun connect_allAttemptsFail_tracesKeptInResult() {
-        val factory = NoiseSocketFactory { _, _ -> throw IOException("fake gagal total") }
+        val factory = NoiseSocketFactory { _, _ -> throw java.net.SocketTimeoutException("fake gagal total") }
         val client = MuseNoiseClient(socketFactory = factory)
         val result = client.sendAndStreamReplyDetailed(
             { NativeOutcome.Ok(dummyCreds()) },
@@ -270,12 +331,15 @@ class MuseNoiseStep5FixTest {
         )
         assertTrue("expected Fallback, got ${result.outcome}", result.outcome is NativeOutcome.FallbackWebView)
         assertEquals(-1, result.attemptIndex)
-        assertEquals(3, result.attemptTraces.size)
+        assertEquals(2, result.attemptTraces.size)
         assertEquals(
-            listOf("lease", "lease-retry", "default"),
+            listOf("default", "lease"),
             result.attemptTraces.map { it.kind },
         )
-        assertTrue(result.attemptTraces.all { it.failure?.startsWith("IOException:") == true })
+        assertTrue(result.attemptTraces.all { it.failure?.startsWith("SocketTimeoutException:") == true })
+        // actualHost tiap percobaan: default → host default, lease → host lease.
+        assertEquals("hatch.metaaivm.com", result.attemptTraces[0].actualHost)
+        assertEquals("gw1.metaaivm.com", result.attemptTraces[1].actualHost)
         assertNull(result.diagnostics)
     }
 

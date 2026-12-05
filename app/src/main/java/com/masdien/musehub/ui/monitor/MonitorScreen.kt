@@ -278,7 +278,15 @@ private fun ProcessRow(
                 )
                 Spacer(modifier = Modifier.height(2.dp))
                 Text(
-                    text = if (info.running) "${info.processName} · PID ${info.pid}" else info.processName,
+                    // R4: nama proses mentah (":acc_dhy") TIDAK tampil —
+                    // suffix kursi menyesatkan (kursi tetap, penghuni
+                    // bergeser). Yang tampil label kursi netral "Slot N".
+                    text = if (info.running) {
+                        val where = info.slotLabel ?: info.processName
+                        "$where · PID ${info.pid}"
+                    } else {
+                        info.slotLabel ?: info.processName
+                    },
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                     maxLines = 1,

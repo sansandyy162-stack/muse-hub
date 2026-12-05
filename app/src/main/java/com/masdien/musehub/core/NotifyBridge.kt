@@ -138,28 +138,30 @@ class NotifyBridge(
     }
 
     /**
-     * Nama tampil akun untuk judul notifikasi: nama terdeteksi dari sesi
-     * ("Chat — <nama>") bila ada, kalau tidak nama default slot.
+     * Nama tampil akun untuk judul notifikasi — SATU helper yang sama
+     * dengan dashboard/monitor (R4): [AccountStore.displayName]
+     * dengan nama terdeteksi dari sesi. Map hardcode slot→nama lama
+     * ("acc_dhy" → "Dhy" dst.) DIHAPUS — map itu menebak identitas
+     * dari suffix kursi, padahal kursi tetap dan penghuninya
+     * bergeser (Myong→acc_dhy, dst.). Bila belum ada nama apa pun,
+     * tampilkan label kursi netral ("Slot N"), bukan suffix mentah.
      */
     private fun displayNameFor(slotId: String): String {
-        val detected = try {
-            DashboardStore.getAccountInfo(appContext, slotId).detectedName.trim()
+        val store = AccountStore(appContext)
+        val info = try {
+            DashboardStore.getAccountInfo(appContext, slotId)
         } catch (e: Exception) {
-            ""
+            null
         }
-        if (detected.isNotEmpty()) return detected
-        return when (slotId) {
-            "acc_dhy" -> "Dhy"
-            "acc_elio" -> "Elio"
-            "acc_myon" -> "Myon"
-            "acc_04" -> "Akun 4"
-            "acc_05" -> "Akun 5"
-            "acc_06" -> "Akun 6"
-            "acc_07" -> "Akun 7"
-            "acc_08" -> "Akun 8"
-            "acc_09" -> "Akun 9"
-            "acc_10" -> "Akun 10"
-            else -> slotId
+        val name = store.displayName(
+            slotId,
+            detectedName = info?.detectedName,
+            sessionExpired = info?.sessionExpired ?: false,
+        )
+        return if (name == AccountStore.DETECTING_LABEL) {
+            AccountRegistry.slotLabel(slotId)
+        } else {
+            name
         }
     }
 }

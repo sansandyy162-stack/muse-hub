@@ -52,6 +52,31 @@ object AccountRegistry {
     fun slotById(id: String): Slot? = slots.firstOrNull { it.id == id }
 
     /**
+     * Label kursi netral satu slot — "Slot N" (1-based, nomor urut
+     * kursi di [slots]).
+     *
+     * R4 (kesimpulan verifikasi 6 Des 00:43 WIB): suffix slot
+     * mentah (acc_dhy / acc_elio / acc_myon) adalah label lama dari
+     * versi dulu supaya sesi lama tidak hilang — BUKAN identitas
+     * penghuni kursi. Kursi TETAP, penghuninya bergeser sesuai
+     * urutan tambah akun (Myong→acc_dhy, Dhy→acc_elio,
+     * Elio→acc_myon adalah DESAIN, bukan bug). Karena itu suffix
+     * mentah TIDAK PERNAH tampil sebagai identitas di layar —
+     * pakai label netral ini bila kursi perlu disebut, dan nama
+     * tampil live (detectedName) sebagai identitas. Slot tak
+     * dikenal → id mentahnya (jangan "Slot ?" — pemanggil butuh
+     * jejak untuk debug).
+     *
+     * Catatan: [com.masdien.musehub.ui.relay.RoomDisplay] punya
+     * label "Slot N" sendiri yang relatif terhadap urutan anggota
+     * room (bukan registry) — keduanya sengaja beda ranah.
+     */
+    fun slotLabel(slotId: String): String {
+        val idx = slots.indexOfFirst { it.id == slotId }
+        return if (idx >= 0) "Slot ${idx + 1}" else slotId
+    }
+
+    /**
      * Cari slot untuk sebuah id akun. Menerima id slot langsung
      * (`"acc_dhy"`), id pendek (`"dhy"` → `"acc_dhy"`), atau nama
      * default (`"Dhy"`). Return null bila tidak ada yang cocok.

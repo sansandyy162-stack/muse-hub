@@ -15,8 +15,8 @@ import com.masdien.musehub.model.Account
  * Bangun daftar akun untuk UI dari store nyata (bukan DemoData).
  *
  * Sumber per akun:
- * - Daftar + nama: [AccountStore] (prioritas nama: manual > terdeteksi
- *   dari sesi > tersimpan > "Mendeteksi…").
+ * - Daftar + nama: [AccountStore] (prioritas nama R4: terdeteksi
+ *   dari sesi > manual/nickname > tersimpan > "Mendeteksi…").
  * - Token: [DashboardStore.getToken] — `remainingPct = -1` berarti
  *   belum pernah terbaca (audit §2.7): dipetakan ke `freeTokenPercent
  *   = -1`, dan kartu menampilkan "belum terbaca" (bukan angka palsu).
@@ -35,6 +35,18 @@ fun loadDashboardAccounts(context: Context, onlyOpenSessions: Boolean = false): 
     val openSessions = if (onlyOpenSessions) DashboardStore.getOpenSessions(context) else null
     return store.accounts().map { entry ->
         val info = DashboardStore.getAccountInfo(context, entry.slotId)
+        // R4 (B.4): sesi kedaluwarsa → nama terdeteksi + avatar
+        // dari sesi lama adalah identitas BASI: bersihkan sekali di
+        // sini (pembersihan malas; hook live yang berwenang adalah
+        // MuseAccountBridge.onSessionStatus — di luar file R4).
+        // Setelah dibersihkan, displayName jatuh ke nickname /
+        // "Mendeteksi…" dan avatar kembali ke huruf awal — identitas
+        // basi tidak lagi tampil sebagai identitas akun. Dipanggil
+        // tiap load selama expired, tapi setDetectedName("") no-op
+        // bila sudah kosong dan hapus avatar best-effort.
+        if (info.sessionExpired) {
+            store.clearStaleIdentity(context, entry.slotId)
+        }
         val token = DashboardStore.getToken(context, entry.slotId)
         val stats = DashboardStore.getStats(context, entry.slotId)
         val slotIndex = AccountRegistry.slots
@@ -47,7 +59,11 @@ fun loadDashboardAccounts(context: Context, onlyOpenSessions: Boolean = false): 
         }
         Account(
             id = entry.slotId,
-            displayName = store.displayName(entry.slotId, info.detectedName.ifBlank { null }),
+            displayName = store.displayName(
+                entry.slotId,
+                info.detectedName.ifBlank { null },
+                sessionExpired = info.sessionExpired,
+            ),
             email = store.getEmail(entry.slotId),
             // -1 = belum terbaca; kartu menanganinya secara eksplisit.
             freeTokenPercent = token.remainingPct,
@@ -85,12 +101,16 @@ private val ACCENT_COLORS = longArrayOf(
 
 /**
  * Daftar akun RINGAN sinkron untuk render pertama tab bar (v1.0.4).
- * Hanya baca [AccountStore] (SharedPreferences, parse string murah) —
- * TIDAK menyentuh file JSON DashboardStore / decode bitmap, jadi aman
- * dipanggil di thread UI. Nama dari nama tersimpan/manual (tanpa nama
- * terdeteksi dari sesi), warna aksen dari indeks slot, avatar huruf
- * awal (bitmap null). Daftar lengkap (token, unread, bitmap avatar)
- * menyusul lewat [loadDashboardAccounts] dan mengganti state ini.
+ * Hanya baca [AccountStore] (SharedPreferences, parse string murah) +
+ * satu file JSON kecil [DashboardStore.getAccountInfo] per slot untuk
+ * nama terdeteksi — TIDAK menyentuh token / decode bitmap, jadi aman
+ * dipanggil di thread UI. R4: nama di sini memakai SATU helper yang
+ * sama dengan [loadDashboardAccounts] (nama terdeteksi dari sesi
+ * menang) — sebelumnya fungsi ringan ini memakai nama tersimpan saja,
+ * sehingga tab bar sempat menampilkan nickname/label lama sementara
+ * kartu dashboard menampilkan nama sesi.
+ * Daftar lengkap (token, unread, bitmap avatar) menyusul lewat
+ * [loadDashboardAccounts] dan mengganti state ini.
  */
 fun loadLightAccounts(context: Context, onlyOpenSessions: Boolean = false): List<Account> {
     val store = AccountStore(context)
@@ -98,9 +118,18 @@ fun loadLightAccounts(context: Context, onlyOpenSessions: Boolean = false): List
     return store.accounts().map { entry ->
         val slotIndex = AccountRegistry.slots
             .indexOfFirst { it.id == entry.slotId }.coerceAtLeast(0)
+        val info = try {
+            DashboardStore.getAccountInfo(context, entry.slotId)
+        } catch (e: Exception) {
+            null
+        }
         Account(
             id = entry.slotId,
-            displayName = store.displayName(entry.slotId),
+            displayName = store.displayName(
+                entry.slotId,
+                detectedName = info?.detectedName?.ifBlank { null },
+                sessionExpired = info?.sessionExpired ?: false,
+            ),
             email = store.getEmail(entry.slotId),
             // -1 / null = belum terbaca; tab bar tidak menampilkan token.
             freeTokenPercent = -1,
