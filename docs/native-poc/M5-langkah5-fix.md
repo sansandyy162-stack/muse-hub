@@ -138,7 +138,26 @@ ulangan lease, bukan default):
 ## Bukti
 
 - CI GitHub Actions (workflow `build-apk.yml`, langkah
-  `testDebugUnitTest`): run **MENYUSUL** — `testDebugUnitTest`
-  (153 test: 139 M1–M4 + 14 baru) + `assembleRelease`.
-  Commit **MENYUSUL** (main).
-- APK v1.0.8: **MENYUSUL** (ukuran + SHA-256 + rilis GitHub).
+  `testDebugUnitTest`): run **47537086834 HIJAU** —
+  `testDebugUnitTest` (153/153 test: 139 M1–M4 + 14 baru) +
+  `assembleRelease`. Commit `4fe947a` (main).
+- APK v1.0.8: 49.048.680 byte, SHA-256
+  `db7dd0b3dad0f903cb07806e74098a4649497753b55bc8471fd5c29bedd5e8d6`,
+  rilis GitHub
+  [v1.0.8](https://github.com/sansandyy162-stack/muse-hub/releases/tag/v1.0.8)
+  (aset `app-release.apk`); salinan lokal
+  `~/workspace/muse-hub-releases/MuseHub-v1.0.8.apk` (SHA sama,
+  terverifikasi dari aset rilis yang diunduh ulang).
+
+### Riwayat CI (jujur)
+
+- Run 47536206849 (commit `3e5cfbb`): **MERAH** —
+  `compileDebugUnitTestKotlin`: import `assertNotNull` tertinggal
+  di `MuseNoiseStep5FixTest.kt`. Perbaikan (commit `c272292`).
+- Run 47536483926 (commit `c272292`): **MERAH** — 153 test jalan,
+  1 gagal: `planConnectAttempts_leaseHost_retriesSameLeaseFirst`
+  (ekspektasi test salah — gateway tidak valid memang di-resolve
+  ke URL default oleh `NoiseWsUrl`, jadi `isDefaultHost` = true).
+  Perbaikan ekspektasi (commit `4fe947a`).
+- Run 47537086834 (commit `4fe947a`): **HIJAU** — 153/153 test +
+  `assembleRelease`.
