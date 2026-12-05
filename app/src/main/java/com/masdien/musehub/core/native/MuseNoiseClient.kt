@@ -39,6 +39,8 @@ class MuseNoiseClient(
 
         /** Jeda tunggu ack subscribe di jalur resume (ldjx7: 2 detik). */
         const val SUBSCRIBE_ACK_TIMEOUT_MS = 2_000L
+
+        private val CONFIDENTIAL_BYTES = "confidential".toByteArray(Charsets.UTF_8)
     }
 
     /**
@@ -266,9 +268,5 @@ class MuseNoiseClient(
             return true
         }
         return false
-    }
-
-    companion object {
-        private val CONFIDENTIAL_BYTES = "confidential".toByteArray(Charsets.UTF_8)
     }
 }

@@ -114,7 +114,8 @@ class MuseReplyStreamer(
                 break // koneksi putus / dekripsi fatal → ke penanganan akhir
             } catch (e: NoiseException) {
                 break
-            } ?: run {
+            }
+            if (event == null) {
                 // Timeout baca: lanjut loop (settle/probe dicek di atas).
                 // Pengaman putaran tanpa henti bila jam tidak bergerak.
                 if (clock.nowMillis() == beforeRead) {

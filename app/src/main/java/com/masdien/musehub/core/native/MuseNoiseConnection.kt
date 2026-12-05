@@ -201,7 +201,7 @@ class OkHttpNoiseSocket internal constructor() : NoiseSocket {
 
     override fun sendBinary(bytes: ByteArray) {
         val ws = webSocket ?: throw IOException("WebSocket Noise belum terbuka")
-        if (!ws.send(ByteString.of(bytes))) {
+        if (!ws.send(ByteString.of(*bytes))) {
             throw IOException("WebSocket Noise gagal mengirim frame")
         }
     }
@@ -394,12 +394,21 @@ open class MuseNoiseConnection(
                 throw IOException("Noise gagal mendekripsi frame", e)
             }
             val chunk = decodeNoiseChunk(plain)
-                ?: run { skippedDecodeCount++; continue }
+            if (chunk == null) {
+                skippedDecodeCount++
+                continue
+            }
             val whole = assembler.feed(chunk) ?: continue
             val frameBytes = decodeServiceRequest(whole)?.frameBytes
-                ?: run { skippedDecodeCount++; continue }
+            if (frameBytes == null) {
+                skippedDecodeCount++
+                continue
+            }
             val frame = decodeServiceFrame(frameBytes)
-                ?: run { skippedDecodeCount++; continue }
+            if (frame == null) {
+                skippedDecodeCount++
+                continue
+            }
             frame.response?.let {
                 return StreamEvent.Response(frame.streamId, it.status, it.body, it.endBody)
             }
