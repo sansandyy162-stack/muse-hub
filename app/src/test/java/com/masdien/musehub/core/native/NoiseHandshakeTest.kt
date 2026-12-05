@@ -128,7 +128,11 @@ class NoiseHandshakeTest {
         val t4 = respRecv.decrypt(hex("250b01074cdfe0df2ecf8ccbf1737b15a2ddb5b52fd9a396604e9c793cee3b3bb9"))
         assertArrayEquals(utf8("Jean-Baptiste Say"), t4)
         val t5 = initRecv.decrypt(hex("449d4d433b3cdc3d02bf6fc881774b9df54366ebcffb9689bb13f14709822cd7ef42bcdb4d"))
-        assertArrayEquals(utf8("Eugen Böhm von Bawerk"), t5)
+        // Payload cacophony "Eugen Böhm von Bawerk" memakai ö LATIN-1
+        // (1 byte 0xF6, total 21 byte) — BUKAN UTF-8 (0xC3 0xB6, 22 byte).
+        // utf8("...") di sini salah: pakai byte mentah dari vectors-xx.json.
+        val boehm = hex("457567656e2042f6686d20766f6e2042617765726b")
+        assertArrayEquals(boehm, t5)
 
         // Enkripsi ulang dari sisi pengirim harus menghasilkan byte yang sama.
         assertArrayEquals(
@@ -141,7 +145,7 @@ class NoiseHandshakeTest {
         )
         assertArrayEquals(
             hex("449d4d433b3cdc3d02bf6fc881774b9df54366ebcffb9689bb13f14709822cd7ef42bcdb4d"),
-            respSend.encryptWithNonce(1, utf8("Eugen Böhm von Bawerk")),
+            respSend.encryptWithNonce(1, boehm),
         )
     }
 
