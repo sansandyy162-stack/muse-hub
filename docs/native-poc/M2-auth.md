@@ -135,9 +135,16 @@ Yang diuji (27 test — gabung dengan 8 test M1 = 35 test total):
   Android hanya stub di `android.jar` — di unit test JVM,
   `JSONObject` melempar, bukan mem-parse. Bukan bug logika
   (4 test yang tidak menyentuh `JSONObject` lolos).
-  Perbaikan (commit PENDING): `testImplementation("org.json:json:20240303")`
+  Perbaikan (commit `95347d7`): `testImplementation("org.json:json:20240303")`
   — org.json asli HANYA di classpath test; di APK tetap dipakai
   org.json framework Android.
+- Run 47522696230 (commit `95347d7`): **MERAH** — 27 test M2,
+  **26 lolos, 1 gagal**: `fetchGatewayCreds_notaryFallbackFailure_isIgnored`
+  (`ComparisonFailure: expected dummy-auth-token but was tok-1`).
+  Akar masalah: bug TEST, bukan kode — test memakai token stub
+  `tok-1` tapi `assertOutcomeOk` default mengharapkan
+  `dummy-auth-token`. Perbaikan (commit PENDING): teruskan
+  `authToken = "tok-1"` ke assert.
 
 ## Yang BUTUH tes live di HP (untuk M4)
 

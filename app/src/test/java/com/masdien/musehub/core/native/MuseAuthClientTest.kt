@@ -261,7 +261,7 @@ class MuseAuthClientTest {
         stubGatewaySuccess(fake, tokenBody = """{"token":"tok-1"}""")
         fake.fail(NOTARY)
         val client = MuseAuthClient(fake)
-        val creds = assertOutcomeOk(client.fetchGatewayCreds(COOKIE))
+        val creds = assertOutcomeOk(client.fetchGatewayCreds(COOKIE), authToken = "tok-1")
         assertNull(creds.notaryToken)
     }
 
