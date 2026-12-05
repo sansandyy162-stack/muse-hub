@@ -1,0 +1,733 @@
+package com.masdien.musehub.ui.relay
+
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.offset
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.ArrowBack
+import androidx.compose.material.icons.filled.Check
+import androidx.compose.material.icons.filled.Info
+import androidx.compose.material.icons.filled.Notifications
+import androidx.compose.material.icons.filled.Send
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.OutlinedTextFieldDefaults
+import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.unit.dp
+import com.masdien.musehub.core.relay.RelayRoom
+import com.masdien.musehub.core.relay.RelayRoomManager
+import com.masdien.musehub.core.relay.RelayService
+import com.masdien.musehub.ui.theme.MuseHubColors
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+
+/**
+ * Layar chat room relay (R3 — v1.0.9), sesuai referensi desain user
+ * (docs/ROOM-UI-REFERENCE.md):
+ *
+ * - Header DINAMIS: panah kembali, avatar grup tumpuk (jumlah =
+ *   anggota room), judul = nama room buatan user, subjudul "N Akun
+ *   Aktif" mengikuti anggota, kanan ikon info + lonceng.
+ * - Daftar pesan: kartu per akun (avatar + nama tebal + isi + jam),
+ *   border gradien ungu-biru; bubble admin rata kanan gradien
+ *   ungu-biru + centang + jam; entri [Sistem] teks kecil di tengah.
+ * - Bar bawah: tombol [+] (menu aksi room), kolom input abu gelap
+ *   placeholder "Ketik pesan antar agen...", tombol kirim lingkaran
+ *   gradien ungu-biru.
+ * - Tema: skema aplikasi (dark neon default / light proper) — warna
+ *   permukaan + teks ikut MaterialTheme, BUKAN hardcode gelap.
+ *
+ * Perilaku round (R2):
+ * - Kirim → [RelayService.startRound] (maxTurns = 10). Satu round
+ *   dalam satu waktu (global): bila round lain berjalan, tombol
+ *   kirim diblokir + dijelaskan room mana yang sedang berjalan.
+ * - Saat round berjalan: spanduk status + tombol Berhenti (stop
+ *   berlaku di batas giliran berikutnya — giliran yang sedang
+ *   streaming diselesaikan dulu).
+ * - Bila status room RUNNING tapi service relay TIDAK berjalan
+ *   (sistem membunuh service di tengah round — tidak ada pemulihan
+ *   otomatis), spanduk jujur + tombol "Reset status round" yang
+ *   mengembalikan status ke IDLE (dicatat sebagai entri sistem).
+ * - Transkrip dibaca ulang dari [RoomStore] tiap 2 detik, jadi
+ *   balasan + entri [Sistem] muncul begitu giliran selesai.
+ */
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun RoomChatScreen(
+    roomId: String,
+    onBack: () -> Unit,
+    onOpenNotifications: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    val manager = remember { RelayRoomManager.forContext(context) }
+
+    var room by remember { mutableStateOf<RelayRoom.Room?>(null) }
+    var names by remember { mutableStateOf(mapOf<String, String>()) }
+    var otherRunningRoom by remember { mutableStateOf<String?>(null) }
+    var serviceRunning by remember { mutableStateOf(true) }
+    var message by remember { mutableStateOf("") }
+    var notice by remember { mutableStateOf<String?>(null) }
+    var showPlusMenu by remember { mutableStateOf(false) }
+    var showDetail by remember { mutableStateOf(false) }
+    var roomMissing by remember { mutableStateOf(false) }
+
+    suspend fun refresh() {
+        val fresh = withContext(Dispatchers.IO) {
+            val r = manager.getRoom(roomId)
+            val others = if (r != null) {
+                manager.listRooms()
+                    .firstOrNull { it.id != roomId && it.roundStatus == RelayRoom.RoundStatus.RUNNING }
+                    ?.name
+            } else {
+                null
+            }
+            val svc = isRelayServiceRunning(context)
+            Triple(r, others, svc)
+        }
+        room = fresh.first
+        otherRunningRoom = fresh.second
+        serviceRunning = fresh.third
+        if (fresh.first == null) roomMissing = true
+        if (fresh.first != null) {
+            names = withContext(Dispatchers.IO) { manager.detectedNamesFor(fresh.first!!) }
+                .mapValues { (_, detected) -> RelayRoom.Display.displayName(detected) }
+        }
+    }
+
+    // Poll store tiap 2 detik — transkrip ditulis R2 tiap giliran selesai.
+    LaunchedEffect(roomId) {
+        while (true) {
+            refresh()
+            delay(2_000)
+        }
+    }
+
+    val currentRoom = room
+    val sendState = if (currentRoom != null) {
+        RoomDisplay.sendState(currentRoom, otherRunningRoom, message)
+    } else {
+        RoomDisplay.SendState.EmptyMessage
+    }
+    val stale = currentRoom != null &&
+        RoomDisplay.isStaleRunning(currentRoom, serviceRunning)
+    val running = currentRoom?.roundStatus == RelayRoom.RoundStatus.RUNNING
+
+    val listState = rememberLazyListState()
+    val transcriptSize = currentRoom?.transcript?.size ?: 0
+    LaunchedEffect(transcriptSize) {
+        if (transcriptSize > 0) listState.scrollToItem(transcriptSize - 1)
+    }
+
+    Scaffold(
+        modifier = modifier,
+        topBar = {
+            if (currentRoom != null) {
+                RoomHeader(
+                    room = currentRoom!!,
+                    names = names,
+                    onBack = onBack,
+                    onInfo = { showDetail = true },
+                    onBell = onOpenNotifications,
+                )
+            }
+        },
+        bottomBar = {
+            if (currentRoom != null) {
+                Column {
+                    // Spanduk status round (berjalan / basi / terblokir).
+                    if (running && !stale) {
+                        StatusBanner(
+                            text = "Round berjalan — giliran yang sedang streaming " +
+                                "diselesaikan dulu, lalu round berhenti.",
+                            actionLabel = "Berhenti",
+                            onAction = {
+                                RelayService.stopRound(context, roomId)
+                                notice = "Round akan berhenti di batas giliran berikutnya."
+                            },
+                        )
+                    }
+                    if (stale) {
+                        StatusBanner(
+                            text = "Status round tertinggal di RUNNING, tapi service relay " +
+                                "tidak berjalan — round terpotong (mungkin sistem " +
+                                "menutupnya) dan tidak bisa dilanjutkan.",
+                            actionLabel = "Reset status round",
+                            isWarning = true,
+                            onAction = {
+                                scope.launch {
+                                    withContext(Dispatchers.IO) {
+                                        manager.setRoundStatus(
+                                            roomId, RelayRoom.RoundStatus.IDLE,
+                                        )
+                                        manager.appendMessage(
+                                            roomId, RelayRoom.SENDER_ADMIN,
+                                            "[Sistem] Status round di-reset manual — " +
+                                                "service relay tidak berjalan saat dicek, " +
+                                                "jadi round yang terpotong tidak bisa " +
+                                                "dilanjutkan. Mulai round baru bila perlu.",
+                                        )
+                                    }
+                                    refresh()
+                                }
+                            },
+                        )
+                    }
+                    if (sendState is RoomDisplay.SendState.OtherRoundRunning) {
+                        StatusBanner(
+                            text = RoomDisplay.blockedExplanation(sendState) ?: "",
+                            actionLabel = null,
+                            onAction = null,
+                        )
+                    }
+                    if (notice != null) {
+                        Text(
+                            text = notice!!,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp),
+                        )
+                    }
+                    InputBar(
+                        message = message,
+                        onMessageChange = { message = it; notice = null },
+                        sendEnabled = sendState == RoomDisplay.SendState.Ready,
+                        onSend = {
+                            val text = message.trim()
+                            if (text.isEmpty()) return@InputBar
+                            RelayService.startRound(context, roomId, text)
+                            message = ""
+                            notice = "Round dimulai — balasan tiap anggota muncul di sini."
+                            scope.launch { refresh() }
+                        },
+                        onPlusClick = { showPlusMenu = true },
+                    )
+                    DropdownMenu(
+                        expanded = showPlusMenu,
+                        onDismissRequest = { showPlusMenu = false },
+                    ) {
+                        DropdownMenuItem(
+                            text = { Text("Lihat anggota") },
+                            onClick = { showPlusMenu = false; showDetail = true },
+                        )
+                        DropdownMenuItem(
+                            text = { Text("Hentikan round") },
+                            enabled = running && !stale,
+                            onClick = {
+                                showPlusMenu = false
+                                RelayService.stopRound(context, roomId)
+                                notice = "Round akan berhenti di batas giliran berikutnya."
+                            },
+                        )
+                        if (stale) {
+                            DropdownMenuItem(
+                                text = { Text("Reset status round") },
+                                onClick = {
+                                    showPlusMenu = false
+                                    scope.launch {
+                                        withContext(Dispatchers.IO) {
+                                            manager.setRoundStatus(
+                                                roomId, RelayRoom.RoundStatus.IDLE,
+                                            )
+                                            manager.appendMessage(
+                                                roomId, RelayRoom.SENDER_ADMIN,
+                                                "[Sistem] Status round di-reset manual — " +
+                                                    "service relay tidak berjalan saat dicek.",
+                                            )
+                                        }
+                                        refresh()
+                                    }
+                                },
+                            )
+                        }
+                    }
+                }
+            }
+        },
+    ) { padding ->
+        when {
+            roomMissing -> Column(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .padding(padding)
+                    .padding(horizontal = 32.dp),
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.Center,
+            ) {
+                Text(
+                    text = "Room tidak ditemukan",
+                    style = MaterialTheme.typography.titleLarge,
+                    fontWeight = FontWeight.Bold,
+                    textAlign = TextAlign.Center,
+                )
+                Spacer(modifier = Modifier.height(8.dp))
+                Text(
+                    text = "Room ini mungkin sudah dihapus.",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    textAlign = TextAlign.Center,
+                )
+            }
+            currentRoom == null -> Column(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .padding(padding),
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.Center,
+            ) { androidx.compose.material3.CircularProgressIndicator() }
+            else -> {
+                val items = RoomDisplay.mapTranscript(currentRoom!!, names)
+                LazyColumn(
+                    state = listState,
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .padding(padding)
+                        .padding(horizontal = 16.dp, vertical = 12.dp),
+                    verticalArrangement = Arrangement.spacedBy(12.dp),
+                ) {
+                    // Transkrip hanya bertambah (append) — indeks stabil.
+                    items(items.size) { index ->
+                        when (val item = items[index]) {
+                            is RoomDisplay.RoomMessageItem.MemberMessage ->
+                                MemberCard(item)
+                            is RoomDisplay.RoomMessageItem.AdminMessage ->
+                                AdminBubble(item)
+                            is RoomDisplay.RoomMessageItem.SystemMessage ->
+                                SystemNote(item)
+                        }
+                    }
+                }
+            }
+        }
+
+        if (showDetail && currentRoom != null) {
+            RoomDetailDialog(room = currentRoom!!, names = names) { showDetail = false }
+        }
+    }
+}
+
+/** Gradien ungu → biru (referensi desain room). */
+private val relayGradient: Brush
+    get() = Brush.linearGradient(
+        listOf(MuseHubColors.NeonPurple, MuseHubColors.NeonBlue),
+    )
+
+@Composable
+private fun RoomHeader(
+    room: RelayRoom.Room,
+    names: Map<String, String>,
+    onBack: () -> Unit,
+    onInfo: () -> Unit,
+    onBell: () -> Unit,
+) {
+    Surface(color = MaterialTheme.colorScheme.surface) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 8.dp, vertical = 8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            IconButton(onClick = onBack) {
+                Icon(Icons.Filled.ArrowBack, contentDescription = "Kembali")
+            }
+            StackedAvatars(room = room, names = names)
+            Spacer(modifier = Modifier.width(10.dp))
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = room.name,
+                    style = MaterialTheme.typography.titleMedium,
+                    fontWeight = FontWeight.Bold,
+                    maxLines = 1,
+                )
+                Text(
+                    text = room.activeLabel +
+                        if (room.roundStatus == RelayRoom.RoundStatus.RUNNING) " • Round berjalan" else "",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.secondary,
+                )
+            }
+            IconButton(onClick = onInfo) {
+                Icon(Icons.Filled.Info, contentDescription = "Detail room")
+            }
+            IconButton(onClick = onBell) {
+                Icon(Icons.Filled.Notifications, contentDescription = "Notifikasi")
+            }
+        }
+    }
+}
+
+/** Avatar grup tumpuk — jumlahnya mengikuti anggota room. */
+@Composable
+private fun StackedAvatars(room: RelayRoom.Room, names: Map<String, String>) {
+    val shown = room.members.take(5)
+    val extra = room.members.size - shown.size
+    val avatarSize = 32.dp
+    val step = 20.dp
+    val totalWidth = avatarSize + step * (shown.size - 1).coerceAtLeast(0) +
+        if (extra > 0) step else 0.dp
+    Box(
+        modifier = Modifier
+            .width(totalWidth)
+            .height(avatarSize),
+    ) {
+        shown.forEachIndexed { index, member ->
+            val displayName = names[member.slotId]
+                ?: RelayRoom.Display.DETECTING_LABEL
+            Box(
+                modifier = Modifier
+                    .offset(x = step * index)
+                    .size(avatarSize)
+                    .clip(CircleShape)
+                    .background(Color(RoomDisplay.avatarAccentArgb(member.slotId)))
+                    .border(2.dp, MaterialTheme.colorScheme.surface, CircleShape),
+                contentAlignment = Alignment.Center,
+            ) {
+                Text(
+                    text = RelayRoom.Display.avatarInitial(displayName),
+                    style = MaterialTheme.typography.labelLarge,
+                    fontWeight = FontWeight.Bold,
+                    color = Color.White,
+                )
+            }
+        }
+        if (extra > 0) {
+            Box(
+                modifier = Modifier
+                    .offset(x = step * shown.size)
+                    .size(avatarSize)
+                    .clip(CircleShape)
+                    .background(MaterialTheme.colorScheme.surfaceVariant)
+                    .border(2.dp, MaterialTheme.colorScheme.surface, CircleShape),
+                contentAlignment = Alignment.Center,
+            ) {
+                Text(
+                    text = "+$extra",
+                    style = MaterialTheme.typography.labelSmall,
+                    fontWeight = FontWeight.Bold,
+                )
+            }
+        }
+    }
+}
+
+/** Kartu satu giliran relay — border gradien ungu-biru (referensi). */
+@Composable
+private fun MemberCard(item: RoomDisplay.RoomMessageItem.MemberMessage) {
+    Box(
+        modifier = Modifier
+            .fillMaxWidth()
+            .background(relayGradient, RoundedCornerShape(16.dp))
+            .padding(1.5.dp),
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .background(MaterialTheme.colorScheme.surface, RoundedCornerShape(14.5.dp))
+                .padding(12.dp),
+        ) {
+            Box(
+                modifier = Modifier
+                    .size(40.dp)
+                    .clip(CircleShape)
+                    .background(Color(RoomDisplay.avatarAccentArgb(item.slotId))),
+                contentAlignment = Alignment.Center,
+            ) {
+                Text(
+                    text = item.initial,
+                    style = MaterialTheme.typography.titleMedium,
+                    fontWeight = FontWeight.Bold,
+                    color = Color.White,
+                )
+            }
+            Spacer(modifier = Modifier.width(10.dp))
+            Column(modifier = Modifier.weight(1f)) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text(
+                        text = item.displayName,
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.Bold,
+                        modifier = Modifier.weight(1f, fill = false),
+                    )
+                    if (item.round != null) {
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text(
+                            text = "Ronde ${item.round}",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                }
+                if (item.role.isNotBlank()) {
+                    Text(
+                        text = item.role,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.secondary,
+                    )
+                }
+                Spacer(modifier = Modifier.height(4.dp))
+                Text(
+                    text = item.text,
+                    style = MaterialTheme.typography.bodyMedium,
+                )
+                Text(
+                    text = item.clock,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(top = 6.dp),
+                    textAlign = TextAlign.End,
+                )
+            }
+        }
+    }
+}
+
+/** Bubble admin/user — rata kanan, gradien ungu-biru + centang + jam. */
+@Composable
+private fun AdminBubble(item: RoomDisplay.RoomMessageItem.AdminMessage) {
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.End,
+    ) {
+        Box(
+            modifier = Modifier
+                .fillMaxWidth(0.85f)
+                .background(relayGradient, RoundedCornerShape(16.dp))
+                .padding(horizontal = 14.dp, vertical = 10.dp),
+        ) {
+            Column {
+                Text(
+                    text = item.text,
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = Color.White,
+                )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.End,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Icon(
+                        Icons.Filled.Check,
+                        contentDescription = null,
+                        tint = Color.White,
+                        modifier = Modifier.size(14.dp),
+                    )
+                    Spacer(modifier = Modifier.width(4.dp))
+                    Text(
+                        text = item.clock,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = Color.White.copy(alpha = 0.85f),
+                    )
+                }
+            }
+        }
+    }
+}
+
+/** Catatan sistem — teks kecil di tengah. */
+@Composable
+private fun SystemNote(item: RoomDisplay.RoomMessageItem.SystemMessage) {
+    Text(
+        text = item.text,
+        style = MaterialTheme.typography.bodySmall,
+        color = MaterialTheme.colorScheme.onSurfaceVariant,
+        textAlign = TextAlign.Center,
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 24.dp),
+    )
+}
+
+@Composable
+private fun StatusBanner(
+    text: String,
+    actionLabel: String?,
+    onAction: (() -> Unit)?,
+    isWarning: Boolean = false,
+) {
+    Surface(
+        color = if (isWarning) {
+            MuseHubColors.Warning.copy(alpha = 0.15f)
+        } else {
+            MaterialTheme.colorScheme.surfaceVariant
+        },
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 16.dp, vertical = 8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text(
+                text = text,
+                style = MaterialTheme.typography.bodySmall,
+                modifier = Modifier.weight(1f),
+            )
+            if (actionLabel != null && onAction != null) {
+                Spacer(modifier = Modifier.width(8.dp))
+                Button(onClick = onAction) { Text(actionLabel) }
+            }
+        }
+    }
+}
+
+/** Bar input bawah — [+] + kolom abu gelap + tombol kirim gradien. */
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun InputBar(
+    message: String,
+    onMessageChange: (String) -> Unit,
+    sendEnabled: Boolean,
+    onSend: () -> Unit,
+    onPlusClick: () -> Unit,
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 12.dp, vertical = 10.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        // [+] — menu aksi room (lihat anggota / hentikan round /
+        // reset status). BUKAN lampiran file (belum diputus).
+        IconButton(
+            onClick = onPlusClick,
+            modifier = Modifier
+                .size(44.dp)
+                .border(1.5.dp, relayGradient, CircleShape),
+        ) {
+            Icon(Icons.Filled.Add, contentDescription = "Aksi room")
+        }
+        Spacer(modifier = Modifier.width(8.dp))
+        OutlinedTextField(
+            value = message,
+            onValueChange = onMessageChange,
+            placeholder = { Text("Ketik pesan antar agen...") },
+            singleLine = false,
+            maxLines = 4,
+            shape = RoundedCornerShape(22.dp),
+            colors = OutlinedTextFieldDefaults.colors(
+                focusedContainerColor = MaterialTheme.colorScheme.surfaceVariant,
+                unfocusedContainerColor = MaterialTheme.colorScheme.surfaceVariant,
+                focusedBorderColor = Color.Transparent,
+                unfocusedBorderColor = Color.Transparent,
+            ),
+            modifier = Modifier.weight(1f),
+        )
+        Spacer(modifier = Modifier.width(8.dp))
+        IconButton(
+            onClick = onSend,
+            enabled = sendEnabled,
+            modifier = Modifier
+                .size(44.dp)
+                .background(
+                    if (sendEnabled) relayGradient
+                    else Brush.linearGradient(
+                        listOf(
+                            MaterialTheme.colorScheme.surfaceVariant,
+                            MaterialTheme.colorScheme.surfaceVariant,
+                        ),
+                    ),
+                    CircleShape,
+                ),
+        ) {
+            Icon(
+                Icons.Filled.Send,
+                contentDescription = "Kirim",
+                tint = if (sendEnabled) Color.White
+                else MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
+    }
+}
+
+/** Detail room — daftar anggota + peran (nama tampil live). */
+@Composable
+private fun RoomDetailDialog(
+    room: RelayRoom.Room,
+    names: Map<String, String>,
+    onDismiss: () -> Unit,
+) {
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text(room.name) },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                Text(
+                    text = room.activeLabel,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.secondary,
+                )
+                room.members.forEach { member ->
+                    Column {
+                        Text(
+                            text = names[member.slotId]
+                                ?: RelayRoom.Display.DETECTING_LABEL,
+                            style = MaterialTheme.typography.titleSmall,
+                            fontWeight = FontWeight.Bold,
+                        )
+                        Text(
+                            text = (if (member.role.isNotBlank()) member.role + " — " else "") +
+                                member.slotId,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                }
+                Text(
+                    text = "1 room = 1 chat per akun; semua giliran lanjut di chat " +
+                        "yang sama. Pesan pertama tiap room adalah brief room.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = onDismiss) { Text("Tutup") }
+        },
+    )
+}

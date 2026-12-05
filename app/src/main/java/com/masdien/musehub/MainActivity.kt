@@ -17,6 +17,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Dashboard
 import androidx.compose.material.icons.filled.DarkMode
 import androidx.compose.material.icons.filled.Folder
+import androidx.compose.material.icons.filled.Groups
 import androidx.compose.material.icons.filled.LightMode
 import androidx.compose.material.icons.filled.Memory
 import androidx.compose.material.icons.filled.Science
@@ -42,13 +43,16 @@ import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
+import androidx.navigation.NavType
 import androidx.navigation.compose.NavHost
 import androidx.navigation.compose.composable
 import androidx.navigation.compose.rememberNavController
+import androidx.navigation.navArgument
 import com.masdien.musehub.core.AccountStore
 import com.masdien.musehub.core.AutoSleep
 import com.masdien.musehub.core.RealFileRepository
 import com.masdien.musehub.core.ServerActionTokenProvider
+import com.masdien.musehub.core.relay.RelayRoomManager
 import com.masdien.musehub.core.store.DashboardStore
 import com.masdien.musehub.model.Account
 import com.masdien.musehub.ui.chat.ChatActivity
@@ -59,6 +63,9 @@ import com.masdien.musehub.ui.files.FileDownloadScreen
 import com.masdien.musehub.ui.monitor.MonitorScreen
 import com.masdien.musehub.ui.navigation.Routes
 import com.masdien.musehub.ui.notifications.NotificationCenterScreen
+import com.masdien.musehub.ui.relay.CreateRoomScreen
+import com.masdien.musehub.ui.relay.RoomChatScreen
+import com.masdien.musehub.ui.relay.RoomListScreen
 import com.masdien.musehub.ui.theme.MuseHubTheme
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -223,6 +230,15 @@ fun MuseHubRoot() {
                             navController.navigate(Routes.NATIVE_POC)
                         },
                     )
+                    NavigationDrawerItem(
+                        label = { Text("Ruang Relay") },
+                        selected = false,
+                        icon = { Icon(Icons.Filled.Groups, contentDescription = null) },
+                        onClick = {
+                            scope.launch { drawerState.close() }
+                            navController.navigate(Routes.ROOMS)
+                        },
+                    )
                     // v1.0.6: pilihan auto-tidur sesi nganggur.
                     Text(
                         text = "Auto-tidur sesi",
@@ -334,7 +350,61 @@ fun MuseHubRoot() {
                         },
                     )
                 }
+                composable(Routes.ROOMS) {
+                    RoomListScreen(
+                        rooms = rememberRooms(),
+                        onOpenRoom = { roomId ->
+                            navController.navigate(Routes.roomChat(roomId))
+                        },
+                        onCreateRoom = { navController.navigate(Routes.ROOM_CREATE) },
+                        onBack = { navController.popBackStack() },
+                    )
+                }
+                composable(Routes.ROOM_CREATE) {
+                    CreateRoomScreen(
+                        onRoomCreated = { roomId ->
+                            navController.navigate(Routes.roomChat(roomId)) {
+                                popUpTo(Routes.ROOMS) { inclusive = false }
+                            }
+                        },
+                        onBack = { navController.popBackStack() },
+                    )
+                }
+                composable(
+                    Routes.ROOM_CHAT,
+                    arguments = listOf(navArgument("roomId") { type = NavType.StringType }),
+                ) { backStackEntry ->
+                    val roomId = backStackEntry.arguments?.getString("roomId").orEmpty()
+                    RoomChatScreen(
+                        roomId = roomId,
+                        onBack = { navController.popBackStack() },
+                        onOpenNotifications = {
+                            navController.navigate(Routes.NOTIFICATIONS)
+                        },
+                    )
+                }
             }
         }
     }
+}
+
+/**
+ * Daftar room relay untuk [RoomListScreen] (R3).
+ *
+ * Dibaca dari [RelayRoomManager] di thread IO tiap kali layar daftar
+ * dibuka (composable dibuat ulang tiap navigasi ke ROOMS, jadi daftar
+ * selalu segar saat kembali dari layar buat room / chat room).
+ */
+@Composable
+private fun rememberRooms(): List<com.masdien.musehub.core.relay.RelayRoom.Room> {
+    val context = LocalContext.current
+    var rooms by remember {
+        mutableStateOf(emptyList<com.masdien.musehub.core.relay.RelayRoom.Room>())
+    }
+    LaunchedEffect(Unit) {
+        rooms = withContext(Dispatchers.IO) {
+            RelayRoomManager.forContext(context).listRooms()
+        }
+    }
+    return rooms
 }
