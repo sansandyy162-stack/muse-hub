@@ -8,6 +8,9 @@ object Routes {
     /** Pusat notifikasi (v1.0.5) — dibuka dari lonceng di dashboard. */
     const val NOTIFICATIONS = "notifications"
 
+    /** Monitor RAM & CPU (v1.0.6) — dibuka dari drawer dashboard. */
+    const val MONITOR = "monitor"
+
     // Chat BUKAN rute NavHost: tiap akun dibuka sebagai ChatActivity
     // terpisah di proses :acc_* (lihat ChatActivity.intentFor).
 }

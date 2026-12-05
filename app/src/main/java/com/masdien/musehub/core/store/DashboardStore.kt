@@ -2,10 +2,15 @@ package com.masdien.musehub.core.store
 
 import android.content.Context
 import android.content.Intent
+import android.os.SystemClock
 import androidx.core.content.ContextCompat
 import com.masdien.musehub.core.SessionProbe
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.RandomAccessFile
+import java.nio.channels.FileChannel
+import java.nio.channels.FileLock
+import java.nio.channels.OverlappingFileLockException
 import java.time.LocalDate
 import java.time.format.DateTimeFormatter
 
@@ -365,6 +370,15 @@ object DashboardStore {
         context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
             .remove("token_$slotId")
             .commit()
+        // v1.0.6: hapus catatan last-active slot ini.
+        try {
+            val map = getLastActiveMap(context).toMutableMap()
+            if (map.remove(slotId) != null) {
+                val obj = JSONObject()
+                map.forEach { (k, v) -> obj.put(k, v) }
+                AtomicJsonStore.writeAtomic(lastActiveFile(context), obj.toString())
+            }
+        } catch (e: Exception) { /* abaikan */ }
         markSessionClosed(context, slotId)
     }
 
@@ -384,55 +398,186 @@ object DashboardStore {
     }
 
     /**
-     * Sesi yang sedang terbuka (activity akun hidup). Ditandai saat
-     * ChatActivity dibuat, dicabut saat onDestroy (tombol × di tab /
-     * keluar dari sesi). Disimpan di file JSON atomik (bukan
-     * SharedPreferences — cache prefs per proses tidak bisa diandalkan
-     * lintas proses, audit §6).
-     *
-     * Self-healing: hasil disaring dengan proses yang sedang warm
-     * ([SessionProbe.warmSlotIds]) — entri basi (proses dimatikan
-     * sistem tanpa onDestroy) hilang sendiri. Bila daftar proses warm
-     * tidak bisa dibaca (kosong karena error), set tersimpan dipakai
-     * apa adanya supaya tidak ada tab yang hilang mendadak.
+     * Baca set sesi terbuka MENTAH dari file — tanpa filter apa pun.
+     * Satu-satunya sumber kebenaran untuk daftar tab dan untuk semua
+     * jalur tulis (baca-modifikasi-tulis harus memakai ini, bukan
+     * [getOpenSessions] versi lama yang terfilter warm).
      */
-    fun getOpenSessions(context: Context): Set<String> {
-        val tracked = try {
-            val raw = AtomicJsonStore.read(openSessionsFile(context)) ?: return emptySet()
-            val arr = JSONArray(raw)
-            (0 until arr.length()).mapNotNull { arr.optString(it).takeIf { s -> s.isNotBlank() } }.toSet()
-        } catch (e: Exception) {
-            emptySet()
-        }
+    fun getOpenSessionsRaw(context: Context): Set<String> = try {
+        val raw = AtomicJsonStore.read(openSessionsFile(context)) ?: return emptySet()
+        val arr = JSONArray(raw)
+        (0 until arr.length()).mapNotNull { arr.optString(it).takeIf { s -> s.isNotBlank() } }.toSet()
+    } catch (e: Exception) {
+        emptySet()
+    }
+
+    /**
+     * Sesi yang sedang terbuka = sesi yang dibuka secara eksplisit dan
+     * belum ditutup (tombol × / auto-sleep / hapus akun). v1.0.6:
+     * TIDAK LAGI disaring proses warm — itulah bug tab hilang v1.0.5:
+     * proses :acc_* di background yang dimatikan Android karena
+     * tekanan memori (atau tidak masuk snapshot runningAppProcesses)
+     * ikut terfilter, padahal sesinya masih sah (activity di back
+     * stack, cookie utuh). Ketuk tab yang prosesnya sudah mati membuat
+     * ulang sesinya (startActivity REORDER_TO_FRONT → instance baru).
+     * Cek warm hanya untuk diagnostik / Monitor ([getWarmOpenSessions]).
+     */
+    fun getOpenSessions(context: Context): Set<String> = getOpenSessionsRaw(context)
+
+    /** Sesi terbuka yang prosesnya masih warm di RAM — diagnostik / Monitor saja. */
+    fun getWarmOpenSessions(context: Context): Set<String> {
+        val tracked = getOpenSessionsRaw(context)
         if (tracked.isEmpty()) return tracked
         val warm = try {
             SessionProbe.warmSlotIds(context)
         } catch (e: Exception) {
             emptyList()
         }
-        return if (warm.isEmpty()) tracked else tracked.intersect(warm.toSet())
+        return tracked.intersect(warm.toSet())
+    }
+
+    /**
+     * Kunci tulis lintas proses (best-effort): satu file lock di
+     * sebelah file store. Dua proses yang menandai buka/tutup hampir
+     * bersamaan tidak boleh saling menimpa (lost-update). Timeout
+     * singkat (maks ~150 ms) — fungsi ini kadang dipanggil di thread
+     * utama (onCreate/onDestroy activity akun); bila kunci tidak dapat
+     * diraih, tulis tetap jalan tanpa kunci (fallback) dan verifikasi
+     * baca-ulang di [updateOpenSessions] yang memutuskan perlu retry.
+     */
+    private fun <T> withStoreLock(context: Context, lockName: String, block: () -> T): T {
+        val lockFile = AtomicJsonStore.file(context, DIR, lockName)
+        var raf: RandomAccessFile? = null
+        var channel: FileChannel? = null
+        var lock: FileLock? = null
+        try {
+            raf = RandomAccessFile(lockFile, "rw")
+            channel = raf.channel
+            val deadline = SystemClock.uptimeMillis() + 150
+            while (lock == null && SystemClock.uptimeMillis() < deadline) {
+                lock = try {
+                    channel?.tryLock()
+                } catch (e: OverlappingFileLockException) {
+                    null
+                } catch (e: Exception) {
+                    null
+                }
+                if (lock == null) {
+                    try {
+                        Thread.sleep(10)
+                    } catch (e: InterruptedException) {
+                        break
+                    }
+                }
+            }
+            return block()
+        } catch (e: Exception) {
+            return block()
+        } finally {
+            try {
+                lock?.release()
+            } catch (e: Exception) { /* abaikan */ }
+            try {
+                channel?.close()
+            } catch (e: Exception) { /* abaikan */ }
+            try {
+                raf?.close()
+            } catch (e: Exception) { /* abaikan */ }
+        }
+    }
+
+    /**
+     * Tulis set sesi terbuka dengan kunci lintas proses + verifikasi
+     * baca-ulang (retry maks 3x). Bila proses lain menimpa di antara
+     * baca dan tulis, verifikasi gagal dan penulisan diulang dari baca
+     * segar — menutup celah lost-update. Return true bila set akhir
+     * sudah sesuai harapan (slot ada/tidak ada sesuai [open]).
+     */
+    private fun updateOpenSessions(context: Context, slotId: String, open: Boolean): Boolean {
+        repeat(3) {
+            val ok = withStoreLock(context, "open_sessions.lock") {
+                val cur = getOpenSessionsRaw(context)
+                val next = if (open) cur + slotId else cur - slotId
+                if (next == cur) return@withStoreLock true // Sudah sesuai, tanpa tulis.
+                writeOpenSessions(context, next)
+                // Verifikasi baca-ulang (di dalam kunci bila dapat).
+                val check = getOpenSessionsRaw(context)
+                (slotId in check) == open
+            }
+            if (ok) return true
+        }
+        return false
     }
 
     /** Tandai sesi terbuka; broadcast hanya bila set berubah. */
     fun markSessionOpen(context: Context, slotId: String) {
-        val cur = getOpenSessions(context)
-        if (cur.contains(slotId)) return
-        writeOpenSessions(context, cur + slotId)
-        broadcastSessionChanged(context)
+        if (getOpenSessionsRaw(context).contains(slotId)) return
+        if (updateOpenSessions(context, slotId, true)) broadcastSessionChanged(context)
     }
 
     /** Cabut tanda sesi terbuka; broadcast hanya bila set berubah. */
     fun markSessionClosed(context: Context, slotId: String) {
-        val cur = getOpenSessions(context)
-        if (!cur.contains(slotId)) return
-        writeOpenSessions(context, cur - slotId)
-        broadcastSessionChanged(context)
+        if (!getOpenSessionsRaw(context).contains(slotId)) return
+        if (updateOpenSessions(context, slotId, false)) broadcastSessionChanged(context)
     }
 
     private fun writeOpenSessions(context: Context, sessions: Set<String>) {
         val arr = JSONArray()
         sessions.sorted().forEach { arr.put(it) }
         AtomicJsonStore.writeAtomic(openSessionsFile(context), arr.toString())
+    }
+
+    // ------------------------------------------------------------------
+    // Auto-sleep sesi nganggur (v1.0.6)
+    // ------------------------------------------------------------------
+
+    private const val KEY_AUTO_SLEEP_MINUTES = "auto_sleep_minutes"
+
+    /** Ambang idle auto-sleep (menit). 0 = mati. Default 30 menit. */
+    fun getAutoSleepMinutes(context: Context): Int =
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            .getInt(KEY_AUTO_SLEEP_MINUTES, 30)
+
+    fun setAutoSleepMinutes(context: Context, minutes: Int) {
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
+            .putInt(KEY_AUTO_SLEEP_MINUTES, minutes.coerceIn(0, 24 * 60)).apply()
+    }
+
+    private fun lastActiveFile(context: Context) =
+        AtomicJsonStore.file(context, DIR, "last_active.json")
+
+    /**
+     * Catat kapan sesi ini terakhir aktif (foreground). Dipanggil di
+     * onResume/onPause ChatActivity. Tulis di dalam kunci lintas proses
+     * supaya dua proses yang mencatat bersamaan tidak saling menimpa.
+     */
+    fun recordLastActive(context: Context, slotId: String) {
+        try {
+            withStoreLock(context, "last_active.lock") {
+                val now = System.currentTimeMillis()
+                val map = getLastActiveMap(context).toMutableMap()
+                map[slotId] = now
+                val obj = JSONObject()
+                map.forEach { (k, v) -> obj.put(k, v) }
+                AtomicJsonStore.writeAtomic(lastActiveFile(context), obj.toString())
+            }
+        } catch (e: Exception) {
+            // Abaikan — auto-sleep best-effort, jangan ganggu aplikasi.
+        }
+    }
+
+    /** Epoch ms terakhir aktif; 0 = belum pernah tercatat (jangan tidurkan). */
+    fun getLastActive(context: Context, slotId: String): Long =
+        getLastActiveMap(context)[slotId] ?: 0L
+
+    fun getLastActiveMap(context: Context): Map<String, Long> = try {
+        val raw = AtomicJsonStore.read(lastActiveFile(context)) ?: return emptyMap()
+        val obj = JSONObject(raw)
+        val out = mutableMapOf<String, Long>()
+        obj.keys().forEach { k -> out[k] = obj.optLong(k, 0L) }
+        out
+    } catch (e: Exception) {
+        emptyMap()
     }
 
     private fun today(): String =

@@ -27,6 +27,7 @@ import com.masdien.musehub.BuildConfig
 import com.masdien.musehub.MainActivity
 import com.masdien.musehub.core.AccountRegistry
 import com.masdien.musehub.core.AccountStore
+import com.masdien.musehub.core.AutoSleep
 import com.masdien.musehub.core.BadgeHelper
 import com.masdien.musehub.core.DownloadBridge
 import com.masdien.musehub.core.DownloadJs
@@ -102,6 +103,9 @@ open class ChatActivity : ComponentActivity() {
 
     /** True bila sesi ini sudah ditandai terbuka di DashboardStore. */
     private var sessionMarkedOpen = false
+
+    /** Sapuan auto-sleep selagi sesi ini di foreground (v1.0.6). */
+    private var autoSleepScheduler: AutoSleep.Scheduler? = null
 
     // Bridge — dibuat sekali, inject diulang tiap halaman.
     private var tokenBridge: TokenBridge? = null
@@ -302,6 +306,13 @@ open class ChatActivity : ComponentActivity() {
         resumeStartedAtMs = System.currentTimeMillis()
         DashboardStore.markOpened(this, slotId)
         BadgeHelper.syncBadge(this)
+        // v1.0.6: auto-sleep — catat terakhir aktif + mulai sapuan
+        // berkala (sesi ini dikecualikan sebagai foreground).
+        DashboardStore.recordLastActive(this, slotId)
+        if (autoSleepScheduler == null) {
+            autoSleepScheduler = AutoSleep.Scheduler(applicationContext, foregroundSlotId = slotId)
+        }
+        autoSleepScheduler?.start()
     }
 
     override fun onPause() {
@@ -311,6 +322,10 @@ open class ChatActivity : ComponentActivity() {
             if (seconds > 0) DashboardStore.addSessionSeconds(this, slotId, seconds)
             resumeStartedAtMs = 0L
         }
+        // v1.0.6: catat terakhir aktif + hentikan sapuan (activity lain
+        // yang mengambil alih — scheduler-nya yang lanjut menyapu).
+        DashboardStore.recordLastActive(this, slotId)
+        autoSleepScheduler?.stop()
         // Flush cookie ke disk setiap kali sesi ditinggalkan, supaya
         // login tidak hilang kalau proses dimatikan Android.
         try { CookieManager.getInstance().flush() } catch (e: Exception) { /* abaikan */ }

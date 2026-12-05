@@ -18,6 +18,7 @@ import androidx.compose.material.icons.filled.Dashboard
 import androidx.compose.material.icons.filled.DarkMode
 import androidx.compose.material.icons.filled.Folder
 import androidx.compose.material.icons.filled.LightMode
+import androidx.compose.material.icons.filled.Memory
 import androidx.compose.material3.DrawerValue
 import androidx.compose.material3.Icon
 import androidx.compose.material3.ModalDrawerSheet
@@ -44,6 +45,7 @@ import androidx.navigation.compose.NavHost
 import androidx.navigation.compose.composable
 import androidx.navigation.compose.rememberNavController
 import com.masdien.musehub.core.AccountStore
+import com.masdien.musehub.core.AutoSleep
 import com.masdien.musehub.core.RealFileRepository
 import com.masdien.musehub.core.ServerActionTokenProvider
 import com.masdien.musehub.core.store.DashboardStore
@@ -52,6 +54,7 @@ import com.masdien.musehub.ui.chat.ChatActivity
 import com.masdien.musehub.ui.dashboard.DashboardScreen
 import com.masdien.musehub.ui.dashboard.loadDashboardAccounts
 import com.masdien.musehub.ui.files.FileDownloadScreen
+import com.masdien.musehub.ui.monitor.MonitorScreen
 import com.masdien.musehub.ui.navigation.Routes
 import com.masdien.musehub.ui.notifications.NotificationCenterScreen
 import com.masdien.musehub.ui.theme.MuseHubTheme
@@ -65,6 +68,9 @@ class MainActivity : ComponentActivity() {
     private val requestNotificationPermissionLauncher =
         registerForActivityResult(ActivityResultContracts.RequestPermission()) { /* abaikan */ }
 
+    /** Sapuan auto-sleep selagi dashboard di foreground (v1.0.6). */
+    private var autoSleepScheduler: AutoSleep.Scheduler? = null
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
@@ -77,6 +83,22 @@ class MainActivity : ComponentActivity() {
             }
         }
         setContent { MuseHubRoot() }
+    }
+
+    override fun onResume() {
+        super.onResume()
+        // v1.0.6: auto-sleep berjalan selagi dashboard di foreground;
+        // berhenti saat activity lain (chat) mengambil alih — scheduler
+        // ChatActivity yang lanjut menyapu dari sana.
+        if (autoSleepScheduler == null) {
+            autoSleepScheduler = AutoSleep.Scheduler(applicationContext, foregroundSlotId = null)
+        }
+        autoSleepScheduler?.start()
+    }
+
+    override fun onPause() {
+        autoSleepScheduler?.stop()
+        super.onPause()
     }
 }
 
@@ -109,6 +131,12 @@ fun MuseHubRoot() {
         )
     }
     var accounts by remember { mutableStateOf(emptyList<Account>()) }
+
+    // v1.0.6: ambang auto-sleep (menit; 0 = mati) — dibaca sekali saat
+    // komposisi, ditulis tiap pilihan di drawer.
+    var autoSleepMinutes by remember {
+        mutableStateOf(DashboardStore.getAutoSleepMinutes(context))
+    }
 
     fun reloadAccounts() {
         scope.launch {
@@ -175,6 +203,31 @@ fun MuseHubRoot() {
                             navController.navigate(Routes.FILES)
                         },
                     )
+                    NavigationDrawerItem(
+                        label = { Text("Monitor RAM & CPU") },
+                        selected = false,
+                        icon = { Icon(Icons.Filled.Memory, contentDescription = null) },
+                        onClick = {
+                            scope.launch { drawerState.close() }
+                            navController.navigate(Routes.MONITOR)
+                        },
+                    )
+                    // v1.0.6: pilihan auto-tidur sesi nganggur.
+                    Text(
+                        text = "Auto-tidur sesi",
+                        style = androidx.compose.material3.MaterialTheme.typography.labelLarge,
+                        modifier = Modifier.padding(start = 24.dp, top = 16.dp, bottom = 4.dp),
+                    )
+                    AutoSleep.OPTIONS_MINUTES.forEach { minutes ->
+                        NavigationDrawerItem(
+                            label = { Text(AutoSleep.label(minutes)) },
+                            selected = autoSleepMinutes == minutes,
+                            onClick = {
+                                DashboardStore.setAutoSleepMinutes(context, minutes)
+                                autoSleepMinutes = minutes
+                            },
+                        )
+                    }
                     NavigationDrawerItem(
                         label = { Text(if (darkTheme) "Mode Terang" else "Mode Gelap") },
                         selected = false,
@@ -251,6 +304,11 @@ fun MuseHubRoot() {
                     FileDownloadScreen(
                         repository = fileRepository,
                         activity = activity,
+                        onBack = { navController.popBackStack() },
+                    )
+                }
+                composable(Routes.MONITOR) {
+                    MonitorScreen(
                         onBack = { navController.popBackStack() },
                     )
                 }
