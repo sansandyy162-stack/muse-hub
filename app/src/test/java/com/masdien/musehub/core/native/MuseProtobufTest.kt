@@ -60,7 +60,7 @@ class MuseProtobufTest {
         val req = AppRequest(
             verb = "POST",
             path = "/chat/stream",
-            headers = buildAppRequestHeaders("POST", "{}"),
+            headers = buildAppRequestHeaders("POST", "{}".toByteArray(Charsets.UTF_8)),
             body = "{}".toByteArray(Charsets.UTF_8),
         )
         val decoded = decodeAppRequest(encodeAppRequest(req))!!
