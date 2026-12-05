@@ -87,49 +87,55 @@ fun ChatScreen(
 
     Box(modifier = modifier.fillMaxSize()) {
         Column(modifier = Modifier.fillMaxSize()) {
-            // Bar atas: kembali + judul akun aktif + refresh.
+            // Bar atas SATU baris (revisi v1.0.5, 5 Des 17:51): [Home]
+            // [daftar tab scrollable] [refresh]. Judul nama akun dihapus
+            // — sudah terwakili oleh tab aktif. Tombol Home + refresh
+            // fixed; LazyRow tab mengambil sisa lebar (weight) dan
+            // tetap bisa di-scroll, jadi tidak overflow di layar sempit.
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
                     .background(MaterialTheme.colorScheme.surface)
-                    .padding(horizontal = 4.dp, vertical = 4.dp),
+                    .padding(horizontal = 2.dp, vertical = 2.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 // v1.0.5: tombol kembali diganti tombol Home — selalu ke
                 // Dashboard aplikasi (intent eksplisit di ChatActivity),
                 // bukan sekadar finish(). System back tetap WebView.goBack
                 // lalu keluar (tidak diubah).
-                IconButton(onClick = onBackToDashboard) {
+                IconButton(
+                    onClick = onBackToDashboard,
+                    modifier = Modifier.size(40.dp),
+                ) {
                     Icon(Icons.Filled.Home, contentDescription = "Ke Dashboard")
                 }
-                Text(
-                    text = activeAccount?.displayName ?: "Muse",
-                    style = MaterialTheme.typography.titleMedium,
-                    fontWeight = FontWeight.Bold,
-                    // Warna eksplisit sadar-tema (bug v1.0.0): onSurface
-                    // skema = broken white #F5F5F0 (gelap) / hitam (terang).
-                    color = MaterialTheme.colorScheme.onSurface,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
+                // Header tab browser — satu tab per akun (compact).
+                BrowserTabBar(
+                    accounts = accounts,
+                    activeAccountId = activeId,
+                    onTabClick = { account ->
+                        // v1.0.4: klik tab HANYA memanggil onSelectAccount —
+                        // jangan sentuh activeId (lihat komentar di atas).
+                        onSelectAccount(account)
+                    },
+                    onTabClose = onTabClose,
                     modifier = Modifier.weight(1f),
                 )
-                IconButton(onClick = {
-                    activeAccount?.let { webViews[it.id]?.reload() }
-                }) {
+                IconButton(
+                    onClick = {
+                        activeAccount?.let { webViews[it.id]?.reload() }
+                    },
+                    modifier = Modifier.size(40.dp),
+                ) {
                     Icon(Icons.Filled.Refresh, contentDescription = "Muat ulang")
                 }
             }
-
-            // Header tab browser — satu tab per akun.
-            BrowserTabBar(
-                accounts = accounts,
-                activeAccountId = activeId,
-                onTabClick = { account ->
-                    // v1.0.4: klik tab HANYA memanggil onSelectAccount —
-                    // jangan sentuh activeId (lihat komentar di atas).
-                    onSelectAccount(account)
-                },
-                onTabClose = onTabClose,
+            // Garis pemisah bawah bar atas.
+            Spacer(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(1.dp)
+                    .background(MaterialTheme.colorScheme.outline)
             )
 
             // Area WebView — satu WebView per akun, di-swap di dalam
@@ -197,6 +203,13 @@ fun ChatScreen(
  * belum dibaca: bubble merah berisi angka (atau titik bila banyak).
  * Tiap tab punya tombol × (v1.0.5) untuk mengakhiri WebView/sesi akun
  * itu dan membebaskan RAM — ketuk × tidak ikut memilih tab.
+ *
+ * Revisi v1.0.5 (5 Des 17:51): tab COMPACT dan bar ini menyatu dengan
+ * bar atas [Home] [tab] [refresh] — jadi LazyRow ini TIDAK melukis
+ * background / garis pemisah sendiri (sudah dari bar induk), dan
+ * ukurannya dikecilkan (avatar, padding, badge, tombol ×) tapi tetap
+ * terbaca. Dipakai dengan Modifier.weight(1f) supaya mengambil sisa
+ * lebar dan bisa di-scroll tanpa overflow di layar sempit.
  */
 @Composable
 fun BrowserTabBar(
@@ -216,17 +229,15 @@ fun BrowserTabBar(
         if (isDark) MuseHubColors.TabActiveDark else MuseHubColors.TabActiveLight
     LazyRow(
         modifier = modifier
-            .fillMaxWidth()
-            .background(MaterialTheme.colorScheme.surfaceVariant)
-            .padding(horizontal = 8.dp, vertical = 6.dp),
+            .padding(horizontal = 2.dp, vertical = 2.dp),
     ) {
         items(accounts, key = { it.id }) { account ->
             val isActive = account.id == activeAccountId
             val accent = Color(account.accentColor)
             Row(
                 modifier = Modifier
-                    .padding(end = 8.dp)
-                    .clip(RoundedCornerShape(topStart = 12.dp, topEnd = 12.dp))
+                    .padding(end = 6.dp)
+                    .clip(RoundedCornerShape(topStart = 10.dp, topEnd = 10.dp))
                     .background(
                         if (isActive) activeTabBackground
                         else Color.Transparent
@@ -234,17 +245,17 @@ fun BrowserTabBar(
                     .border(
                         width = if (isActive) 1.dp else 0.dp,
                         color = if (isActive) MuseHubColors.NeonPurple else Color.Transparent,
-                        shape = RoundedCornerShape(topStart = 12.dp, topEnd = 12.dp),
+                        shape = RoundedCornerShape(topStart = 10.dp, topEnd = 10.dp),
                     )
                     .clickable { onTabClick(account) }
-                    .padding(horizontal = 10.dp, vertical = 8.dp),
+                    .padding(horizontal = 6.dp, vertical = 5.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 Box {
                     AccountAvatar(
                         initial = account.avatarInitial,
                         accentColor = accent,
-                        size = 28.dp,
+                        size = 22.dp,
                         bitmap = account.avatarBitmap,
                     )
                     if (account.unreadCount > 0) {
@@ -252,7 +263,7 @@ fun BrowserTabBar(
                             containerColor = MuseHubColors.Danger,
                             modifier = Modifier
                                 .align(Alignment.TopEnd)
-                                .size(14.dp),
+                                .size(12.dp),
                         ) {
                             Text(
                                 text = if (account.unreadCount > 9) "9+" else account.unreadCount.toString(),
@@ -264,7 +275,7 @@ fun BrowserTabBar(
                         }
                     }
                 }
-                Spacer(modifier = Modifier.width(8.dp))
+                Spacer(modifier = Modifier.width(6.dp))
                 Text(
                     text = account.displayName,
                     style = MaterialTheme.typography.labelMedium,
@@ -275,39 +286,32 @@ fun BrowserTabBar(
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                 )
-                Spacer(modifier = Modifier.width(4.dp))
+                Spacer(modifier = Modifier.width(2.dp))
                 // Titik merah kecil sebagai penanda tambahan bila ada unread.
                 if (account.unreadCount > 0) {
                     Box(
                         modifier = Modifier
-                            .size(8.dp)
+                            .size(6.dp)
                             .clip(CircleShape)
                             .background(MuseHubColors.Danger)
                     )
-                    Spacer(modifier = Modifier.width(4.dp))
+                    Spacer(modifier = Modifier.width(2.dp))
                 }
                 // Tombol × — akhiri sesi akun ini (v1.0.5). IconButton
                 // punya clickable sendiri, jadi ketuk di sini TIDAK
                 // memicu onTabClick pada Row di atas.
                 IconButton(
                     onClick = { onTabClose(account) },
-                    modifier = Modifier.size(20.dp),
+                    modifier = Modifier.size(18.dp),
                 ) {
                     Icon(
                         imageVector = Icons.Filled.Close,
                         contentDescription = "Tutup tab ${account.displayName}",
                         tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                        modifier = Modifier.size(14.dp),
+                        modifier = Modifier.size(12.dp),
                     )
                 }
             }
         }
     }
-    // Garis pemisah bawah tab bar.
-    Spacer(
-        modifier = Modifier
-            .fillMaxWidth()
-            .height(1.dp)
-            .background(MaterialTheme.colorScheme.outline)
-    )
 }
