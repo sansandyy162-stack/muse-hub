@@ -227,7 +227,8 @@ object RelayRoom {
         }
 
         companion object {
-            fun fromJson(obj: JSONObject): Room? = try {
+            fun fromJson(obj: JSONObject): Room? {
+                return try {
                 val id = obj.optString("id", "")
                 val name = obj.optString("name", "")
                 if (id.isBlank() || name.isBlank()) return null
@@ -268,6 +269,7 @@ object RelayRoom {
                 )
             } catch (e: Exception) {
                 null
+            }
             }
         }
     }
