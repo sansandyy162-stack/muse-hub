@@ -454,9 +454,14 @@ class NativeDiagnosticRunner(
         }
 
         // Langkah 4 + 5 — WS + handshake, lalu kirim "OK".
+        // Baseline lease langkah 2–3 (host + vmId) diteruskan supaya
+        // langkah 5 bisa membandingkan: apakah lease percobaan
+        // konek mengembalikan gatewayHost/vmId yang sama (M5).
+        val baselineCreds = (fetchOutcome as NativeOutcome.Ok).data
         return runSendSteps(
             slotId, accountName, steps, { step -> emit(step) },
             getCreds = { force -> authClient.fetchGatewayCreds(cookie, force) },
+            leaseBaseline = gatewayHostOf(baselineCreds.gatewayUrl) to baselineCreds.vmId,
         )
     }
 
@@ -520,6 +525,10 @@ class NativeDiagnosticRunner(
             { pendingResult, replyResult -> report(pendingResult, replyResult) },
             result, start, firstTextAtMs, duration,
             approvalStep = true,
+            // Jalur resume tidak membawa baseline lease langkah 2–3
+            // (kredensial diambil ulang di dalam klien) — perbandingan
+            // host/vmId antar percobaan tetap tampil dari jejak.
+            leaseBaseline = null,
         )
     }
 
@@ -533,6 +542,7 @@ class NativeDiagnosticRunner(
         steps: MutableList<DiagnosticStepResult>,
         emit: (DiagnosticStepResult) -> Unit,
         getCreds: (Boolean) -> NativeOutcome<MuseGatewayCreds>,
+        leaseBaseline: Pair<String?, String?>? = null,
     ): DiagnosticReport {
         fun report(pending: PendingApprovalInfo? = null, reply: String? = null) =
             DiagnosticReport(
@@ -554,6 +564,7 @@ class NativeDiagnosticRunner(
             { pendingResult, replyResult -> report(pendingResult, replyResult) },
             result, start, firstTextAtMs, duration,
             approvalStep = false,
+            leaseBaseline = leaseBaseline,
         )
     }
 
@@ -561,6 +572,15 @@ class NativeDiagnosticRunner(
      * Selesaikan langkah 4 + 5 (+6 bila resume) dari satu
      * [StreamReplyResult]: isi WS_HANDSHAKE, SEND_REPLY, dan
      * APPROVAL bila outcome NeedsApproval.
+     *
+     * M5: detail langkah 5 SELALU memuat firstTextDetail,
+     * finishNote, connectDurationMs, dan hitungan diagnostik
+     * (rawWsFrames, decrypt, frame per jenis, event per stream,
+     * subscribeAck, status Response pertama stream 2, baris
+     * subscribe, hasil probe /approvals) — di SEMUA outcome,
+     * bukan hanya saat Ok. Jejak percobaan konek (alasan gagal
+     * percobaan 1 + host/vmId lease tiap percobaan + perbandingan
+     * vs baseline langkah 2–3) tampil di langkah 4.
      */
     private fun finishSendSteps(
         emitStep: (DiagnosticStepResult) -> Unit,
@@ -570,14 +590,22 @@ class NativeDiagnosticRunner(
         firstTextAtMs: Long?,
         duration: Long,
         approvalStep: Boolean,
+        leaseBaseline: Pair<String?, String?>? = null,
     ): DiagnosticReport {
+        // Jejak percobaan konek (M5): tiap percobaan + perbandingan
+        // host/vmId lease vs baseline langkah 2–3 (bila diketahui).
+        val tracesDetail = attemptTracesDetail(result, leaseBaseline)
         if (result.attemptIndex < 0) {
             // Koneksi WS + handshake tidak pernah terbentuk.
             val status = outcomeStatus(result.outcome)
+            val detail = buildString {
+                append(outcomeMessage(result.outcome))
+                if (tracesDetail.isNotEmpty()) append(" · $tracesDetail")
+            }
             emitStep(
                 DiagnosticStepResult(
                     DiagnosticStepId.WS_HANDSHAKE, status, result.connectDurationMs,
-                    outcomeMessage(result.outcome),
+                    detail,
                 ),
             )
             emitStep(
@@ -588,13 +616,17 @@ class NativeDiagnosticRunner(
             )
             return buildReport(null, null)
         }
-        val wsDetail = "percobaan ${result.attemptIndex + 1} " +
+        val wsDetail = buildString {
+            append("percobaan ${result.attemptIndex + 1} ")
             if (result.usedDefaultUrl) {
-                "(URL default wss://hatch.metaaivm.com/v1/noise) · handshake Noise OK"
+                append("(URL default wss://hatch.metaaivm.com/v1/noise) · handshake Noise OK")
             } else {
-                "(gateway lease ${result.gatewayHost ?: "?"}) · " +
-                    "wss://${result.gatewayHost ?: "(host tidak dikenal)"}/v1/noise · handshake Noise OK"
+                append("(gateway lease ${result.gatewayHost ?: "?"}) · ")
+                append("wss://${result.gatewayHost ?: "(host tidak dikenal)"}/v1/noise · handshake Noise OK")
             }
+            append(" · konek ${DiagnosticRedaction.formatDuration(result.connectDurationMs)}")
+            if (tracesDetail.isNotEmpty()) append(" · $tracesDetail")
+        }
         emitStep(
             DiagnosticStepResult(
                 DiagnosticStepId.WS_HANDSHAKE, DiagnosticStepStatus.OK,
@@ -607,12 +639,19 @@ class NativeDiagnosticRunner(
         } ?: "tidak ada teks"
         val decodeDetail = "skippedDecodeCount=${result.skippedDecodeCount}"
         val finishDetail = result.finishNote ?: "—"
+        val connectDetail =
+            "konek ${DiagnosticRedaction.formatDuration(result.connectDurationMs)}"
+        val diagDetail = result.diagnostics?.summary() ?: "diagnostik stream tidak tersedia"
+        // Sufiks umum langkah 5 — tampil di SEMUA outcome (M5):
+        // teks pertama + finishNote + durasi konek + decode + hitungan stream.
+        val commonSuffix = "$firstTextDetail · finish: $finishDetail · $connectDetail · " +
+            "$decodeDetail · $diagDetail"
         when (val outcome = result.outcome) {
             is NativeOutcome.Ok -> {
                 emitStep(
                     DiagnosticStepResult(
                         DiagnosticStepId.SEND_REPLY, DiagnosticStepStatus.OK, streamDuration,
-                        "balasan diterima · $firstTextDetail · $finishDetail · $decodeDetail · " +
+                        "balasan diterima · $commonSuffix · " +
                             "“${DiagnosticRedaction.truncateReply(outcome.data, 300)}”",
                     ),
                 )
@@ -639,7 +678,7 @@ class NativeDiagnosticRunner(
                     DiagnosticStepResult(
                         DiagnosticStepId.SEND_REPLY, DiagnosticStepStatus.NEEDS_APPROVAL,
                         streamDuration,
-                        "Muse meminta izin di tengah balasan · $firstTextDetail · $decodeDetail · " +
+                        "Muse meminta izin di tengah balasan · $commonSuffix · " +
                             "teks sejauh ini: “${DiagnosticRedaction.truncateReply(outcome.partialText, 200)}”",
                     ),
                 )
@@ -656,7 +695,7 @@ class NativeDiagnosticRunner(
                 emitStep(
                     DiagnosticStepResult(
                         DiagnosticStepId.SEND_REPLY, DiagnosticStepStatus.NEEDS_AUTH,
-                        streamDuration, "${outcome.message} · $decodeDetail",
+                        streamDuration, "${outcome.message} · $commonSuffix",
                     ),
                 )
                 if (approvalStep) {
@@ -673,7 +712,7 @@ class NativeDiagnosticRunner(
                 emitStep(
                     DiagnosticStepResult(
                         DiagnosticStepId.SEND_REPLY, DiagnosticStepStatus.FALLBACK,
-                        streamDuration, "${outcome.message} · $decodeDetail",
+                        streamDuration, "${outcome.message} · $commonSuffix",
                     ),
                 )
                 if (approvalStep) {
@@ -686,6 +725,51 @@ class NativeDiagnosticRunner(
                 }
                 return buildReport(null, null)
             }
+        }
+    }
+
+    /**
+     * Jejak percobaan konek untuk detail langkah 4 (M5): satu baris
+     * per percobaan ("percobaan 1 · gateway lease gw1… · OK" /
+     * "percobaan 1 · gateway lease gw1… · gagal: IOException: …"),
+     * ditambah perbandingan host/vmId lease tiap percobaan vs
+     * baseline langkah 2–3 ("host sama/beda, vmId sama/beda").
+     * String kosong bila tidak ada jejak. Sudah diredaksi (host
+     * saja, tanpa URL/token).
+     */
+    private fun attemptTracesDetail(
+        result: StreamReplyResult,
+        leaseBaseline: Pair<String?, String?>?,
+    ): String {
+        if (result.attemptTraces.isEmpty()) return ""
+        val (baseHost, baseVmId) = leaseBaseline ?: (null to null)
+        return result.attemptTraces.joinToString(" → ") { trace ->
+            val compare = if (baseHost == null && baseVmId == null) {
+                ""
+            } else {
+                val hostCmp = when {
+                    trace.gatewayHost == null -> ""
+                    trace.gatewayHost == baseHost -> "host sama vs langkah 2–3"
+                    else -> "host BEDA vs langkah 2–3"
+                }
+                val vmCmp = when {
+                    trace.vmId == null -> ""
+                    trace.vmId == baseVmId -> "vmId sama"
+                    else -> "vmId BEDA"
+                }
+                listOf(hostCmp, vmCmp).filter { it.isNotEmpty() }
+                    .joinToString(", ").let { if (it.isEmpty()) "" else " ($it)" }
+            }
+            trace.describe() + compare
+        }
+    }
+
+    /** Host dari gatewayUrl lease — hanya host, tanpa path/query/token. */
+    private fun gatewayHostOf(gatewayUrl: String): String? {
+        return try {
+            java.net.URI(gatewayUrl).host?.takeIf { it.isNotBlank() }
+        } catch (e: Exception) {
+            null
         }
     }
 

@@ -9,6 +9,9 @@
     <uses-permission android:name="android.permission.READ_MEDIA_IMAGES" />
     <uses-permission android:name="android.permission.READ_MEDIA_VIDEO" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <!-- v1.0.8: instalasi APK dari menu File Download (Android 8+).
+         Tanpa ini, ACTION_VIEW .apk dari aplikasi ditolak sistem. -->
+    <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
     <!-- Download ke folder publik di Android 9 (API 28, minSdk aplikasi).
          Android 10+ tidak butuh izin ini (audit §5.3). -->
     <uses-permission android:name="android.permission.WRITE_EXTERNAL_STORAGE"

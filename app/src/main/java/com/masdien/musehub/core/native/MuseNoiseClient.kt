@@ -17,6 +17,47 @@ data class NoiseConnectResult(
     val usedDefaultUrl: Boolean,
     /** Host gateway dari lease (null bila percobaan default / tidak diketahui). */
     val gatewayHost: String?,
+    /** Jejak tiap percobaan konek (M5) — termasuk yang gagal. */
+    val attempts: List<NoiseAttemptTrace> = emptyList(),
+)
+
+/**
+ * Jejak SATU percobaan konek WS (M5, diagnostik langkah 5).
+ * Hanya host + vmId + kelas/pesan wrapper kegagalan — TIDAK PERNAH
+ * berisi URL lengkap, token, atau cookie. [failure] null bila
+ * percobaan ini yang berhasil (atau handshake yang gagal dicatat
+ * terpisah di [NoiseConnectDetailedResult]).
+ */
+data class NoiseAttemptTrace(
+    val attemptIndex: Int,
+    /** "lease" | "lease-retry" | "default". */
+    val kind: String,
+    /** Host gateway dari lease (host saja); null bila tidak diketahui. */
+    val gatewayHost: String?,
+    /** vmId dari lease (bukan secret — dipakai membandingkan lease antar percobaan). */
+    val vmId: String?,
+    val usedDefaultUrl: Boolean,
+    val timeoutMs: Long,
+    /** "KelasException: pesan wrapper (sudah diredaksi)" — null bila open() sukses. */
+    val failure: String? = null,
+) {
+    /** Satu baris tampil: "percobaan 1 · gateway lease gw1… · OK" / "… · gagal: IOException: …". */
+    fun describe(): String {
+        val label = when (kind) {
+            "lease-retry" -> "ulang gateway lease"
+            "default" -> "URL default"
+            else -> "gateway lease"
+        }
+        val host = gatewayHost ?: "?"
+        val result = failure?.let { "gagal: $it" } ?: "OK"
+        return "percobaan ${attemptIndex + 1} · $label $host · $result"
+    }
+}
+
+/** Hasil [MuseNoiseClient.connectNoiseDetailed] (M5): outcome + jejak percobaan. */
+data class NoiseConnectDetailedResult(
+    val outcome: NativeOutcome<NoiseConnectResult>,
+    val attempts: List<NoiseAttemptTrace>,
 )
 
 /**
@@ -39,6 +80,14 @@ data class StreamReplyResult(
      * klien, jam [MuseClock]). Null bila koneksi tidak terbentuk.
      */
     val connectDurationMs: Long? = null,
+    /** Jejak tiap percobaan konek (M5) — termasuk yang gagal. */
+    val attemptTraces: List<NoiseAttemptTrace> = emptyList(),
+    /**
+     * Hitungan diagnostik streaming (M5, lihat
+     * [NoiseStreamDiagnostics]) — dibaca dari koneksi SEBELUM
+     * ditutup. Null bila koneksi tidak pernah terbentuk.
+     */
+    val diagnostics: NoiseStreamDiagnostics? = null,
 )
 
 /**
@@ -47,8 +96,9 @@ data class StreamReplyResult(
  * ldjx7 (`protocol_muse.rs` ~baris 1422–1560, 2094–2160, 2162–2260).
  *
  * Alur `sendAndStreamReply`:
- * 1. Konek WS (2 percobaan) + handshake Noise XX (initiator,
- *    payload kosong) → [MuseNoiseConnection].
+ * 1. Konek WS (maks. 3 percobaan: lease, ulang lease, default)
+ *    + handshake Noise XX (initiator, payload kosong) →
+ *    [MuseNoiseConnection].
  * 2. stream_id 1, SERVICE_DAEMON, POST /chat/subscribe,
  *    body `{"delta_stream": true}`.
  * 3. stream_id baru, POST /chat/stream, body
@@ -76,6 +126,42 @@ class MuseNoiseClient(
         /** Jeda tunggu ack subscribe di jalur resume (ldjx7: 2 detik). */
         const val SUBSCRIBE_ACK_TIMEOUT_MS = 2_000L
 
+        /**
+         * Timeout konek WS untuk percobaan ulang gateway lease (M5):
+         * 2× [NoiseWsUrl.CONNECT_TIMEOUT_MS] — gateway yang sempat
+         * gagal mungkin hanya lambat, bukan mati.
+         */
+        const val LEASE_RETRY_TIMEOUT_MS = 24_000L
+
+        /**
+         * Apakah host gateway dari lease SAMA dengan host URL
+         * default ([NoiseWsUrl.DEFAULT_NOISE_WS]) — murni, tanpa I/O.
+         * Bila sama, percobaan ulang lease dilewati: percobaan
+         * default itu sendiri sudah menjadi ulangan ke host yang sama.
+         */
+        fun isDefaultHost(gatewayUrl: String): Boolean {
+            val resolvedHost = try {
+                java.net.URI(NoiseWsUrl.resolveNoiseWsUrl(gatewayUrl)).host?.lowercase()
+            } catch (e: Exception) {
+                null
+            } ?: return false
+            val defaultHost = try {
+                java.net.URI(NoiseWsUrl.DEFAULT_NOISE_WS).host?.lowercase()
+            } catch (e: Exception) {
+                null
+            } ?: return false
+            return resolvedHost == defaultHost
+        }
+
+        /**
+         * Rencana percobaan konek (M5) — murni, tanpa I/O:
+         * `[lease, lease-retry, default]`, atau `[lease, default]`
+         * bila host lease sama dengan host default.
+         */
+        fun planConnectAttempts(leaseIsDefaultHost: Boolean): List<String> =
+            if (leaseIsDefaultHost) listOf("lease", "default")
+            else listOf("lease", "lease-retry", "default")
+
         private val CONFIDENTIAL_BYTES = "confidential".toByteArray(Charsets.UTF_8)
     }
 
@@ -83,7 +169,7 @@ class MuseNoiseClient(
      * Kirim satu pesan teks dan terima balasannya.
      * [getCreds] dipanggil dengan `forceRefresh = false` di
      * percobaan ke-1 (kredensial cache) dan `true` di percobaan
-     * ke-2 (kredensial baru) — produksi meneruskan
+     * berikutnya (kredensial baru) — produksi meneruskan
      * `MuseAuthClient::fetchGatewayCreds`.
      * [onProgress] menerima teks balasan sejauh ini saat streaming
      * (throttle ≥8 karakter / 40 ms, ikut ldjx7).
@@ -108,20 +194,30 @@ class MuseNoiseClient(
         onProgress: ((String) -> Unit)? = null,
     ): StreamReplyResult {
         val connectStart = clock.nowMillis()
-        val connResult = when (val c = connectNoiseDetailed(getCreds)) {
+        val connect = connectNoiseDetailed(getCreds)
+        val connResult = when (val c = connect.outcome) {
             is NativeOutcome.Ok -> c.data
             is NativeOutcome.NeedsAuth ->
-                return StreamReplyResult(c, -1, false, null, 0, null)
+                return StreamReplyResult(c, -1, false, null, 0, null, attemptTraces = connect.attempts)
             is NativeOutcome.FallbackWebView ->
-                return StreamReplyResult(c, -1, false, null, 0, null)
+                return StreamReplyResult(c, -1, false, null, 0, null, attemptTraces = connect.attempts)
             is NativeOutcome.NeedsApproval ->
                 return StreamReplyResult(
                     NativeOutcome.FallbackWebView("Kredensial gateway tidak terduga"),
-                    -1, false, null, 0, null,
+                    -1, false, null, 0, null, attemptTraces = connect.attempts,
                 )
         }
         val connectDurationMs = clock.nowMillis() - connectStart
         val conn = connResult.connection
+        // Hitungan diagnostik (M5) dibaca SEBELUM koneksi ditutup
+        // (finally di bawah) — snapshot di tiap jalur return.
+        fun result(outcome: NativeOutcome<String>, finishNote: String?): StreamReplyResult =
+            StreamReplyResult(
+                outcome, connResult.attemptIndex, connResult.usedDefaultUrl,
+                connResult.gatewayHost, conn.skippedDecodeCount, finishNote,
+                connectDurationMs, attemptTraces = connect.attempts,
+                diagnostics = conn.snapshotDiagnostics(),
+            )
         try {
             try {
                 conn.sendRequest(
@@ -129,11 +225,8 @@ class MuseNoiseClient(
                     SUBSCRIBE_BODY.toByteArray(Charsets.UTF_8),
                 )
             } catch (e: Exception) {
-                return StreamReplyResult(
-                    NativeOutcome.FallbackWebView("chat.subscribe gagal dikirim"),
-                    connResult.attemptIndex, connResult.usedDefaultUrl,
-                    connResult.gatewayHost, conn.skippedDecodeCount, null,
-                    connectDurationMs,
+                return result(
+                    NativeOutcome.FallbackWebView("chat.subscribe gagal dikirim"), null,
                 )
             }
             val nodeId = UUID.randomUUID().toString()
@@ -145,19 +238,12 @@ class MuseNoiseClient(
                     chatBody.toByteArray(Charsets.UTF_8),
                 )
             } catch (e: Exception) {
-                return StreamReplyResult(
-                    NativeOutcome.FallbackWebView("chat.stream gagal dikirim"),
-                    connResult.attemptIndex, connResult.usedDefaultUrl,
-                    connResult.gatewayHost, conn.skippedDecodeCount, null,
-                    connectDurationMs,
+                return result(
+                    NativeOutcome.FallbackWebView("chat.stream gagal dikirim"), null,
                 )
             }
             val (outcome, finishNote) = streamReply(conn, onProgress)
-            return StreamReplyResult(
-                outcome, connResult.attemptIndex, connResult.usedDefaultUrl,
-                connResult.gatewayHost, conn.skippedDecodeCount, finishNote,
-                connectDurationMs,
-            )
+            return result(outcome, finishNote)
         } finally {
             conn.closeQuietly()
         }
@@ -187,9 +273,9 @@ class MuseNoiseClient(
 
     /**
      * Overload praktis: kredensial sudah di tangan (dipakai test +
-     * M4). Percobaan ke-2 memakai kredensial yang sama dengan
-     * URL default — untuk kredensial benar-benar baru, pakai
-     * overload [sendAndStreamReply] dengan supplier.
+     * M4). Percobaan ulang memakai kredensial yang sama — untuk
+     * kredensial benar-benar baru per percobaan, pakai overload
+     * [sendAndStreamReply] dengan supplier.
      */
     fun sendAndStreamReply(
         creds: MuseGatewayCreds,
@@ -238,20 +324,28 @@ class MuseNoiseClient(
             )
         }
         val connectStart = clock.nowMillis()
-        val connResult = when (val c = connectNoiseDetailed(getCreds)) {
+        val connect = connectNoiseDetailed(getCreds)
+        val connResult = when (val c = connect.outcome) {
             is NativeOutcome.Ok -> c.data
             is NativeOutcome.NeedsAuth ->
-                return StreamReplyResult(c, -1, false, null, 0, null)
+                return StreamReplyResult(c, -1, false, null, 0, null, attemptTraces = connect.attempts)
             is NativeOutcome.FallbackWebView ->
-                return StreamReplyResult(c, -1, false, null, 0, null)
+                return StreamReplyResult(c, -1, false, null, 0, null, attemptTraces = connect.attempts)
             is NativeOutcome.NeedsApproval ->
                 return StreamReplyResult(
                     NativeOutcome.FallbackWebView("Kredensial gateway tidak terduga"),
-                    -1, false, null, 0, null,
+                    -1, false, null, 0, null, attemptTraces = connect.attempts,
                 )
         }
         val connectDurationMs = clock.nowMillis() - connectStart
         val conn = connResult.connection
+        fun result(outcome: NativeOutcome<String>, finishNote: String?): StreamReplyResult =
+            StreamReplyResult(
+                outcome, connResult.attemptIndex, connResult.usedDefaultUrl,
+                connResult.gatewayHost, conn.skippedDecodeCount, finishNote,
+                connectDurationMs, attemptTraces = connect.attempts,
+                diagnostics = conn.snapshotDiagnostics(),
+            )
         try {
             try {
                 conn.sendRequest(
@@ -259,11 +353,8 @@ class MuseNoiseClient(
                     SUBSCRIBE_BODY.toByteArray(Charsets.UTF_8),
                 )
             } catch (e: Exception) {
-                return StreamReplyResult(
-                    NativeOutcome.FallbackWebView("chat.subscribe gagal dikirim"),
-                    connResult.attemptIndex, connResult.usedDefaultUrl,
-                    connResult.gatewayHost, conn.skippedDecodeCount, null,
-                    connectDurationMs,
+                return result(
+                    NativeOutcome.FallbackWebView("chat.subscribe gagal dikirim"), null,
                 )
             }
             conn.awaitSubscribeAck(SUBSCRIBE_ACK_TIMEOUT_MS)
@@ -272,31 +363,16 @@ class MuseNoiseClient(
             )) {
                 is NativeOutcome.Ok -> { /* lanjut streaming */ }
                 is NativeOutcome.NeedsAuth ->
-                    return StreamReplyResult(
-                        decided, connResult.attemptIndex, connResult.usedDefaultUrl,
-                        connResult.gatewayHost, conn.skippedDecodeCount, null,
-                        connectDurationMs,
-                    )
+                    return result(decided, null)
                 is NativeOutcome.FallbackWebView ->
-                    return StreamReplyResult(
-                        decided, connResult.attemptIndex, connResult.usedDefaultUrl,
-                        connResult.gatewayHost, conn.skippedDecodeCount, null,
-                        connectDurationMs,
-                    )
+                    return result(decided, null)
                 is NativeOutcome.NeedsApproval ->
-                    return StreamReplyResult(
-                        NativeOutcome.FallbackWebView("Keputusan approval tidak terduga"),
-                        connResult.attemptIndex, connResult.usedDefaultUrl,
-                        connResult.gatewayHost, conn.skippedDecodeCount, null,
-                        connectDurationMs,
+                    return result(
+                        NativeOutcome.FallbackWebView("Keputusan approval tidak terduga"), null,
                     )
             }
             val (outcome, finishNote) = streamReply(conn, onProgress, setOf(cleanId))
-            return StreamReplyResult(
-                outcome, connResult.attemptIndex, connResult.usedDefaultUrl,
-                connResult.gatewayHost, conn.skippedDecodeCount, finishNote,
-                connectDurationMs,
-            )
+            return result(outcome, finishNote)
         } finally {
             conn.closeQuietly()
         }
@@ -304,15 +380,22 @@ class MuseNoiseClient(
 
     /**
      * Konek WS + handshake Noise (port `connect_muse_noise()`).
-     * Dua percobaan WS: (1) gateway dari lease + kredensial cache,
-     * (2) URL default + kredensial baru. Gagal WS → coba lagi;
-     * gagal handshake / CVM → Fallback langsung (tidak dicoba lagi,
-     * ikut ldjx7). NeedsAuth dari kredensial langsung diteruskan.
+     * Percobaan WS (M5 — perbaikan langkah 5, hipotesis (a)):
+     * (1) gateway dari lease + kredensial cache,
+     * (2) gateway lease YANG SAMA sekali lagi + kredensial baru +
+     *     timeout lebih panjang (24 dtk),
+     * (3) URL default + kredensial baru.
+     * Percobaan (2) dilewati bila host lease SAMA dengan host
+     * default — mengulang URL yang sama tidak ada gunanya, dan
+     * percobaan default itu sendiri sudah menjadi ulangan dengan
+     * kredensial baru. Gagal WS → coba lagi; gagal handshake / CVM
+     * → Fallback langsung (tidak dicoba lagi, ikut ldjx7).
+     * NeedsAuth dari kredensial langsung diteruskan.
      */
     fun connectNoise(
         getCreds: (forceRefresh: Boolean) -> NativeOutcome<MuseGatewayCreds>,
     ): NativeOutcome<MuseNoiseConnection> {
-        return when (val r = connectNoiseDetailed(getCreds)) {
+        return when (val r = connectNoiseDetailed(getCreds).outcome) {
             is NativeOutcome.Ok -> NativeOutcome.Ok(r.data.connection)
             is NativeOutcome.NeedsAuth -> r
             is NativeOutcome.FallbackWebView -> r
@@ -324,30 +407,74 @@ class MuseNoiseClient(
     /**
      * Varian detailed (M4, diagnostik): sama seperti [connectNoise]
      * tapi mengembalikan [NoiseConnectResult] — percobaan mana yang
-     * berhasil (gateway lease vs URL default) + host gateway.
+     * berhasil (gateway lease vs URL default) + host gateway — plus
+     * jejak tiap percobaan ([NoiseConnectDetailedResult.attempts]),
+     * termasuk alasan gagal percobaan 1 (kelas exception + pesan
+     * wrapper saja, TANPA URL) dan gatewayHost/vmId lease pada
+     * TIAP percobaan.
      */
     fun connectNoiseDetailed(
         getCreds: (forceRefresh: Boolean) -> NativeOutcome<MuseGatewayCreds>,
-    ): NativeOutcome<NoiseConnectResult> {
+    ): NoiseConnectDetailedResult {
+        val traces = mutableListOf<NoiseAttemptTrace>()
         var lastError = "Koneksi WebSocket Noise gagal"
-        for (attempt in 0..1) {
-            val creds = when (val r = getCreds(attempt > 0)) {
+        // Rencana percobaan ditentukan setelah kredensial pertama
+        // dibaca (host lease baru diketahui di situ): lease →
+        // lease-retry → default, atau lease → default bila host
+        // lease sama dengan host default.
+        var nextKind = "lease"
+        var attemptIndex = 0
+        while (true) {
+            val isDefault = nextKind == "default"
+            val isRetry = nextKind == "lease-retry"
+            val creds = when (val r = getCreds(attemptIndex > 0)) {
                 is NativeOutcome.Ok -> r.data
-                is NativeOutcome.NeedsAuth -> return r
-                is NativeOutcome.FallbackWebView -> return r
+                is NativeOutcome.NeedsAuth ->
+                    return NoiseConnectDetailedResult(r, traces)
+                is NativeOutcome.FallbackWebView ->
+                    return NoiseConnectDetailedResult(r, traces)
                 is NativeOutcome.NeedsApproval ->
-                    return NativeOutcome.FallbackWebView("Kredensial gateway tidak terduga")
+                    return NoiseConnectDetailedResult(
+                        NativeOutcome.FallbackWebView("Kredensial gateway tidak terduga"),
+                        traces,
+                    )
             }
+            val leaseHost = gatewayHostOf(creds.gatewayUrl)
+            val timeoutMs = if (isRetry) LEASE_RETRY_TIMEOUT_MS else NoiseWsUrl.CONNECT_TIMEOUT_MS
             val requestId = UUID.randomUUID().toString()
             // URL mengandung auth_token — jangan pernah di-log.
             val wsUrl = NoiseWsUrl.buildNoiseWsUrl(
-                creds.gatewayUrl, creds, requestId, useDefault = attempt > 0,
+                creds.gatewayUrl, creds, requestId, useDefault = isDefault,
             )
             val socket = try {
-                socketFactory.open(wsUrl, NoiseWsUrl.CONNECT_TIMEOUT_MS)
+                socketFactory.open(wsUrl, timeoutMs)
             } catch (e: IOException) {
-                lastError = "Koneksi WebSocket Noise gagal (percobaan ${attempt + 1})"
-                continue
+                lastError = "Koneksi WebSocket Noise gagal (percobaan ${attemptIndex + 1})"
+                traces += NoiseAttemptTrace(
+                    attemptIndex = attemptIndex,
+                    kind = nextKind,
+                    gatewayHost = leaseHost,
+                    vmId = creds.vmId,
+                    usedDefaultUrl = isDefault,
+                    timeoutMs = timeoutMs,
+                    failure = "${e.javaClass.simpleName}: " +
+                        DiagnosticRedaction.sanitizeErrorMessage(e.message),
+                )
+                when (nextKind) {
+                    "lease" -> {
+                        nextKind = if (isDefaultHost(creds.gatewayUrl)) "default" else "lease-retry"
+                        attemptIndex++
+                        continue
+                    }
+                    "lease-retry" -> {
+                        nextKind = "default"
+                        attemptIndex++
+                        continue
+                    }
+                    else -> return NoiseConnectDetailedResult(
+                        NativeOutcome.FallbackWebView(lastError), traces,
+                    )
+                }
             }
             // Handshake — kegagalan di sini terminal (ikut ldjx7).
             // Soket ditutup bila handshake gagal (koneksi yang
@@ -374,12 +501,21 @@ class MuseNoiseClient(
                         else -> {
                             socket.sendBinary(hs.writeMessage(ByteArray(0)))
                             val (send, recv) = hs.split()
+                            traces += NoiseAttemptTrace(
+                                attemptIndex = attemptIndex,
+                                kind = nextKind,
+                                gatewayHost = leaseHost,
+                                vmId = creds.vmId,
+                                usedDefaultUrl = isDefault,
+                                timeoutMs = timeoutMs,
+                            )
                             NativeOutcome.Ok(
                                 NoiseConnectResult(
                                     connection = MuseNoiseConnection(socket, send, recv, clock),
-                                    attemptIndex = attempt,
-                                    usedDefaultUrl = attempt > 0,
-                                    gatewayHost = gatewayHostOf(creds.gatewayUrl),
+                                    attemptIndex = attemptIndex,
+                                    usedDefaultUrl = isDefault,
+                                    gatewayHost = leaseHost,
+                                    attempts = traces.toList(),
                                 ),
                             )
                         }
@@ -391,15 +527,33 @@ class MuseNoiseClient(
                 NativeOutcome.FallbackWebView("Handshake Noise gagal")
             }
             if (handshakeResult !is NativeOutcome.Ok) {
+                // M5: kegagalan handshake terminal tetap dicatat
+                // jejaknya (host + pesan saja, tanpa URL).
+                traces += NoiseAttemptTrace(
+                    attemptIndex = attemptIndex,
+                    kind = nextKind,
+                    gatewayHost = leaseHost,
+                    vmId = creds.vmId,
+                    usedDefaultUrl = isDefault,
+                    timeoutMs = timeoutMs,
+                    failure = "Handshake: ${outcomeMessage(handshakeResult)}",
+                )
                 try {
                     socket.close()
                 } catch (e: Exception) {
                     // Diabaikan — penutupan best-effort.
                 }
             }
-            return handshakeResult
+            return NoiseConnectDetailedResult(handshakeResult, traces)
         }
-        return NativeOutcome.FallbackWebView(lastError)
+    }
+
+    /** Pesan outcome (tanpa secret) untuk jejak kegagalan handshake. */
+    private fun outcomeMessage(outcome: NativeOutcome<*>): String = when (outcome) {
+        is NativeOutcome.Ok -> "OK"
+        is NativeOutcome.NeedsAuth -> outcome.message
+        is NativeOutcome.NeedsApproval -> "Muse meminta izin"
+        is NativeOutcome.FallbackWebView -> outcome.message
     }
 
     /**

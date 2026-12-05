@@ -9,6 +9,7 @@ import android.net.Uri
 import android.os.Build
 import android.os.Environment
 import android.provider.MediaStore
+import android.provider.Settings
 import android.webkit.MimeTypeMap
 import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
@@ -53,6 +54,27 @@ import kotlinx.coroutines.withTimeoutOrNull
  * mengembalikan false. File yang di-download aplikasi ini sendiri
  * selalu bisa dibuka (milik aplikasi).
  */
+/**
+ * Hasil `openFile` (v1.0.8) — Boolean tidak cukup: untuk .apk yang
+ * belum diizinkan "Install aplikasi tak dikenal", UI harus bisa
+ * menampilkan toast penjelasan (bukan toast gagal generik) setelah
+ * pengguna diarahkan ke Settings.
+ */
+sealed class OpenFileResult {
+    /** Intent ACTION_VIEW / Settings berhasil dibuka. */
+    object Opened : OpenFileResult()
+
+    /**
+     * File .apk + `canRequestPackageInstalls()` false: pengguna
+     * sudah diarahkan ke Settings "Install aplikasi tak dikenal"
+     * untuk paket ini — UI menampilkan toast penjelasan.
+     */
+    object NeedsInstallPermission : OpenFileResult()
+
+    /** File tidak ditemukan / tidak ada aplikasi penangan / gagal. */
+    object Failed : OpenFileResult()
+}
+
 interface FileRepository {
 
     /** Statistik 3 kategori (Foto / Video / File Lainnya). */
@@ -61,8 +83,16 @@ interface FileRepository {
     /** Daftar file, terbaru dulu; [category] null = semua kategori. */
     suspend fun listFiles(category: FileCategory? = null): List<DownloadedFile>
 
-    /** Buka file dengan aplikasi sistem (ACTION_VIEW + FileProvider). */
-    suspend fun openFile(fileId: String): Boolean
+    /**
+     * Buka file dengan aplikasi sistem (ACTION_VIEW + FileProvider).
+     * Khusus .apk (v1.0.8): bila `canRequestPackageInstalls()`
+     * false, pengguna diarahkan ke Settings
+     * `ACTION_MANAGE_UNKNOWN_APP_SOURCES` untuk paket ini dan
+     * hasilnya [OpenFileResult.NeedsInstallPermission]; bila true,
+     * ACTION_VIEW installer dengan MIME
+     * `application/vnd.android.package-archive`.
+     */
+    suspend fun openFile(fileId: String): OpenFileResult
 
     /** Bagikan file (ACTION_SEND + FileProvider). */
     suspend fun shareFile(fileId: String): Boolean
@@ -81,7 +111,8 @@ class DemoFileRepository : FileRepository {
         return if (category == null) all else all.filter { it.category == category }
     }
 
-    override suspend fun openFile(fileId: String): Boolean = false
+    override suspend fun openFile(fileId: String): OpenFileResult =
+        OpenFileResult.Failed
     override suspend fun shareFile(fileId: String): Boolean = false
     override suspend fun deleteFile(fileId: String): Boolean = false
 }
@@ -140,21 +171,48 @@ class RealFileRepository(context: Context) : FileRepository {
                 .map { it.toDownloadedFile() }
         }
 
-    override suspend fun openFile(fileId: String): Boolean =
+    override suspend fun openFile(fileId: String): OpenFileResult =
         withContext(Dispatchers.IO) {
-            val entry = findEntry(fileId) ?: return@withContext false
-            val uri = resolveUriForShare(entry) ?: return@withContext false
+            val entry = findEntry(fileId) ?: return@withContext OpenFileResult.Failed
+            val uri = resolveUriForShare(entry) ?: return@withContext OpenFileResult.Failed
+            val isApk = isApkFile(entry.name, entry.mimeType)
+            // .apk selalu pakai MIME installer eksplisit (bukan
+            // tebakan MediaStore) supaya PackageInstaller yang menangani.
+            val mime = if (isApk) {
+                APK_MIME_TYPE
+            } else {
+                entry.mimeType ?: mimeTypeFor(entry.name) ?: "*/*"
+            }
+            // v1.0.8: Android 8+ menolak instalasi APK dari aplikasi
+            // tanpa izin "Install aplikasi tak dikenal" — cek dulu;
+            // bila belum diizinkan, arahkan ke Settings untuk paket
+            // ini (bukan toast gagal generik).
+            if (isApk && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                if (!appContext.packageManager.canRequestPackageInstalls()) {
+                    val settingsIntent =
+                        Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES).apply {
+                            data = Uri.parse("package:${appContext.packageName}")
+                            if (appContext !is Activity) {
+                                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                            }
+                        }
+                    runCatching { appContext.startActivity(settingsIntent) }
+                    return@withContext OpenFileResult.NeedsInstallPermission
+                }
+            }
             val intent = Intent(Intent.ACTION_VIEW).apply {
-                setDataAndType(uri, entry.mimeType ?: mimeTypeFor(entry.name) ?: "*/*")
+                setDataAndType(uri, mime)
                 addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
                 if (appContext !is Activity) addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
             }
             try {
-                if (intent.resolveActivity(appContext.packageManager) == null) return@withContext false
+                if (intent.resolveActivity(appContext.packageManager) == null) {
+                    return@withContext OpenFileResult.Failed
+                }
                 appContext.startActivity(intent)
-                true
+                OpenFileResult.Opened
             } catch (e: Exception) {
-                false
+                OpenFileResult.Failed
             }
         }
 
@@ -328,6 +386,14 @@ class RealFileRepository(context: Context) : FileRepository {
     companion object {
         private val PHOTO_EXTS = setOf("jpg", "jpeg", "png", "webp", "gif", "heic")
         private val VIDEO_EXTS = setOf("mp4", "webm", "mkv", "mov")
+
+        /** MIME installer APK (v1.0.8). */
+        const val APK_MIME_TYPE = "application/vnd.android.package-archive"
+
+        /** Apakah entri ini file APK — dari ekstensi atau MIME (murni, tanpa I/O). */
+        fun isApkFile(name: String, mimeType: String?): Boolean =
+            name.substringAfterLast('.', "").lowercase(Locale.ROOT) == "apk" ||
+                mimeType == APK_MIME_TYPE
 
         fun categoryFor(name: String, mimeType: String?): FileCategory {
             return when (name.substringAfterLast('.', "").lowercase(Locale.ROOT)) {

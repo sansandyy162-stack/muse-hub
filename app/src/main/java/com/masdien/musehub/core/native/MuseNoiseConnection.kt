@@ -238,6 +238,10 @@ class SubLineBuffer {
     private val buf = StringBuilder()
     private val queued = ArrayDeque<String>()
 
+    /** Jumlah baris JSON subscribe yang pernah terbentuk (M5, diagnostik). */
+    var totalQueuedLines: Int = 0
+        private set
+
     fun push(bytes: ByteArray) {
         if (bytes.isEmpty()) return
         buf.append(String(bytes, Charsets.UTF_8))
@@ -247,12 +251,16 @@ class SubLineBuffer {
             val line = buf.substring(0, pos + 1)
             buf.delete(0, pos + 1)
             val trimmed = line.trim()
-            if (trimmed.isNotEmpty()) queued.addLast(trimmed)
+            if (trimmed.isNotEmpty()) {
+                queued.addLast(trimmed)
+                totalQueuedLines++
+            }
         }
         val tail = buf.toString().trim()
         if (tail.isNotEmpty() && tail.endsWith('}') && isJsonObject(tail)) {
             buf.clear()
             queued.addLast(tail)
+            totalQueuedLines++
         }
     }
 
@@ -293,6 +301,76 @@ interface NoiseReplyChannel {
 data class UnaryJsonResult(val status: Int, val bodyText: String)
 
 /**
+ * Satu hasil probe `GET /approvals` (M5, diagnostik langkah 5).
+ * Hanya klasifikasi + status HTTP — TIDAK PERNAH berisi isi body,
+ * alasan reset, atau secret. `outcome`: "2xx-pending",
+ * "2xx-tanpa-pending", "non-2xx", "timeout", "reset", "error".
+ */
+data class ApprovalProbeTrace(val outcome: String, val status: Int? = null)
+
+/**
+ * Hitungan diagnostik streaming (M5, langkah 5) — hitungan saja,
+ * tanpa isi pesan, tanpa secret/token/cookie/URL. Diambil lewat
+ * [MuseNoiseConnection.snapshotDiagnostics] SEBELUM koneksi ditutup.
+ *
+ * - [rawWsFrames]: pesan biner WS yang diterima SETELAH handshake
+ *   (satu chunk Noise = satu pesan WS; frame besar = beberapa chunk).
+ * - [decryptOk]/[decryptFail]: hasil dekripsi Noise tiap pesan itu.
+ * - Response/BodyChunk/Reset/gema: jenis frame ServiceFrame yang
+ *   berhasil di-decode (gema = frame tanpa ketiganya, mis. gema
+ *   AppRequest — dilewati, ikut ldjx7).
+ * - [eventsByStream]: event yang dikembalikan ke streamer per
+ *   stream id (1 = subscribe, 2 = chat, ≥3 = probe/unary).
+ * - [subscribeAckStatus]: status Response pertama stream 1 (null
+ *   bila tidak pernah tiba — ack subscribe tidak ditunggu di jalur
+ *   biasa, jadi null di sini adalah temuan, bukan error).
+ * - [streamFirstResponseStatus]/[streamFirstResponseStreamId]:
+ *   status + stream id Response pertama di luar stream 1 — INI
+ *   YANG HILANG di laporan live v1.0.7 (status Response stream 2
+ *   dibuang streamer). Null bila tidak ada Response non-subscribe.
+ * - [queuedLinesTotal]: baris JSON subscribe yang terbentuk.
+ * - [approvalProbes]: hasil tiap probe `GET /approvals` selama
+ *   streaming (sebelumnya kegagalan probe ditelan
+ *   `fetchPendingApproval` yang mengembalikan null).
+ */
+data class NoiseStreamDiagnostics(
+    val rawWsFrames: Int,
+    val decryptOk: Int,
+    val decryptFail: Int,
+    val responseFrames: Int,
+    val bodyChunkFrames: Int,
+    val resetFrames: Int,
+    val echoFrames: Int,
+    val eventsByStream: Map<Long, Int>,
+    val subscribeAckStatus: Long?,
+    val streamFirstResponseStatus: Long?,
+    val streamFirstResponseStreamId: Long?,
+    val queuedLinesTotal: Int,
+    val approvalProbes: List<ApprovalProbeTrace>,
+) {
+    /** Ringkasan satu baris untuk detail langkah 5 (sudah diredaksi). */
+    fun summary(): String {
+        val sub = eventsByStream[1L] ?: 0
+        val chat = eventsByStream[2L] ?: 0
+        val probe = eventsByStream.entries
+            .filter { it.key >= 3L }.sumOf { it.value }
+        val probes = if (approvalProbes.isEmpty()) {
+            "tidak ada probe"
+        } else {
+            approvalProbes.groupBy { it.outcome + (it.status?.let { s -> " $s" } ?: "") }
+                .entries.joinToString(", ") { (k, v) -> "$k ×${v.size}" }
+        }
+        return "rawWsFrames=$rawWsFrames · decrypt ok=$decryptOk/gagal=$decryptFail · " +
+            "frame: Response=$responseFrames BodyChunk=$bodyChunkFrames Reset=$resetFrames gema=$echoFrames · " +
+            "event: stream 1 (subscribe)=$sub, stream 2 (chat)=$chat, stream ≥3 (probe)=$probe · " +
+            "subscribeAck=${subscribeAckStatus?.toString() ?: "tidak tiba"} · " +
+            "status Response pertama stream ${streamFirstResponseStreamId?.toString() ?: "?"}=" +
+            (streamFirstResponseStatus?.toString() ?: "tidak tiba") +
+            " · baris subscribe=$queuedLinesTotal · probe /approvals: $probes"
+    }
+}
+
+/**
  * Koneksi Noise: kirim AppRequest (chunk + enkripsi) dan baca event.
  * Dibuat SETELAH handshake selesai ([MuseNoiseClient] yang
  * melakukan handshake); [sendTransport]/[recvTransport] berasal
@@ -330,6 +408,63 @@ open class MuseNoiseConnection(
      */
     var skippedDecodeCount: Int = 0
         private set
+
+    // ---- Hitungan diagnostik M5 (lihat [NoiseStreamDiagnostics]) ----
+    var rawWsFrames: Int = 0
+        private set
+    var decryptOk: Int = 0
+        private set
+    var decryptFail: Int = 0
+        private set
+    var responseFrames: Int = 0
+        private set
+    var bodyChunkFrames: Int = 0
+        private set
+    var resetFrames: Int = 0
+        private set
+    var echoFrames: Int = 0
+        private set
+    private val eventsByStreamCount = LinkedHashMap<Long, Int>()
+    var subscribeAckStatus: Long? = null
+        private set
+    var streamFirstResponseStatus: Long? = null
+        private set
+    var streamFirstResponseStreamId: Long? = null
+        private set
+    private val approvalProbeTraces = mutableListOf<ApprovalProbeTrace>()
+
+    /** Jumlah baris JSON subscribe yang pernah terbentuk. */
+    val queuedLinesTotal: Int get() = subLines.totalQueuedLines
+
+    /** Salinan hitungan diagnostik saat ini (hitung saja, tanpa isi). */
+    fun snapshotDiagnostics(): NoiseStreamDiagnostics = NoiseStreamDiagnostics(
+        rawWsFrames = rawWsFrames,
+        decryptOk = decryptOk,
+        decryptFail = decryptFail,
+        responseFrames = responseFrames,
+        bodyChunkFrames = bodyChunkFrames,
+        resetFrames = resetFrames,
+        echoFrames = echoFrames,
+        eventsByStream = eventsByStreamCount.toMap(),
+        subscribeAckStatus = subscribeAckStatus,
+        streamFirstResponseStatus = streamFirstResponseStatus,
+        streamFirstResponseStreamId = streamFirstResponseStreamId,
+        queuedLinesTotal = queuedLinesTotal,
+        approvalProbes = approvalProbeTraces.toList(),
+    )
+
+    /** Catat satu event yang dikembalikan ke streamer (M5). */
+    private fun recordEvent(streamId: Long, kind: String, status: Long? = null) {
+        eventsByStreamCount[streamId] = (eventsByStreamCount[streamId] ?: 0) + 1
+        if (kind == "response") {
+            if (streamId == SUBSCRIBE_STREAM_ID) {
+                if (subscribeAckStatus == null) subscribeAckStatus = status
+            } else if (streamFirstResponseStatus == null) {
+                streamFirstResponseStatus = status
+                streamFirstResponseStreamId = streamId
+            }
+        }
+    }
 
     fun allocStreamId(): Long {
         val id = nextStreamId
@@ -388,11 +523,14 @@ open class MuseNoiseConnection(
             val remaining = deadline - clock.nowMillis()
             if (remaining <= 0) return null
             val raw = socket.nextBinary(remaining) ?: return null
+            rawWsFrames++
             val plain = try {
                 recvTransport.decrypt(raw)
             } catch (e: NoiseException) {
+                decryptFail++
                 throw IOException("Noise gagal mendekripsi frame", e)
             }
+            decryptOk++
             val chunk = decodeNoiseChunk(plain)
             if (chunk == null) {
                 skippedDecodeCount++
@@ -410,16 +548,23 @@ open class MuseNoiseConnection(
                 continue
             }
             frame.response?.let {
+                responseFrames++
+                recordEvent(frame.streamId, "response", it.status)
                 return StreamEvent.Response(frame.streamId, it.status, it.body, it.endBody)
             }
             frame.bodyChunk?.let {
+                bodyChunkFrames++
+                recordEvent(frame.streamId, "bodyChunk")
                 return StreamEvent.BodyChunk(frame.streamId, it.data, it.endBody)
             }
             frame.reset?.let {
+                resetFrames++
+                recordEvent(frame.streamId, "reset")
                 return StreamEvent.Reset(frame.streamId, it.code, it.reason)
             }
             // Frame tanpa Response/BodyChunk/Reset (mis. gema
             // AppRequest) — lewati, lanjut baca.
+            echoFrames++
         }
     }
 
@@ -519,10 +664,27 @@ open class MuseNoiseConnection(
     override open fun fetchPendingApproval(ignoredIds: Set<String>): DirectApprovalRequest? {
         val result = try {
             unaryJson(SERVICE_SENTINEL, "GET", "/approvals", ByteArray(0), APPROVALS_TIMEOUT_MS)
+        } catch (e: IOException) {
+            // M5: kegagalan probe JANGAN ditelan diam-diam — catat
+            // klasifikasinya (timeout / Reset / error jaringan) supaya
+            // langkah 5 bisa menampilkan "probe gagal: timeout ×N".
+            // Pesan exception TIDAK disimpan (bisa berisi path saja,
+            // tapi klasifikasinya sudah cukup).
+            val outcome = when {
+                e.message?.contains("timeout", ignoreCase = true) == true -> "timeout"
+                e.message?.contains("direset") == true -> "reset"
+                else -> "error"
+            }
+            approvalProbeTraces += ApprovalProbeTrace(outcome)
+            return null
         } catch (e: Exception) {
+            approvalProbeTraces += ApprovalProbeTrace("error")
             return null
         }
-        if (result.status !in 200..299) return null
+        if (result.status !in 200..299) {
+            approvalProbeTraces += ApprovalProbeTrace("non-2xx", result.status)
+            return null
+        }
         for (item in findPendingApprovalItems(result.bodyText)) {
             val status = try {
                 item.optString("status", "pending")
@@ -536,8 +698,10 @@ open class MuseNoiseConnection(
                 ""
             }
             if (aid.isEmpty() || aid in ignoredIds) continue
+            approvalProbeTraces += ApprovalProbeTrace("2xx-pending")
             return MuseApproval.buildRequest(item, aid)
         }
+        approvalProbeTraces += ApprovalProbeTrace("2xx-tanpa-pending")
         return null
     }
 

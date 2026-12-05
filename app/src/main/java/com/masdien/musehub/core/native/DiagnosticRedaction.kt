@@ -69,4 +69,22 @@ object DiagnosticRedaction {
         return if (durationMs < 1_000) "$durationMs mdtk"
         else String.format(java.util.Locale("in", "ID"), "%.1f dtk", durationMs / 1_000.0)
     }
+
+    /**
+     * Bersihkan pesan error untuk diagnostik (M5, langkah 5): hapus
+     * URL lengkap apa pun (skema `://` + sisanya sampai spasi),
+     * query `auth_token`/`vm_id`/`notary_token` yang lolos, dan
+     * token mentah. Yang tersisa hanya kelas + pesan wrapper —
+     * cukup untuk tahu "gagal di mana", tanpa secret/URL lengkap.
+     * Pesan null/kosong → "—".
+     */
+    fun sanitizeErrorMessage(message: String?): String {
+        if (message.isNullOrBlank()) return "—"
+        var s = message.trim()
+        // URL lengkap apa pun (wss/https/...) → placeholder host saja.
+        s = s.replace(Regex("[a-zA-Z][a-zA-Z0-9+.-]*://\\S+"), "(url disembunyikan)")
+        // Sisa query auth yang menempel tanpa skema.
+        s = s.replace(Regex("(?i)(auth_token|notary_token|vm_id)=\\S+"), "$1=(disembunyikan)")
+        return s.take(200)
+    }
 }

@@ -59,6 +59,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import com.masdien.musehub.core.FilePermissionHelper
 import com.masdien.musehub.core.FileRepository
+import com.masdien.musehub.core.OpenFileResult
 import com.masdien.musehub.model.DownloadedFile
 import com.masdien.musehub.model.FileCategory
 import com.masdien.musehub.model.FileCategoryStat
@@ -116,8 +117,27 @@ fun FileDownloadScreen(
 
     fun onFileAction(file: DownloadedFile, action: String) {
         scope.launch {
+            // "open" punya hasil sendiri (v1.0.8): .apk yang belum
+            // diizinkan "Install aplikasi tak dikenal" menampilkan
+            // toast penjelasan (pengguna sudah diarahkan ke Settings),
+            // bukan toast gagal generik.
+            if (action == "open") {
+                when (repository.openFile(file.id)) {
+                    OpenFileResult.Opened -> { /* terbuka — tanpa toast */ }
+                    OpenFileResult.NeedsInstallPermission -> Toast.makeText(
+                        context,
+                        "Izinkan 'Install aplikasi tak dikenal' untuk Muse Hub, lalu ketuk Buka lagi",
+                        Toast.LENGTH_LONG,
+                    ).show()
+                    OpenFileResult.Failed -> Toast.makeText(
+                        context,
+                        "Tidak bisa membuka ${file.name} di perangkat ini",
+                        Toast.LENGTH_SHORT,
+                    ).show()
+                }
+                return@launch
+            }
             val ok = when (action) {
-                "open" -> repository.openFile(file.id)
                 "share" -> repository.shareFile(file.id)
                 "delete" -> repository.deleteFile(file.id)
                 else -> false
