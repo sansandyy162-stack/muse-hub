@@ -22,6 +22,7 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.unit.dp
 import com.masdien.musehub.core.relay.SwipeReplyLogic
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.launch
 
 /**
@@ -82,6 +83,11 @@ fun rememberSwipeReplyState(): SwipeReplyState {
  * pada bubble memastikan hanya sentuhan di bubble yang memicu gestur
  * (bukan ruang kosong di barisnya).
  *
+ * [scope] adalah scope coroutine komposisi (dari
+ * `rememberCoroutineScope()` di kartu) — dipakai untuk animasi
+ * kembali; `PointerInputScope` sendiri BUKAN CoroutineScope, jadi
+ * animasi tidak bisa di-launch dari dalam blok pointerInput.
+ *
  * Saat lepas melewati ambang: [onReply] dipanggil (mode balas yang
  * SAMA PERSIS seperti tekan lama → [Balas] — pemakaian ulang jalur
  * yang sama, bukan jalur balas kedua), lalu bubble beranimasi kembali.
@@ -90,12 +96,9 @@ fun rememberSwipeReplyState(): SwipeReplyState {
  */
 fun Modifier.swipeLeftToReply(
     state: SwipeReplyState,
+    scope: CoroutineScope,
     onReply: () -> Unit,
 ): Modifier = this.pointerInput(state) {
-    // PointerInputScope adalah CoroutineScope — tangkap untuk
-    // launch animasi dari dalam callback gestur (callback itu
-    // lambda biasa, tanpa receiver scope).
-    val scope = this
     // Akumulasi geser sinkron (bukan baca offset.value di tiap
     // event — launch snapTo bisa tertinggal satu frame dan
     // mengulang delta dari nilai basi).

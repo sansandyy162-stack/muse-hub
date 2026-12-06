@@ -41,7 +41,11 @@
   long-press dan sebaliknya diam memicu long-press), dan
   `SwipeReplyAffordance` (ikon `Icons.AutoMirrored.Filled.Reply`).
   Akumulasi geser disimpan di variabel lokal blok pointerInput
-  (sinkron, tanpa race baca `offset.value` antar event).
+  (sinkron, tanpa race baca `offset.value` antar event). Animasi
+  kembali di-launch dari `rememberCoroutineScope()` kartu —
+  `PointerInputScope` BUKAN `CoroutineScope` (pelajaran dari CI
+  pertama yang merah karena `scope.launch` di dalam blok pointerInput
+  tidak resolve).
 - `ui/relay/RoomChatScreen.kt` — `MemberCard` + `AdminBubble` memakai
   state swipe + affordance + gestur; `startReply` diekstrak sebagai
   satu-satunya jalur masuk mode balas.

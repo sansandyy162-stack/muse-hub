@@ -1284,6 +1284,8 @@ private fun MemberCard(
     onSwipeToReply: () -> Unit = {},
 ) {
     val swipeState = rememberSwipeReplyState()
+    // Scope animasi kembali — PointerInputScope bukan CoroutineScope.
+    val swipeScope = rememberCoroutineScope()
     Box(
         modifier = Modifier.fillMaxWidth(),
         contentAlignment = Alignment.TopStart,
@@ -1303,7 +1305,7 @@ private fun MemberCard(
             modifier = Modifier
                 .widthIn(max = maxBubbleWidth)
                 .offset { IntOffset(swipeState.offset.value.roundToInt(), 0) }
-                .swipeLeftToReply(swipeState, onSwipeToReply)
+                .swipeLeftToReply(swipeState, swipeScope, onSwipeToReply)
                 .background(relayGradient, memberBubbleShape)
                 .padding(1.5.dp),
         ) {
@@ -1711,6 +1713,8 @@ private fun AdminBubble(
     onSwipeToReply: () -> Unit = {},
 ) {
     val swipeState = rememberSwipeReplyState()
+    // Scope animasi kembali — PointerInputScope bukan CoroutineScope.
+    val swipeScope = rememberCoroutineScope()
     Box(
         modifier = Modifier.fillMaxWidth(),
     ) {
@@ -1733,7 +1737,7 @@ private fun AdminBubble(
                 modifier = Modifier
                     .widthIn(max = maxBubbleWidth)
                     .offset { IntOffset(swipeState.offset.value.roundToInt(), 0) }
-                    .swipeLeftToReply(swipeState, onSwipeToReply)
+                    .swipeLeftToReply(swipeState, swipeScope, onSwipeToReply)
                     .background(relayGradient, adminBubbleShape)
                     .padding(horizontal = 14.dp, vertical = 10.dp),
             ) {
