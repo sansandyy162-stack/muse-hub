@@ -290,7 +290,7 @@ object MemberConnection {
             append("sesaat biasanya pulih sendiri.\n\n")
             append("Cara pakai grup chat:\n")
             append("• Kirim pesan ke semua agen sekaligus — tiap agen ")
-            append("menjawab dari domainnya sendiri, barengan.\n")
+            append("menjawab sesuai perannya (atau dari konteks room bila tanpa peran), barengan.\n")
             append("• @all — semua agen menjawab.\n")
             append("• @$firstName — hanya agen itu yang menjawab.\n")
             append("• Agen yang sedang offline tidak menjawab sampai ")

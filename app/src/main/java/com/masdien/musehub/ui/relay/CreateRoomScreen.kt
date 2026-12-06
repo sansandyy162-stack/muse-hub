@@ -51,13 +51,15 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
 /**
- * Layar buat room relay (R3 — v1.0.9; revisi v1.0.13, 6 Des 2026).
+ * Layar buat room relay (R3 — v1.0.9; revisi v1.0.13, 6 Des 2026;
+ * v1.0.18 — peran + topik dari admin).
  *
  * DUA LANGKAH, tidak bisa dilompati (temuan R4b):
- * 1. FORM: nama room (wajib) + daftar anggota OTOMATIS — semua akun
- *    yang sedang LOGIN langsung jadi anggota (tanpa checklist, tanpa
- *    pilih leader). Peran tiap anggota = domainnya
- *    ([RelayRoom.Domain] dari nama terdeteksi).
+ * 1. FORM: nama room (wajib) + topik room (opsional) + peran tiap
+ *    anggota (teks bebas per akun, boleh kosong) + daftar anggota
+ *    OTOMATIS — semua akun yang sedang LOGIN langsung jadi anggota
+ *    (tanpa checklist, tanpa pilih leader). Peran TIDAK ditebak
+ *    dari nama akun (v1.0.18 — pemetaan nama→peran dihapus).
  * 2. VERIFIKASI IDENTITAS: [RelayRoomManager.previewAutoMembers]
  *    menampilkan nama terdeteksi LIVE per slot (+ peringatan bila
  *    belum terdeteksi). User HARUS mengonfirmasi pemetaan slot ->
@@ -85,6 +87,10 @@ fun CreateRoomScreen(
 
     var step by remember { mutableStateOf(CreateStep.FORM) }
     var roomName by remember { mutableStateOf("") }
+    // v1.0.18: topik room (opsional) + peran per anggota (teks bebas,
+    // boleh kosong) — ditentukan admin, bukan ditebak dari nama.
+    var topic by remember { mutableStateOf("") }
+    var roles by remember { mutableStateOf<Map<String, String>>(emptyMap()) }
     var eligible by remember { mutableStateOf<List<EligibleAccount>>(emptyList()) }
     var loading by remember { mutableStateOf(true) }
     var preview by remember {
@@ -164,6 +170,12 @@ fun CreateRoomScreen(
             step == CreateStep.FORM -> CreateRoomForm(
                 roomName = roomName,
                 onRoomNameChange = { roomName = it },
+                topic = topic,
+                onTopicChange = { topic = it },
+                roles = roles,
+                onRoleChange = { slotId, role ->
+                    roles = roles + (slotId to role)
+                },
                 eligible = eligible,
                 slotLabels = slotLabels,
                 error = error,
@@ -192,6 +204,8 @@ fun CreateRoomScreen(
 
             else -> CreateRoomPreview(
                 roomName = roomName,
+                topic = topic,
+                roles = roles,
                 slotLabels = slotLabels,
                 preview = preview,
                 error = error,
@@ -202,7 +216,12 @@ fun CreateRoomScreen(
                     scope.launch {
                         val result = runCatching {
                             withContext(Dispatchers.IO) {
-                                manager.createRoom(roomName, identityConfirmed = true)
+                                manager.createRoom(
+                                    roomName,
+                                    identityConfirmed = true,
+                                    roles = roles,
+                                    topic = topic,
+                                )
                             }
                         }
                         creating = false
@@ -231,6 +250,10 @@ data class EligibleAccount(
 private fun CreateRoomForm(
     roomName: String,
     onRoomNameChange: (String) -> Unit,
+    topic: String,
+    onTopicChange: (String) -> Unit,
+    roles: Map<String, String>,
+    onRoleChange: (String, String) -> Unit,
     eligible: List<EligibleAccount>,
     slotLabels: Map<String, String>,
     error: String?,
@@ -254,6 +277,16 @@ private fun CreateRoomForm(
             )
         }
         item {
+            OutlinedTextField(
+                value = topic,
+                onValueChange = { if (it.length <= RelayRoom.MAX_TOPIC_LENGTH) onTopicChange(it) },
+                label = { Text("Topik room (opsional)") },
+                placeholder = { Text("mis. Rencana konten minggu ini") },
+                modifier = Modifier.fillMaxWidth(),
+                minLines = 2,
+            )
+        }
+        item {
             Text(
                 text = "Anggota otomatis (semua akun yang login)",
                 style = MaterialTheme.typography.titleSmall,
@@ -263,11 +296,10 @@ private fun CreateRoomForm(
         item {
             Text(
                 text = "Semua akun yang sedang login otomatis jadi anggota — " +
-                    "tanpa pilih-pilih. Tiap anggota mengerjakan domainnya " +
-                    "sendiri (Dhy: YouTube + FP PodClips, Myong: Shopee " +
-                    "affiliate + Neo Fix, Elio: AI UGC + Shutterstock). " +
-                    "Akun baru bisa ditambahkan ke room belakangan dari " +
-                    "detail room.",
+                    "tanpa pilih-pilih. Peran tiap anggota ditentukan di bawah " +
+                    "(boleh dikosongkan — anggota tanpa peran menjawab dari " +
+                    "konteks percakapan dan topik room). Akun baru bisa " +
+                    "ditambahkan ke room belakangan dari detail room.",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
@@ -303,6 +335,19 @@ private fun CreateRoomForm(
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
+                    Spacer(modifier = Modifier.height(8.dp))
+                    OutlinedTextField(
+                        value = roles[account.slotId].orEmpty(),
+                        onValueChange = {
+                            if (it.length <= RelayRoom.MAX_ROLE_LENGTH) {
+                                onRoleChange(account.slotId, it)
+                            }
+                        },
+                        label = { Text("Peran di room ini (opsional)") },
+                        placeholder = { Text("mis. penulis naskah") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
                 }
             }
         }
@@ -335,6 +380,8 @@ private fun CreateRoomForm(
 @Composable
 private fun CreateRoomPreview(
     roomName: String,
+    topic: String,
+    roles: Map<String, String>,
     slotLabels: Map<String, String>,
     preview: List<RelayRoomManager.MemberPreview>,
     error: String?,
@@ -356,6 +403,15 @@ private fun CreateRoomPreview(
                 style = MaterialTheme.typography.bodyMedium,
             )
         }
+        if (topic.isNotBlank()) {
+            item {
+                Text(
+                    text = "Topik: $topic",
+                    style = MaterialTheme.typography.bodyMedium,
+                    fontWeight = FontWeight.Bold,
+                )
+            }
+        }
         items(preview, key = { it.slotId }) { member ->
             Card(
                 colors = CardDefaults.cardColors(
@@ -370,7 +426,8 @@ private fun CreateRoomPreview(
                     )
                     Text(
                         text = RoomDisplay.slotLabel(member.slotId, slotLabels) +
-                            if (member.role.isNotBlank()) " — ${member.role}" else "",
+                            " — " + (roles[member.slotId]?.trim().orEmpty()
+                                .ifBlank { "tanpa peran tetap" }),
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )

@@ -85,12 +85,16 @@ class RelayEngineTest {
     }
 
     // ------------------------------------------------------------------
-    // Susun prompt konteks (dengan domain, v1.0.13)
+    // Susun prompt konteks (peran admin + topik, v1.0.18)
     // ------------------------------------------------------------------
 
     @Test
-    fun `prompt giliran membawa brief domain riwayat dan pesan admin`() {
-        val room = makeRoom()
+    fun `prompt giliran membawa peran admin topik riwayat dan pesan admin`() {
+        val room = manager.createRoom(
+            "Sosmed automation", identityConfirmed = true,
+            roles = mapOf("acc_dhy" to "penulis naskah"),
+            topic = "Rencana konten minggu ini",
+        )
         manager.appendMessage(room.id, RelayRoom.SENDER_ADMIN, "Ringkasan minggu lalu sudah oke.")
         val sender = FakeSender()
         val engine = RelayEngine(manager, sender)
@@ -100,15 +104,34 @@ class RelayEngineTest {
         assertEquals(1, result.turnsCompleted)
         val prompt = sender.prompts.getValue("acc_dhy")
         assertTrue(prompt.contains("Sosmed automation"))
-        // Peran acc_dhy = domainnya (Dhy -> YouTube + FP PodClips).
-        assertTrue(prompt.contains("YouTube + FP PodClips"))
+        // Peran acc_dhy = peran yang ditentukan admin.
+        assertTrue(prompt.contains("Peranmu: penulis naskah"))
+        assertTrue(prompt.contains("Rencana konten minggu ini"))
         assertTrue(prompt.contains("Ringkasan minggu lalu sudah oke."))
         assertTrue(prompt.contains("Lanjutkan rencana konten minggu ini."))
         assertTrue(prompt.contains("Pesan Admin (ronde 1)"))
         assertTrue(prompt.contains("Dhy Asli"))
+        // v1.0.18: tidak ada lagi "Domainmu:" / tebakan dari nama.
+        assertFalse(prompt.contains("Domainmu:"))
         // v1.0.13: tidak ada lagi recall memori / instruksi KEPUTUSAN:.
         assertFalse(prompt.contains("Memori room"))
         assertFalse(prompt.contains("KEPUTUSAN:"))
+    }
+
+    @Test
+    fun `prompt giliran tanpa peran jadi generik tanpa tebakan nama`() {
+        // Room tanpa peran + tanpa topik: prompt generik — nama
+        // "Dhy Asli" TIDAK berubah jadi peran apa pun.
+        val room = makeRoom()
+        val sender = FakeSender()
+        val engine = RelayEngine(manager, sender)
+        val result = engine.startRound(room.id, "Halo semua.", maxTurns = 1)
+
+        assertEquals(RelayRoundOutcome.COMPLETED, result.outcome)
+        val prompt = sender.prompts.getValue("acc_dhy")
+        assertTrue(prompt.contains("belum punya peran tetap"))
+        assertFalse(prompt.contains("Domainmu:"))
+        assertFalse(prompt.contains("Peranmu:"))
     }
 
     // ------------------------------------------------------------------

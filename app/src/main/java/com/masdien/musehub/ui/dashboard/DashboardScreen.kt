@@ -232,7 +232,7 @@ fun RelayRoomsCard(
                     fontWeight = FontWeight.Bold,
                 )
                 Text(
-                    text = "Tim paralel per-domain — buka daftar room",
+                    text = "Tim agen paralel — buka daftar room",
                     style = MaterialTheme.typography.bodyMedium,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )

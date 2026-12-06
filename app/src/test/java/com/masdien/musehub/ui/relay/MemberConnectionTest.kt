@@ -19,9 +19,9 @@ class MemberConnectionTest {
     private val t0 = 1_700_000_000_000L
 
     private val members = listOf(
-        RelayRoom.Member("acc_dhy", "YouTube + FP PodClips"),
-        RelayRoom.Member("acc_elio", "AI UGC + Shutterstock"),
-        RelayRoom.Member("acc_myon", "Shopee affiliate + Neo Fix"),
+        RelayRoom.Member("acc_dhy", "penulis naskah"),
+        RelayRoom.Member("acc_elio", "editor video"),
+        RelayRoom.Member("acc_myon", "riset produk"),
     )
 
     private val names = mapOf(
@@ -329,7 +329,7 @@ class MemberConnectionTest {
             MemberConnection.MemberStatus(
                 slotId = "acc_elio",
                 displayName = "Elio",
-                role = "AI UGC + Shutterstock",
+                role = "editor video",
                 status = MemberConnection.Status.OFFLINE,
                 detail = "Koneksi WebSocket gagal",
             ),

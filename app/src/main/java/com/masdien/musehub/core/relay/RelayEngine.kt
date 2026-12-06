@@ -26,13 +26,14 @@ import java.util.concurrent.atomic.AtomicInteger
  * - SATU round dalam satu waktu (global): round kedua yang dimulai
  *   selagi ada round berjalan ditolak ([RelayRoundOutcome.ALREADY_RUNNING]).
  *   Ini menjaga transkrip tidak tercampur.
- * - v1.0.13 — PARALEL PER-DOMAIN (ganti round-robin sebagai model
+ * - v1.0.13 — PARALEL (ganti round-robin sebagai model
  *   utama): satu round = SATU siaran ke semua anggota sekaligus.
  *   Tiap anggota dikirimi di thread-nya sendiri (satu thread per
  *   anggota, masing-masing lewat jalur stateless yang sudah ada —
  *   koneksi native baru per anggota, kredensial/cookie per slot,
  *   jadi tidak saling berebut), dan masing-masing menjawab dari
- *   domainnya ([RelayRoom.Domain]). TIDAK ADA urutan giliran, TIDAK
+ *   perannya (ditentukan admin; kosong = generik). TIDAK ADA urutan
+ *   giliran, TIDAK
  *   ADA yang menunggu jawaban anggota lain. [maxTurns] membatasi
  *   jumlah anggota yang dihubungi dalam satu round (bukan jumlah
  *   putaran — satu anggota = satu balasan per round).
@@ -220,8 +221,9 @@ class RelayEngine(
      *
      * BLOCKING — panggil di luar main thread (produksi: [RelayService]).
      * Satu round = satu siaran paralel: tiap anggota jalan di
-     * thread-nya sendiri (satu thread per anggota) dan menjawab dari
-     * domainnya, tanpa menunggu anggota lain. Kegagalan satu anggota
+     * thread-nya sendiri (satu thread per anggota) dan menjawab sesuai
+     * perannya (atau generik bila tanpa peran), tanpa menunggu anggota
+     * lain. Kegagalan satu anggota
      * TIDAK menghentikan round: kegagalan dicatat sebagai entri sistem
      * di transkrip, anggota lain tetap berjalan paralel).
      *
@@ -333,7 +335,7 @@ class RelayEngine(
     }
 
     /**
-     * Satu giliran paralel untuk satu anggota: bangun prompt domain,
+     * Satu giliran paralel untuk satu anggota: bangun prompt peran,
      * kirim lewat [sender], catat hasilnya ke transkrip. Dijalankan
      * di thread-nya sendiri (lihat [startRound]); pengecualian apa
      * pun di sini TIDAK BOLEH membunuh thread lain — kegagalan
@@ -485,14 +487,17 @@ class RelayEngine(
     /**
      * Prompt SATU giliran untuk akun [slotId]: konteks room +
      * pesan admin ronde ini. Jalur normal memakai
-     * [RelayRoomManager.memberPromptContext] (brief/domain + riwayat
+     * [RelayRoomManager.memberPromptContext] (peran + topik + riwayat
      * terakhir). Bila transkrip terlalu panjang ([needsRollover]),
      * riwayat diganti ringkasan rollover
      * ([RelayRoomManager.buildRolloverSummary]) + 5 entri terakhir —
      * konteks tidak pernah di-reset kosong.
      *
      * v1.0.13: tidak ada lagi recall memori / peran leader di prompt
-     * — tiap anggota menjawab dari domainnya sendiri.
+     * — tiap anggota menjawab sesuai perannya.
+     *
+     * v1.0.18: peran HANYA dari yang tersimpan (admin); tanpa peran
+     * = brief generik, tanpa tebakan dari nama.
      */
     fun buildTurnPrompt(
         room: RelayRoom.Room,
@@ -506,14 +511,11 @@ class RelayEngine(
         val context = if (needsRollover(room)) {
             val member = room.members.firstOrNull { it.slotId == slotId }
                 ?: throw IllegalArgumentException("Slot $slotId bukan anggota room.")
-            val myRole = RelayRoom.Domain.effectiveRole(
-                member.role, detectedNameBySlot[slotId],
-            )
+            val myRole = RelayRoom.effectiveRole(member.role)
             val others = room.members.filter { it.slotId != slotId }.joinToString(", ") { m ->
-                val role = RelayRoom.Domain.effectiveRole(
-                    m.role, detectedNameBySlot[m.slotId],
-                )
-                "${names.getValue(m.slotId)} ($role)"
+                val role = RelayRoom.effectiveRole(m.role)
+                val roleLabel = if (role.isNotBlank()) " ($role)" else ""
+                "${names.getValue(m.slotId)}$roleLabel"
             }
             val tail = room.transcript.takeLast(ROLLOVER_TAIL_ENTRIES)
             val tailText = tail.joinToString("\n") { e ->
@@ -522,9 +524,17 @@ class RelayEngine(
             }
             buildString {
                 append("Kamu berada di room relay \"${room.name}\" (lanjutan setelah rollover).\n")
-                append("Domainmu: $myRole. Kerjakan dari domainmu — ")
-                append("jawabanmu dibaca bersama jawaban anggota lain yang bekerja ")
-                append("paralel di domainnya masing-masing; jangan menunggu mereka.\n")
+                if (room.topic.isNotBlank()) {
+                    append("Topik room: ${room.topic}\n")
+                }
+                if (myRole.isNotBlank()) {
+                    append("Peranmu: $myRole. Kerjakan sesuai peranmu — ")
+                } else {
+                    append("Kamu belum punya peran tetap di room ini — jawab dari konteks ")
+                    append("percakapan dan topik room. ")
+                }
+                append("Jawabanmu dibaca bersama jawaban anggota lain yang bekerja ")
+                append("paralel di bidangnya masing-masing; jangan menunggu mereka.\n")
                 append("Anggota lain: $others.\n")
                 append(manager.buildRolloverSummary(room, detectedNameBySlot))
                 append("\nPercakapan terakhir:\n")

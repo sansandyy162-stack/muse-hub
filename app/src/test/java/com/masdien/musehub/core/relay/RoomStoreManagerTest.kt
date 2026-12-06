@@ -84,22 +84,80 @@ class RoomStoreManagerTest {
     }
 
     @Test
-    fun autoMembers_peranDiisiDomainDariNamaTerdeteksi() {
-        // Domain ikut NAMA orangnya, bukan slotId (kursi tetap, R4b):
-        // Dhy (di acc_elio di HP user, di sini di acc_dhy karena nama
-        // terdeteksinya "Dhy Asli") -> YouTube + FP PodClips.
+    fun autoMembers_peranKosong_tanpaTebakanNama() {
+        // v1.0.18: peran TIDAK ditebak dari nama terdeteksi — semua
+        // peran kosong di sini; admin yang mengisinya (createRoom
+        // menerima peta peran, atau updateMemberRole belakangan).
         val members = manager.autoMembers()
         assertEquals(3, members.size)
+        assertTrue(members.all { it.role.isEmpty() })
+    }
+
+    @Test
+    fun createRoom_denganPeranDanTopik_tersimpanDanTerbaca() {
+        val roles = mapOf(
+            "acc_dhy" to "penulis naskah",
+            "acc_elio" to "editor video",
+        )
+        val room = manager.createRoom(
+            "R Peran", true,
+            roles = roles, topic = "Rencana konten minggu ini",
+            now = 1000L,
+        )
+        assertEquals("Rencana konten minggu ini", room.topic)
+        assertTrue(room.rolesAdminSet)
         assertEquals(
-            "YouTube + FP PodClips",
-            members.first { it.slotId == "acc_dhy" }.role,
+            "penulis naskah",
+            room.members.first { it.slotId == "acc_dhy" }.role,
         )
         assertEquals(
-            "AI UGC + Shutterstock",
-            members.first { it.slotId == "acc_elio" }.role,
+            "editor video",
+            room.members.first { it.slotId == "acc_elio" }.role,
         )
-        // acc_myon belum terdeteksi -> peran kosong (fallback di prompt).
-        assertEquals("", members.first { it.slotId == "acc_myon" }.role)
+        // acc_myon tidak diberi peran -> kosong (generik).
+        assertEquals("", room.members.first { it.slotId == "acc_myon" }.role)
+        // Baca ulang dari file: peran + topik bertahan.
+        val fresh = manager.getRoom(room.id)!!
+        assertEquals("Rencana konten minggu ini", fresh.topic)
+        assertTrue(fresh.rolesAdminSet)
+        assertEquals(
+            "penulis naskah",
+            fresh.members.first { it.slotId == "acc_dhy" }.role,
+        )
+        // Brief pertama memuat topik + peran admin.
+        val brief = fresh.transcript.first()
+        assertTrue(brief.text.contains("Rencana konten minggu ini"))
+        assertTrue(brief.text.contains("penulis naskah"))
+        assertTrue(brief.text.contains("tanpa peran tetap"))
+    }
+
+    @Test
+    fun updateMemberRole_dan_updateTopic_roundTrip() {
+        val room = manager.createRoom("R Edit", true, now = 1000L)
+        assertEquals("", room.members.first { it.slotId == "acc_dhy" }.role)
+        assertEquals("", room.topic)
+
+        val afterRole = manager.updateMemberRole(room.id, "acc_dhy", "  penulis naskah  ", now = 2000L)
+        assertNotNull(afterRole)
+        assertEquals("penulis naskah", afterRole!!.members.first { it.slotId == "acc_dhy" }.role)
+        assertTrue(afterRole.rolesAdminSet)
+
+        // Kosongkan peran lagi = kembali generik.
+        val cleared = manager.updateMemberRole(room.id, "acc_dhy", "   ", now = 3000L)
+        assertEquals("", cleared!!.members.first { it.slotId == "acc_dhy" }.role)
+
+        val afterTopic = manager.updateTopic(room.id, "Topik baru", now = 4000L)
+        assertEquals("Topik baru", afterTopic!!.topic)
+
+        // Bukan anggota / room tidak ada -> null.
+        assertNull(manager.updateMemberRole(room.id, "acc_04", "x"))
+        assertNull(manager.updateMemberRole("room_tidak_ada", "acc_dhy", "x"))
+        assertNull(manager.updateTopic("room_tidak_ada", "x"))
+
+        // Baca ulang dari file: perubahan bertahan.
+        val fresh = manager.getRoom(room.id)!!
+        assertEquals("Topik baru", fresh.topic)
+        assertEquals("", fresh.members.first { it.slotId == "acc_dhy" }.role)
     }
 
     @Test
@@ -192,14 +250,12 @@ class RoomStoreManagerTest {
         assertEquals(2, room.members.size)
         // acc_myon baru login (detected namanya diisi dulu).
         detected["acc_myon"] = "Myon Asli"
-        val updated = manager.addMember(room.id, "acc_myon", now = 2000L)
+        val updated = manager.addMember(room.id, "acc_myon", role = "riset produk", now = 2000L)
         assertNotNull(updated)
         assertEquals(3, updated!!.members.size)
         assertEquals("acc_myon", updated.members.last().slotId)
-        assertEquals(
-            "Shopee affiliate + Neo Fix",
-            updated.members.last().role,
-        )
+        // Peran dari admin (bukan ditebak dari nama).
+        assertEquals("riset produk", updated.members.last().role)
         assertEquals("local:${room.id}", updated.threadFor("acc_myon"))
         assertTrue(updated.allMembersMarked)
         // Bergabungnya tercatat sebagai entri sistem di transkrip.
@@ -418,18 +474,25 @@ class RoomStoreManagerTest {
     }
 
     @Test
-    fun memberPromptContext_memuatDomainDanRiwayat_tanpaLeaderDanMemori() {
-        val room = manager.createRoom("R Konteks", true, now = 1000L)
+    fun memberPromptContext_memuatPeranAdminDanTopik_tanpaPeranJadiGenerik() {
+        // Dengan peran + topik: prompt memuat keduanya, tanpa tebakan nama.
+        val room = manager.createRoom(
+            "R Konteks", true,
+            roles = mapOf("acc_elio" to "editor video"),
+            topic = "Rencana konten minggu ini",
+            now = 1000L,
+        )
         manager.appendMessage(room.id, "acc_dhy", "Draf sudah jadi", round = 1, now = 2000L)
         val fresh = manager.getRoom(room.id)!!
         val ctx = manager.memberPromptContext(
             fresh, "acc_elio", manager.detectedNamesFor(fresh),
         )
         assertTrue(ctx.contains("R Konteks"))
-        // Peran akun ini = domainnya (Elio -> AI UGC + Shutterstock).
-        assertTrue(ctx.contains("AI UGC + Shutterstock"))
+        assertTrue(ctx.contains("Rencana konten minggu ini"))
+        assertTrue(ctx.contains("Peranmu: editor video"))
         assertTrue(ctx.contains("Dhy Asli")) // anggota lain
         assertTrue(ctx.contains("Draf sudah jadi")) // riwayat lokal
+        assertFalse(ctx.contains("Domainmu:"))
         // v1.0.13: tidak ada lagi instruksi leader / KEPUTUSAN: / memori.
         assertFalse(ctx.contains("LEADER"))
         assertFalse(ctx.contains("KEPUTUSAN:"))
@@ -437,6 +500,16 @@ class RoomStoreManagerTest {
         assertThrows(IllegalArgumentException::class.java) {
             manager.memberPromptContext(fresh, "acc_04", emptyMap())
         }
+
+        // Tanpa peran + tanpa topik: prompt GENERIK — tanpa peran yang
+        // dipaksakan, tanpa kata "Domainmu", tanpa tebakan dari nama.
+        val plainRoom = manager.createRoom("R Polos", true, now = 5000L)
+        val plainCtx = manager.memberPromptContext(
+            plainRoom, "acc_dhy", manager.detectedNamesFor(plainRoom),
+        )
+        assertTrue(plainCtx.contains("belum punya peran tetap"))
+        assertFalse(plainCtx.contains("Domainmu:"))
+        assertFalse(plainCtx.contains("Peranmu:"))
     }
 
     @Test

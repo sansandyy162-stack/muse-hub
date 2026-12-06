@@ -3,6 +3,7 @@ package com.masdien.musehub.core.relay
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -61,6 +62,10 @@ class RelayRoomTest {
 
     @Test
     fun room_jsonRoundTrip() {
+        // Room ini membawa peran yang ditentukan admin, jadi
+        // rolesAdminSet=true — tanpa penanda itu, peran dianggap
+        // hasil tebakan sistem (room lama) dan dikosongkan saat parse
+        // (v1.0.18).
         val room = RelayRoom.Room(
             id = "room_1",
             name = "Sosmed automation",
@@ -79,6 +84,8 @@ class RelayRoomTest {
             createdAt = 1000L,
             updatedAt = 2000L,
             roundStatus = RelayRoom.RoundStatus.RUNNING,
+            topic = "Rencana konten",
+            rolesAdminSet = true,
         )
         val back = RelayRoom.Room.fromJson(room.toJson())
         assertEquals(room, back)
@@ -111,41 +118,97 @@ class RelayRoomTest {
     }
 
     // ------------------------------------------------------------------
-    // v1.0.13 — domain per-nama + room lama ber-leaderId tetap dibuka
+    // v1.0.18 — TANPA peran hardcode: peran hanya dari yang tersimpan
+    // (admin); room lama tanpa penanda rolesAdminSet berperang kosong
     // ------------------------------------------------------------------
 
     @Test
-    fun domain_dariNamaTerdeteksi_bukanSlotId() {
-        // Slot adalah kursi tetap (R4b) — domain ikut NAMA orangnya.
-        // Myong duduk di acc_dhy, Dhy di acc_elio, Elio di acc_myon.
-        assertEquals("YouTube + FP PodClips", RelayRoom.Domain.domainFor("Dhy Asli"))
-        assertEquals("YouTube + FP PodClips", RelayRoom.Domain.domainFor("dhy"))
-        assertEquals("Shopee affiliate + Neo Fix", RelayRoom.Domain.domainFor("Myong Asli"))
-        // Ejaan yang dipakai user + nama tampil ("Myon Asli", slot
-        // acc_myon) — regresi CI v1.0.13: dulu hanya "myong" yang
-        // cocok, "myon" jatuh ke "" dan peran anggota jadi kosong.
-        assertEquals("Shopee affiliate + Neo Fix", RelayRoom.Domain.domainFor("Myon Asli"))
-        assertEquals("Shopee affiliate + Neo Fix", RelayRoom.Domain.domainFor("myon"))
-        assertEquals("AI UGC + Shutterstock", RelayRoom.Domain.domainFor("Elio Asli"))
-        assertEquals("AI UGC + Shutterstock", RelayRoom.Domain.domainFor("ELIO"))
-        // Nama tak dikenal / belum terdeteksi -> tanpa domain.
-        assertEquals("", RelayRoom.Domain.domainFor("Budi"))
-        assertEquals("", RelayRoom.Domain.domainFor(""))
-        assertEquals("", RelayRoom.Domain.domainFor(null))
+    fun peran_hanyaDariYangTersimpan_tanpaTebakanNama() {
+        // Peran tersimpan menang apa adanya; kosong = kosong (brief
+        // generik). Nama akun TIDAK PERNAH ditebak jadi peran — dulu
+        // "Dhy Asli" otomatis jadi domainnya; kini tidak lagi.
+        assertEquals("penulis naskah", RelayRoom.effectiveRole("penulis naskah"))
+        assertEquals("penulis naskah", RelayRoom.effectiveRole("  penulis naskah  "))
+        assertEquals("", RelayRoom.effectiveRole(""))
+        assertEquals("", RelayRoom.effectiveRole("   "))
+        assertFalse(RelayRoom.hasRole(""))
+        assertFalse(RelayRoom.hasRole("   "))
+        assertTrue(RelayRoom.hasRole("penulis naskah"))
     }
 
     @Test
-    fun domain_effectiveRole_peranTersimpanMenang_laluDomain_laluAnggota() {
-        assertEquals(
-            "penulis naskah",
-            RelayRoom.Domain.effectiveRole("penulis naskah", "Dhy Asli"),
+    fun room_jsonLama_tanpaRolesAdminSet_peranDikosongkan_roomTetapTerbuka() {
+        // Room v1.0.13–v1.0.17 menyimpan peran hasil tebakan sistem
+        // (string domain lama di bawah — DATA lama, bukan logika) dan
+        // TIDAK membawa kunci rolesAdminSet. Saat dibaca v1.0.18,
+        // peran itu DIABAIKAN (anggota jadi tanpa peran = generik);
+        // room + transkrip tetap utuh dan tetap bisa dibuka.
+        val legacy = JSONObject().apply {
+            put("id", "room_sosmed")
+            put("name", "sosmed")
+            put("members", org.json.JSONArray().apply {
+                put(JSONObject().apply {
+                    put("slotId", "acc_dhy")
+                    put("role", "YouTube + FP PodClips")
+                })
+                put(JSONObject().apply {
+                    put("slotId", "acc_elio")
+                    put("role", "AI UGC + Shutterstock")
+                })
+                put(JSONObject().apply {
+                    put("slotId", "acc_myon")
+                    put("role", "Shopee affiliate + Neo Fix")
+                })
+            })
+            put("transcript", org.json.JSONArray().apply {
+                put(JSONObject().apply {
+                    put("id", "msg_1")
+                    put("sender", "admin")
+                    put("text", "Room \"sosmed\" dimulai.")
+                    put("timestamp", 1L)
+                })
+            })
+            put("createdAt", 1L)
+            put("updatedAt", 2L)
+        }
+        val room = RelayRoom.Room.fromJson(legacy)
+        assertNotNull(room)
+        assertEquals("room_sosmed", room?.id)
+        assertEquals(3, room?.members?.size)
+        assertEquals("3 Akun Aktif", room?.activeLabel)
+        assertEquals("", room?.topic)
+        assertFalse(room?.rolesAdminSet ?: true)
+        // Peran lama (tebakan sistem) dikosongkan semua.
+        assertTrue(room?.members?.all { it.role.isBlank() } ?: false)
+        // Transkrip tetap utuh.
+        assertEquals(1, room?.transcript?.size)
+        assertEquals("Room \"sosmed\" dimulai.", room?.transcript?.first()?.text)
+    }
+
+    @Test
+    fun room_jsonBaru_rolesAdminSetTrue_peranDanTopikTersimpan() {
+        // Room v1.0.18+: peran admin + topik bertahan round-trip JSON.
+        val room = RelayRoom.Room(
+            id = "room_baru",
+            name = "R Baru",
+            members = listOf(
+                RelayRoom.Member("acc_dhy", "penulis naskah"),
+                RelayRoom.Member("acc_elio", ""),
+            ),
+            createdAt = 1L,
+            updatedAt = 2L,
+            topic = "Rencana konten minggu ini",
+            rolesAdminSet = true,
         )
-        assertEquals(
-            "YouTube + FP PodClips",
-            RelayRoom.Domain.effectiveRole("", "Dhy Asli"),
-        )
-        assertEquals("anggota", RelayRoom.Domain.effectiveRole("", "Budi"))
-        assertEquals("anggota", RelayRoom.Domain.effectiveRole("   ", null))
+        val parsed = RelayRoom.Room.fromJson(room.toJson())
+        assertNotNull(parsed)
+        assertEquals("Rencana konten minggu ini", parsed?.topic)
+        assertTrue(parsed?.rolesAdminSet ?: false)
+        assertEquals("penulis naskah", parsed?.members?.first { it.slotId == "acc_dhy" }?.role)
+        assertEquals("", parsed?.members?.first { it.slotId == "acc_elio" }?.role)
+        // Kunci baru ikut tersimpan.
+        assertTrue(room.toJson().has("rolesAdminSet"))
+        assertTrue(room.toJson().has("topic"))
     }
 
     @Test

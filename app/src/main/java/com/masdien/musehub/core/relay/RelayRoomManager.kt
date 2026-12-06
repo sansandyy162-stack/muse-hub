@@ -6,7 +6,7 @@ import com.masdien.musehub.core.AccountStore
 import com.masdien.musehub.core.store.DashboardStore
 
 /**
- * Alur domain buat room (R1 — v1.0.9; revisi v1.0.13, 6 Des 2026).
+ * Alur buat room (R1 — v1.0.9; revisi v1.0.13, 6 Des 2026).
  * Tanpa UI — UI di R3.
  *
  * KEPUTUSAN yang didokumentasikan (tugas R1 butir 4):
@@ -59,18 +59,17 @@ import com.masdien.musehub.core.store.DashboardStore
  *   [RelayRoom.Room.threadFor].
  *
  * REVISI v1.0.13 (disetujui user 6 Des 2026 11:09 WIB):
- * - **Room paralel per-domain (ganti round-robin):** satu round =
- *   satu siaran paralel — pesan admin dikirim ke SEMUA anggota
- *   sekaligus, tiap anggota menjawab dari domainnya sendiri
- *   ([RelayRoom.Domain]: Dhy → YouTube + FP PodClips, Myong →
- *   Shopee affiliate + Neo Fix, Elio → AI UGC + Shutterstock),
+ * - **Room paralel (ganti round-robin):** satu round = satu siaran
+ *   paralel — pesan admin dikirim ke SEMUA anggota sekaligus, tiap
+ *   anggota menjawab dari perannya sendiri (dulu perannya ditebak
+ *   dari nama terdeteksi — pemetaan itu DIHAPUS di v1.0.18),
  *   tanpa menunggu jawaban anggota lain. Mode Review dan A2A
  *   DIPARKIR — tidak dibangun.
  * - **Buat room auto-anggota:** [createRoom] tidak lagi menerima
  *   daftar anggota / leader — SEMUA akun yang sudah terdaftar dan
- *   login OTOMATIS jadi anggota ([autoMembers]), peran diisi domain
- *   dari nama terdeteksi. Checklist anggota + pemilih leader dihapus
- *   dari UI (sekaligus menghilangkan kelas bug crash v1.0.10/11).
+ *   login OTOMATIS jadi anggota ([autoMembers]). Checklist anggota +
+ *   pemilih leader dihapus dari UI (sekaligus menghilangkan kelas
+ *   bug crash v1.0.10/11).
  * - **Tambah anggota:** akun terdaftar yang belum jadi anggota bisa
  *   ditambahkan belakangan lewat [addMember].
  * - **TANPA LEADER, TANPA MEMORI ROOM:** peran leader dihapus dari
@@ -81,6 +80,17 @@ import com.masdien.musehub.core.store.DashboardStore
  *   DIBIARKAN saja (tidak dihapus, tidak dibaca). Konteks tiap agen
  *   jalan lewat chat-nya masing-masing (stateless relay + konteks di
  *   prompt, seperti sekarang).
+ *
+ * REVISI v1.0.18 (perintah user 6 Des 2026 16:39 WIB — HAPUS
+ * peran hardcode): pemetaan nama→domain v1.0.13 DIHAPUS TOTAL.
+ * Tidak ada lagi peran yang ditebak dari nama akun. Peran tiap
+ * anggota DITENTUKAN ADMIN (teks bebas per anggota, boleh kosong)
+ * saat buat room ([createRoom] menerima peta peran + topik) atau
+ * kapan saja dari detail room ([updateMemberRole]); topik room
+ * bebas ([updateTopic]) jadi konteks bersama. Anggota tanpa peran
+ * menjawab generik dari konteks percakapan + topik room.
+ * Room lama (tanpa penanda `rolesAdminSet`) berperang kosong
+ * sampai admin mengisinya — lihat [RelayRoom.Room].
  */
 class RelayRoomManager(
     private val store: RoomStore,
@@ -186,19 +196,14 @@ class RelayRoomManager(
     /**
      * Daftar anggota OTOMATIS untuk room baru (v1.0.13): SEMUA akun
      * yang sudah terdaftar dan sedang login ([eligibleSlotIds]),
-     * urut slotId supaya deterministik. Peran tiap anggota = domain
-     * agen itu ([RelayRoom.Domain.domainFor] dari nama terdeteksi
-     * live) — Dhy → YouTube + FP PodClips, Myong → Shopee affiliate
-     * + Neo Fix, Elio → AI UGC + Shutterstock; nama yang belum
-     * terdeteksi / tidak dikenal -> peran kosong (prompt memakai
-     * fallback domain live / "anggota").
+     * urut slotId supaya deterministik. Peran tiap anggota KOSONG
+     * di sini (v1.0.18 — peran ditentukan admin, bukan ditebak dari
+     * nama); peran diisi pemanggil lewat [createRoom] (peta peran)
+     * atau belakangan lewat [updateMemberRole].
      */
     fun autoMembers(): List<MemberInput> =
         eligibleSlotIds().sorted().map { slotId ->
-            MemberInput(
-                slotId = slotId,
-                role = RelayRoom.Domain.domainFor(detectedNameFor(slotId)),
-            )
+            MemberInput(slotId = slotId, role = "")
         }
 
     /**
@@ -240,9 +245,12 @@ class RelayRoomManager(
     }
 
     /**
-     * Buat room baru + simpan (v1.0.13 — auto-anggota). Semua akun
-     * yang sudah terdaftar dan login OTOMATIS jadi anggota
-     * ([autoMembers]); tidak ada checklist, tidak ada pilih leader.
+     * Buat room baru + simpan (v1.0.13 — auto-anggota; v1.0.18 —
+     * peran + topik dari admin). Semua akun yang sudah terdaftar
+     * dan login OTOMATIS jadi anggota ([autoMembers]); tidak ada
+     * checklist, tidak ada pilih leader. Peran tiap anggota diambil
+     * dari [roles] (slotId -> teks bebas, boleh kosong / tidak ada
+     * = tanpa peran); [topic] = topik/deskripsi room (opsional).
      * Semua anggota langsung mendapat penanda lokal
      * `"local:<roomId>"` (koreksi R2 — bukan chatId). Pesan pertama
      * transkrip = brief room (dibangun [buildBriefText] dengan nama
@@ -259,6 +267,8 @@ class RelayRoomManager(
     fun createRoom(
         name: String,
         identityConfirmed: Boolean,
+        roles: Map<String, String> = emptyMap(),
+        topic: String = "",
         now: Long = System.currentTimeMillis(),
     ): RelayRoom.Room {
         check(identityConfirmed) {
@@ -268,20 +278,28 @@ class RelayRoomManager(
         }
         val cleanName = name.trim().take(RelayRoom.MAX_NAME_LENGTH)
         require(cleanName.isNotBlank()) { "Nama room tidak boleh kosong." }
-        val cleanMembers = validateMembers(autoMembers())
+        val cleanTopic = topic.trim().take(RelayRoom.MAX_TOPIC_LENGTH)
+        val cleanMembers = validateMembers(autoMembers()).map { input ->
+            input.copy(
+                role = roles[input.slotId].orEmpty()
+                    .trim().take(RelayRoom.MAX_ROLE_LENGTH),
+            )
+        }
         val room = RelayRoom.Room(
             id = RelayRoom.newId(),
             name = cleanName,
             members = cleanMembers.map { RelayRoom.Member(it.slotId, it.role) },
             createdAt = now,
             updatedAt = now,
+            topic = cleanTopic,
+            rolesAdminSet = true,
         )
         val marked = room.copy(
             threadsBySlot = room.members.associate {
                 it.slotId to RelayRoom.localMarker(room.id)
             },
         )
-        // Pesan pertama = brief room (topik, peran/domain, daftar anggota).
+        // Pesan pertama = brief room (topik, peran, daftar anggota).
         // Teks brief adalah rekaman historis saat room dibuat; render
         // nama anggota selanjutnya SELALU resolve live (R4b).
         val brief = marked.copy(
@@ -301,9 +319,10 @@ class RelayRoomManager(
     /**
      * Tambah satu anggota ke room yang sudah ada (v1.0.13): akun
      * terdaftar yang sedang login dan BELUM jadi anggota. Peran =
-     * domain dari nama terdeteksi. Anggota baru langsung mendapat
-     * penanda lokal `"local:<roomId>"`, dan bergabungnya dicatat
-     * sebagai entri sistem di transkrip ("[Sistem] <nama> bergabung
+     * [role] dari admin (teks bebas, boleh kosong — v1.0.18, bukan
+     * ditebak dari nama). Anggota baru langsung mendapat penanda
+     * lokal `"local:<roomId>"`, dan bergabungnya dicatat sebagai
+     * entri sistem di transkrip ("[Sistem] <nama> bergabung
      * ke room.").
      *
      * Return room terbaru, atau null bila room tidak ada.
@@ -313,6 +332,7 @@ class RelayRoomManager(
     fun addMember(
         roomId: String,
         slotId: String,
+        role: String = "",
         now: Long = System.currentTimeMillis(),
     ): RelayRoom.Room? {
         val room = store.getRoom(roomId) ?: return null
@@ -325,11 +345,12 @@ class RelayRoomManager(
         require(room.members.none { it.slotId == slotId }) {
             "Akun $slotId sudah jadi anggota room ini."
         }
-        val role = RelayRoom.Domain.domainFor(detectedNameFor(slotId))
+        val cleanRole = role.trim().take(RelayRoom.MAX_ROLE_LENGTH)
         val updated = room.copy(
-            members = room.members + RelayRoom.Member(slotId, role),
+            members = room.members + RelayRoom.Member(slotId, cleanRole),
             threadsBySlot = room.threadsBySlot + (slotId to RelayRoom.localMarker(roomId)),
             updatedAt = now,
+            rolesAdminSet = true,
         )
         check(store.saveRoom(updated)) { "Gagal menyimpan anggota baru." }
         val displayName = displayNameFor(slotId)
@@ -344,7 +365,8 @@ class RelayRoomManager(
      * Akun yang BISA ditambahkan ke [room] (v1.0.13): terdaftar +
      * login, tapi belum jadi anggota. Dipakai dialog detail room
      * ("tambah anggota") — satu baris per akun dengan nama terdeteksi
-     * live + peringatan bila belum terdeteksi.
+     * live + peringatan bila belum terdeteksi. Peran kosong (v1.0.18
+     * — peran ditentukan admin saat menambahkan, bukan ditebak).
      */
     fun addablePreviews(room: RelayRoom.Room): List<MemberPreview> {
         val memberSlots = room.members.map { it.slotId }.toSet()
@@ -354,7 +376,7 @@ class RelayRoomManager(
                 val detected = detectedNameFor(slotId)
                 MemberPreview(
                     slotId = slotId,
-                    role = RelayRoom.Domain.domainFor(detected),
+                    role = "",
                     detectedName = detected,
                     displayName = RelayRoom.Display.displayName(detected),
                     warning = if (detected.isBlank()) {
@@ -365,6 +387,57 @@ class RelayRoomManager(
                     },
                 )
             }
+    }
+
+    /**
+     * Ubah peran satu anggota (v1.0.18 — dari detail room, kapan
+     * saja). [role] teks bebas, boleh kosong (= hapus peran, anggota
+     * jadi generik). Menandai room sebagai `rolesAdminSet` (peran
+     * kini diputuskan admin — termasuk bila dikosongkan). Giliran
+     * berikutnya memakai peran baru ini.
+     * Return room terbaru, atau null bila room tidak ada / slot
+     * bukan anggota.
+     */
+    fun updateMemberRole(
+        roomId: String,
+        slotId: String,
+        role: String,
+        now: Long = System.currentTimeMillis(),
+    ): RelayRoom.Room? {
+        val room = store.getRoom(roomId) ?: return null
+        if (room.members.none { it.slotId == slotId }) return null
+        val updated = room.copy(
+            members = room.members.map {
+                if (it.slotId == slotId) {
+                    it.copy(role = role.trim().take(RelayRoom.MAX_ROLE_LENGTH))
+                } else {
+                    it
+                }
+            },
+            updatedAt = now,
+            rolesAdminSet = true,
+        )
+        check(store.saveRoom(updated)) { "Gagal menyimpan peran anggota." }
+        return updated
+    }
+
+    /**
+     * Ubah topik/deskripsi room (v1.0.18 — dari detail room, kapan
+     * saja). [topic] teks bebas, boleh kosong (= hapus topik).
+     * Return room terbaru, atau null bila room tidak ada.
+     */
+    fun updateTopic(
+        roomId: String,
+        topic: String,
+        now: Long = System.currentTimeMillis(),
+    ): RelayRoom.Room? {
+        val room = store.getRoom(roomId) ?: return null
+        val updated = room.copy(
+            topic = topic.trim().take(RelayRoom.MAX_TOPIC_LENGTH),
+            updatedAt = now,
+        )
+        check(store.saveRoom(updated)) { "Gagal menyimpan topik room." }
+        return updated
     }
 
     /** Validasi bersama [previewMembers] + [createRoom]. */
@@ -459,13 +532,15 @@ class RelayRoomManager(
 
     /**
      * Brief room — pesan PERTAMA yang dikirim ke tiap akun saat room
-     * dimulai (R2). Berisi topik (nama room), peran/domain akun itu,
-     * dan daftar semua anggota + perannya (nama tampil LIVE dari
-     * [detectedNameBySlot]), plus aturan dasar: 1 room = transkrip
-     * lokal + konteks-di-prompt yang sama di tiap akun (tidak ada
-     * chatId native), dan pesan admin dikirim ke semua anggota
-     * sekaligus — tiap anggota menjawab dari domainnya, tanpa
-     * menunggu anggota lain (paralel, v1.0.13).
+     * dimulai (R2). Berisi topik (nama room + topik/deskripsi bila
+     * ada), peran tiap anggota (ditentukan admin; kosong = tanpa
+     * peran tetap), dan daftar semua anggota + perannya (nama tampil
+     * LIVE dari [detectedNameBySlot]), plus aturan dasar: 1 room =
+     * transkrip lokal + konteks-di-prompt yang sama di tiap akun
+     * (tidak ada chatId native), dan pesan admin dikirim ke semua
+     * anggota sekaligus — tiap anggota menjawab sesuai perannya bila
+     * ada, atau dari konteks percakapan dan topik room bila tanpa
+     * peran, tanpa menunggu anggota lain (paralel, v1.0.13).
      */
     fun buildBriefText(
         room: RelayRoom.Room,
@@ -473,19 +548,22 @@ class RelayRoomManager(
     ): String {
         val names = RelayRoom.Display.memberNames(room, detectedNameBySlot)
         val memberLines = room.members.joinToString("\n") { m ->
-            val role = RelayRoom.Domain.effectiveRole(
-                m.role, detectedNameBySlot[m.slotId],
-            )
-            "- ${names.getValue(m.slotId)} (${m.slotId}): $role"
+            val role = RelayRoom.effectiveRole(m.role)
+            val roleLabel = if (role.isNotBlank()) role else "tanpa peran tetap"
+            "- ${names.getValue(m.slotId)} (${m.slotId}): $roleLabel"
         }
         return buildString {
             append("Room \"${room.name}\" dimulai.\n")
+            if (room.topic.isNotBlank()) {
+                append("Topik room: ${room.topic}\n")
+            }
             append("Anggota:\n")
             append(memberLines)
             append("\n\nAturan: room ini hidup dari percakapan ini — ")
             append("semua giliran lanjut di sini, dengan ringkasan konteks bila terlalu panjang. ")
             append("Pesan admin dikirim ke semua anggota sekaligus; tiap anggota menjawab ")
-            append("dari domainnya masing-masing, tanpa menunggu jawaban anggota lain. ")
+            append("sesuai perannya bila ada, atau dari konteks percakapan dan topik room ")
+            append("bila tanpa peran, tanpa menunggu jawaban anggota lain. ")
             append("Peranmu mengikuti daftar di atas.")
         }
     }
@@ -493,10 +571,10 @@ class RelayRoomManager(
     /**
      * Ringkasan konteks untuk ROLLOVER (R2): dipakai men-seed chat
      * baru bila percakapan terlalu panjang — JANGAN pernah reset
-     * kosong. Kini = topik, anggota + peran/domain (nama live),
-     * status ronde, dan posisi terakhir (entri transkrip terakhir,
-     * maks [maxEntries], teks dipotong 300 karakter per entri supaya
-     * ringkas).
+     * kosong. Kini = topik, anggota + peran (ditentukan admin; kosong
+     * = tanpa peran tetap), status ronde, dan posisi terakhir (entri
+     * transkrip terakhir, maks [maxEntries], teks dipotong 300
+     * karakter per entri supaya ringkas).
      *
      * v1.0.13: bagian memori room + baris leader DIHAPUS — tidak ada
      * lagi recall memori / leader di ringkasan.
@@ -508,10 +586,9 @@ class RelayRoomManager(
     ): String {
         val names = RelayRoom.Display.memberNames(room, detectedNameBySlot)
         val memberLines = room.members.joinToString(", ") { m ->
-            val role = RelayRoom.Domain.effectiveRole(
-                m.role, detectedNameBySlot[m.slotId],
-            )
-            "${names.getValue(m.slotId)} ($role)"
+            val role = RelayRoom.effectiveRole(m.role)
+            val roleLabel = if (role.isNotBlank()) role else "tanpa peran tetap"
+            "${names.getValue(m.slotId)} ($roleLabel)"
         }
         val tail = room.transcript.takeLast(maxEntries.coerceAtLeast(1))
         val lines = tail.joinToString("\n") { e ->
@@ -521,6 +598,9 @@ class RelayRoomManager(
         }
         return buildString {
             append("Ringkasan room \"${room.name}\" (lanjutan, bukan awal baru).\n")
+            if (room.topic.isNotBlank()) {
+                append("Topik room: ${room.topic}\n")
+            }
             append("Anggota: $memberLines.\n")
             append("Status ronde: ${room.roundStatus}.\n")
             if (lines.isNotBlank()) {
@@ -535,8 +615,9 @@ class RelayRoomManager(
     /**
      * Konteks prompt per akun untuk R2 (koreksi R2): karena tidak ada
      * chatId native, tiap giliran relay HARUS menyisipkan konteks ini
-     * ke prompt yang dikirim ke akun [slotId] — brief/domain akun itu,
-     * daftar anggota + domain (nama live), dan riwayat pesan lokal
+     * ke prompt yang dikirim ke akun [slotId] — peran akun itu
+     * (ditentukan admin; kosong = generik dari konteks + topik),
+     * topik room, daftar anggota + peran, dan riwayat pesan lokal
      * terakhir (maks [maxHistoryEntries] entri). Inilah "chat room"
      * yang dilihat agen itu; tanpa ini tiap giliran akan kehilangan
      * konteks room.
@@ -544,8 +625,12 @@ class RelayRoomManager(
      * v1.0.13 — PARALEL + TANPA MEMORI: tidak ada lagi recall memori
      * (lengkap untuk leader / terbatas untuk anggota) dan tidak ada
      * instruksi "KEPUTUSAN:". Sebagai gantinya prompt menegaskan
-     * domain agen itu dan bahwa ia menjawab barengan dengan anggota
-     * lain — jangan menunggu mereka, jawab dari domainmu.
+     * peran agen itu dan bahwa ia menjawab barengan dengan anggota
+     * lain — jangan menunggu mereka, jawab sesuai peranmu (atau dari
+     * konteks bila tanpa peran).
+     *
+     * v1.0.18 — TANPA TEBAKAN NAMA: peran HANYA dari yang tersimpan
+     * (admin). Peran kosong = brief generik, tanpa domain apa pun.
      */
     fun memberPromptContext(
         room: RelayRoom.Room,
@@ -556,14 +641,11 @@ class RelayRoomManager(
         val member = room.members.firstOrNull { it.slotId == slotId }
             ?: throw IllegalArgumentException("Slot $slotId bukan anggota room.")
         val names = RelayRoom.Display.memberNames(room, detectedNameBySlot)
-        val myRole = RelayRoom.Domain.effectiveRole(
-            member.role, detectedNameBySlot[slotId],
-        )
+        val myRole = RelayRoom.effectiveRole(member.role)
         val others = room.members.filter { it.slotId != slotId }.joinToString(", ") { m ->
-            val role = RelayRoom.Domain.effectiveRole(
-                m.role, detectedNameBySlot[m.slotId],
-            )
-            "${names.getValue(m.slotId)} ($role)"
+            val role = RelayRoom.effectiveRole(m.role)
+            val roleLabel = if (role.isNotBlank()) " ($role)" else ""
+            "${names.getValue(m.slotId)}$roleLabel"
         }
         val tail = room.transcript.takeLast(maxHistoryEntries.coerceAtLeast(1))
         val history = tail.joinToString("\n") { e ->
@@ -572,9 +654,17 @@ class RelayRoomManager(
         }
         return buildString {
             append("Kamu berada di room relay \"${room.name}\".\n")
-            append("Domainmu: $myRole. Kerjakan dari domainmu — ")
-            append("jawabanmu dibaca bersama jawaban anggota lain yang bekerja ")
-            append("paralel di domainnya masing-masing; jangan menunggu mereka.\n")
+            if (room.topic.isNotBlank()) {
+                append("Topik room: ${room.topic}\n")
+            }
+            if (myRole.isNotBlank()) {
+                append("Peranmu: $myRole. Kerjakan sesuai peranmu — ")
+            } else {
+                append("Kamu belum punya peran tetap di room ini — jawab dari konteks ")
+                append("percakapan dan topik room. ")
+            }
+            append("Jawabanmu dibaca bersama jawaban anggota lain yang bekerja ")
+            append("paralel di bidangnya masing-masing; jangan menunggu mereka.\n")
             append("Anggota lain: $others.\n")
             if (history.isNotBlank()) {
                 append("Riwayat room sejauh ini:\n")

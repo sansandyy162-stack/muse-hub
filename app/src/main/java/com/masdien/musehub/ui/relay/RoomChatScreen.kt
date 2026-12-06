@@ -115,11 +115,12 @@ import kotlinx.coroutines.withContext
  *   supaya layar tidak pernah macet di RUNNING.
  * - Transkrip dibaca ulang dari [RoomStore] tiap 2 detik, jadi
  *   balasan + entri [Sistem] muncul begitu giliran selesai.
- * - Detail room: daftar anggota + domainnya, dan aksi "tambah
- *   anggota" untuk akun login yang belum jadi anggota. TIDAK ADA
- *   lagi leader / memori room (v1.0.13). Hapus room (v1.0.14) juga
- *   dari detail ini — tombol "Hapus room" merah → dialog konfirmasi
- *   → kembali ke daftar room.
+ * - Detail room: daftar anggota + perannya, dan aksi "tambah
+ *   anggota" untuk akun login yang belum jadi anggota. Peran tiap
+ *   anggota + topik room bisa diedit dari detail ini (v1.0.18 —
+ *   "Ubah peran & topik"). TIDAK ADA lagi leader / memori room
+ *   (v1.0.13). Hapus room (v1.0.14) juga dari detail ini — tombol
+ *   "Hapus room" merah → dialog konfirmasi → kembali ke daftar room.
  */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -579,6 +580,26 @@ fun RoomChatScreen(
                             notice = "Anggota baru ditambahkan ke room."
                         }.onFailure {
                             notice = it.message ?: "Gagal menambahkan anggota."
+                        }
+                        runCatching { refresh() }
+                    }
+                },
+                // v1.0.18: simpan peran + topik yang diedit admin —
+                // giliran berikutnya memakai peran baru ini.
+                onSaveRoles = { newTopic, newRoles ->
+                    scope.launch {
+                        val ok = runCatching {
+                            withContext(Dispatchers.IO) {
+                                manager.updateTopic(roomId, newTopic)
+                                newRoles.forEach { (slotId, role) ->
+                                    manager.updateMemberRole(roomId, slotId, role)
+                                }
+                            }
+                        }.isSuccess
+                        notice = if (ok) {
+                            "Peran & topik room disimpan."
+                        } else {
+                            "Gagal menyimpan peran & topik."
                         }
                         runCatching { refresh() }
                     }
@@ -1256,13 +1277,16 @@ private fun InputBar(
     }
 }
 
-/** Detail room — daftar anggota + domainnya, dan tambah anggota. */
+/** Detail room — daftar anggota + perannya, topik room, dan tambah anggota. */
 @Composable
 private fun RoomDetailDialog(
     room: RelayRoom.Room,
     names: Map<String, String>,
     addable: List<RelayRoomManager.MemberPreview>,
     onAddMember: (String) -> Unit,
+    // v1.0.18: simpan topik + peran yang diedit admin (topik baru,
+    // peta slotId -> peran baru).
+    onSaveRoles: (String, Map<String, String>) -> Unit,
     onDeleteRoom: () -> Unit,
     onDismiss: () -> Unit,
 ) {
@@ -1272,19 +1296,48 @@ private fun RoomDetailDialog(
     val slotLabels = remember {
         RoomDisplay.slotLabels(AccountRegistry.slots.map { it.id })
     }
+    // v1.0.18: mode edit peran + topik (draf diisi dari room saat
+    // masuk mode edit; batal = buang draf).
+    var editing by remember { mutableStateOf(false) }
+    var topicDraft by remember { mutableStateOf(room.topic) }
+    var roleDrafts by remember {
+        mutableStateOf(room.members.associate { it.slotId to it.role })
+    }
     AlertDialog(
         onDismissRequest = onDismiss,
         title = { Text(room.name) },
         text = {
-            Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+            Column(
+                verticalArrangement = Arrangement.spacedBy(12.dp),
+                modifier = Modifier.verticalScroll(rememberScrollState()),
+            ) {
                 Text(
                     text = room.activeLabel,
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.secondary,
                 )
+                if (editing) {
+                    OutlinedTextField(
+                        value = topicDraft,
+                        onValueChange = {
+                            if (it.length <= RelayRoom.MAX_TOPIC_LENGTH) topicDraft = it
+                        },
+                        label = { Text("Topik room (opsional)") },
+                        placeholder = { Text("mis. Rencana konten minggu ini") },
+                        modifier = Modifier.fillMaxWidth(),
+                        minLines = 2,
+                    )
+                } else if (room.topic.isNotBlank()) {
+                    Text(
+                        text = "Topik: ${room.topic}",
+                        style = MaterialTheme.typography.bodySmall,
+                        fontWeight = FontWeight.Bold,
+                    )
+                }
                 Text(
-                    text = "Tiap anggota mengerjakan domainnya sendiri-sendiri, " +
-                        "barengan — pesan admin dikirim ke semua anggota sekaligus.",
+                    text = "Tiap anggota menjawab sesuai perannya bila ada — " +
+                        "atau dari konteks percakapan dan topik room bila tanpa " +
+                        "peran. Pesan admin dikirim ke semua anggota sekaligus.",
                     style = MaterialTheme.typography.bodySmall,
                 )
                 room.members.forEach { member ->
@@ -1299,14 +1352,57 @@ private fun RoomDetailDialog(
                                 style = MaterialTheme.typography.titleSmall,
                                 fontWeight = FontWeight.Bold,
                             )
-                            Text(
-                                text = (if (member.role.isNotBlank()) member.role + " — " else "") +
-                                    RoomDisplay.slotLabel(member.slotId, slotLabels),
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            )
+                            if (editing) {
+                                Spacer(modifier = Modifier.height(4.dp))
+                                OutlinedTextField(
+                                    value = roleDrafts[member.slotId].orEmpty(),
+                                    onValueChange = {
+                                        if (it.length <= RelayRoom.MAX_ROLE_LENGTH) {
+                                            roleDrafts = roleDrafts + (member.slotId to it)
+                                        }
+                                    },
+                                    label = { Text("Peran (opsional)") },
+                                    placeholder = { Text("mis. penulis naskah") },
+                                    singleLine = true,
+                                    modifier = Modifier.fillMaxWidth(),
+                                )
+                            } else {
+                                Text(
+                                    text = (if (member.role.isNotBlank()) member.role else "tanpa peran tetap") +
+                                        " — " +
+                                        RoomDisplay.slotLabel(member.slotId, slotLabels),
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                            }
                         }
                     }
+                }
+                if (editing) {
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Button(
+                            onClick = {
+                                onSaveRoles(topicDraft, roleDrafts)
+                                editing = false
+                            },
+                            modifier = Modifier.weight(1f),
+                        ) { Text("Simpan peran & topik") }
+                        TextButton(
+                            onClick = {
+                                editing = false
+                                topicDraft = room.topic
+                                roleDrafts = room.members.associate { it.slotId to it.role }
+                            },
+                        ) { Text("Batal") }
+                    }
+                } else {
+                    TextButton(
+                        onClick = {
+                            topicDraft = room.topic
+                            roleDrafts = room.members.associate { it.slotId to it.role }
+                            editing = true
+                        },
+                    ) { Text("Ubah peran & topik") }
                 }
                 if (addable.isNotEmpty()) {
                     Text(
@@ -1381,7 +1477,7 @@ private data class MentionSuggestion(
     val token: String,
     /** Label baris saran (mis. "@all"). */
     val label: String,
-    /** Sublabel (mis. "Semua anggota" / peran domain). */
+    /** Sublabel (mis. "Semua anggota" / peran anggota). */
     val sublabel: String,
 )
 

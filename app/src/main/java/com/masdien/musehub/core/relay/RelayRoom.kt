@@ -23,11 +23,23 @@ import java.util.UUID
  * saat parse (tidak dibaca, tidak ditulis lagi) — migrasi aman tanpa
  * crash. Tidak ada lagi peran leader di model/UI.
  *
- * v1.0.13 — ROOM PARALEL PER-DOMAIN: tiap anggota = agen dengan
- * domainnya sendiri (lihat [Domain]). Domain di-resolve dari NAMA
- * TERDETEKSI akun (bukan slotId — slot adalah kursi tetap, nama
- * penghuninya yang bergeser, R4b), disimpan sebagai [Member.role]
- * saat room dibuat, dan dipakai sebagai brief domain tiap giliran.
+ * v1.0.13 — ROOM PARALEL: tiap anggota = agen dengan perannya
+ * sendiri (dulu peran ditebak dari NAMA TERDETEKSI akun — bukan
+ * slotId, karena slot adalah kursi tetap dan nama penghuninya yang
+ * bergeser, R4b), disimpan sebagai [Member.role] saat room dibuat,
+ * dan dipakai sebagai brief tiap giliran. Pemetaan nama→peran itu
+ * DIHAPUS di v1.0.18 (lihat di bawah).
+ *
+ * v1.0.18 (6 Des 2026 — perintah user 16:39 WIB): pemetaan
+ * nama→domain di atas DIHAPUS TOTAL. Tidak ada lagi peran yang
+ * ditebak dari nama akun. Peran tiap anggota ditentukan ADMIN
+ * (teks bebas per anggota, disimpan sebagai [Member.role], boleh
+ * kosong), ditambah topik/deskripsi room bebas ([Room.topic]).
+ * Room lama (v1.0.13–v1.0.17) tidak punya penanda peran-admin
+ * ([Room.rolesAdminSet] = false) — peran yang tersimpan di file
+ * lama adalah hasil tebakan sistem, jadi DIABAIKAN saat parse
+ * (peran jadi kosong = generik); transkrip + anggota room tetap
+ * utuh. Admin bisa mengisi peran kapan saja dari detail room.
  */
 object RelayRoom {
 
@@ -39,6 +51,9 @@ object RelayRoom {
 
     /** Panjang peran maksimum per anggota (karakter). */
     const val MAX_ROLE_LENGTH = 200
+
+    /** Panjang topik/deskripsi room maksimum (karakter). */
+    const val MAX_TOPIC_LENGTH = 500
 
     /** Status satu ronde relay di room ini. */
     enum class RoundStatus { IDLE, RUNNING }
@@ -58,11 +73,12 @@ object RelayRoom {
      * ([RelayRoomDisplay]) setiap kali di-render (header R3, kartu
      * pesan, brief). JANGAN pernah snapshot nama saat room dibuat
      * (temuan R4b, 5 Des 2026).
-     * [role] = peran teks bebas di room ini. v1.0.13: saat room dibuat
-     * otomatis, peran diisi domain agen itu ([Domain.domainFor] dari
-     * nama terdeteksi) — mis. "YouTube + FP PodClips". Bila peran
-     * kosong, prompt memakai domain live saat itu
-     * ([Domain.effectiveRole]).
+     * [role] = peran teks bebas di room ini, DITENTUKAN ADMIN (bukan
+     * ditebak dari nama akun — v1.0.18). Boleh kosong: anggota tanpa
+     * peran menjawab dari konteks percakapan dan topik room.
+     * Peran hanya berlaku bila room membawa [Room.rolesAdminSet] =
+     * true; pada room lama (tanpa penanda itu) peran tersimpan
+     * diabaikan saat parse (lihat [Room.fromJson]).
      *
      * JANGAN rename/migrasi slotId (nama proses + WebView data dir) —
      * yang diperbaiki hanya lapisan tampil.
@@ -172,57 +188,15 @@ object RelayRoom {
     }
 
     /**
-     * Domain tiap agen (v1.0.13 — revisi disetujui user 6 Des 2026
-     * 11:09 WIB). Room paralel: tiap akun mengerjakan domainnya
-     * sendiri-sendiri, barengan, tanpa tunggu-tungguan.
-     *
-     * Domain di-resolve dari NAMA TERDETEKSI akun — BUKAN slotId.
-     * Slot adalah kursi tetap (R4b): label kursi (acc_dhy/acc_elio/
-     * acc_myon) adalah nama lama, penghuninya yang bergeser
-     * (Myong→acc_dhy, Dhy→acc_elio, Elio→acc_myon). Yang stabil
-     * adalah nama orangnya, jadi pemetaan domain memakai nama depan
-     * terdeteksi (case-insensitive). Nama yang tidak dikenal -> ""
-     * (tanpa domain — anggota itu tetap jalan sebagai anggota umum).
+     * Peran efektif satu anggota untuk prompt/brief (v1.0.18):
+     * HANYA peran yang tersimpan (ditentukan admin). TIDAK ADA
+     * tebakan dari nama akun — pemetaan nama→domain v1.0.13 sudah
+     * dihapus. Peran kosong = "" (pemanggil memakai brief generik).
      */
-    object Domain {
-        /** Dhy: YouTube + FP PodClips. */
-        const val DHY = "YouTube + FP PodClips"
+    fun effectiveRole(storedRole: String): String = storedRole.trim()
 
-        /** Myong/Myon: Shopee affiliate + Neo Fix. */
-        const val MYONG = "Shopee affiliate + Neo Fix"
-
-        /** Elio: AI UGC + Shutterstock. */
-        const val ELIO = "AI UGC + Shutterstock"
-
-        /** Domain dari nama terdeteksi (nama depan, tanpa memperhatikan huruf besar-kecil). */
-        fun domainFor(detectedName: String?): String {
-            val first = detectedName?.trim()?.substringBefore(" ")
-                ?.lowercase().orEmpty()
-            return when (first) {
-                "dhy" -> DHY
-                // Nama akun ini dieja "Myon" dan "Myong" di tempat
-                // berbeda (slot acc_myon, nama tampil "Myon Asli") —
-                // terima keduanya supaya domain tidak hilang.
-                "myon", "myong" -> MYONG
-                "elio" -> ELIO
-                else -> ""
-            }
-        }
-
-        /**
-         * Peran efektif satu anggota untuk prompt/brief: peran yang
-         * tersimpan di room menang; bila kosong, pakai domain dari
-         * nama terdeteksi live saat itu; bila keduanya kosong,
-         * "anggota".
-         */
-        fun effectiveRole(storedRole: String, detectedName: String?): String {
-            val stored = storedRole.trim()
-            if (stored.isNotBlank()) return stored
-            val domain = domainFor(detectedName)
-            if (domain.isNotBlank()) return domain
-            return "anggota"
-        }
-    }
+    /** True bila anggota ini punya peran yang ditentukan admin. */
+    fun hasRole(storedRole: String): Boolean = storedRole.trim().isNotBlank()
 
     /**
      * Satu room relay.
@@ -247,6 +221,17 @@ object RelayRoom {
      *
      * [transcript] = transkrip LENGKAP room, urut waktu menaik.
      *
+     * [topic] = topik/deskripsi room, teks bebas dari admin (v1.0.18,
+     * opsional, boleh kosong) — konteks bersama untuk semua anggota.
+     *
+     * [rolesAdminSet] = true bila peran anggota di room ini sudah
+     * diputuskan admin (room v1.0.18+). Room lama (v1.0.13–v1.0.17)
+     * tidak membawa kunci ini → false: peran tersimpan di file lama
+     * adalah hasil tebakan sistem (pemetaan nama→domain yang sudah
+     * dihapus), jadi DIABAIKAN saat parse — anggota room lama
+     * berperang kosong (generik) sampai admin mengisinya dari detail
+     * room. Transkrip + anggota tetap utuh.
+     *
      * v1.0.13: TANPA LEADER (field leaderId dihapus dari model).
      * JSON room lama yang masih membawa kunci "leaderId" tetap
      * di-parse tanpa crash — kuncinya diabaikan di [fromJson].
@@ -260,6 +245,8 @@ object RelayRoom {
         val createdAt: Long,
         val updatedAt: Long,
         val roundStatus: RoundStatus = RoundStatus.IDLE,
+        val topic: String = "",
+        val rolesAdminSet: Boolean = false,
     ) {
         /** Jumlah anggota — dipakai header "N Akun Aktif" (R3). */
         val activeMemberCount: Int get() = members.size
@@ -285,6 +272,8 @@ object RelayRoom {
         fun toJson(): JSONObject = JSONObject().apply {
             put("id", id)
             put("name", name)
+            put("topic", topic)
+            put("rolesAdminSet", rolesAdminSet)
             put("members", JSONArray().apply { members.forEach { put(it.toJson()) } })
             put(
                 "threadsBySlot",
@@ -308,9 +297,17 @@ object RelayRoom {
                 val name = obj.optString("name", "")
                 if (id.isBlank() || name.isBlank()) return null
                 val members = mutableListOf<Member>()
+                // v1.0.18: peran tersimpan hanya dipakai bila room ini
+                // membawa penanda rolesAdminSet=true. Room lama (tanpa
+                // penanda) menyimpan peran hasil tebakan sistem
+                // (pemetaan nama→domain yang sudah dihapus) — peran
+                // itu DIABAIKAN, anggota jadi tanpa peran (generik).
+                val rolesAdminSet = obj.optBoolean("rolesAdminSet", false)
                 obj.optJSONArray("members")?.let { arr ->
                     for (i in 0 until arr.length()) {
-                        arr.optJSONObject(i)?.let { Member.fromJson(it) }?.let { members += it }
+                        arr.optJSONObject(i)?.let { Member.fromJson(it) }?.let {
+                            members += if (rolesAdminSet) it else it.copy(role = "")
+                        }
                     }
                 }
                 if (members.isEmpty()) return null
@@ -341,6 +338,8 @@ object RelayRoom {
                     } catch (e: IllegalArgumentException) {
                         RoundStatus.IDLE
                     },
+                    topic = obj.optString("topic", ""),
+                    rolesAdminSet = rolesAdminSet,
                     // v1.0.13: kunci "leaderId" dari room lama (v1.0.9–
                     // v1.0.12) sengaja TIDAK dibaca — diabaikan, bukan
                     // error. Room lama tetap terbuka, anggotanya tetap.
