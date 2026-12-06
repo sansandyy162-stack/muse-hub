@@ -143,6 +143,10 @@ class RelayService : Service() {
                                 override fun onTurnStarted(
                                     roomId: String, slotId: String, turnNumber: Int,
                                 ) {
+                                    // v1.0.12 — tampilan streaming live:
+                                    // kartu giliran muncul di UI begitu
+                                    // giliran dimulai.
+                                    LiveTurnStateHolder.started(roomId, slotId, turnNumber)
                                     val name = manager.displayNameFor(slotId)
                                     updateNotification(
                                         "Room \"$roomName\" — giliran $name " +
@@ -150,9 +154,27 @@ class RelayService : Service() {
                                     )
                                 }
 
+                                override fun onTurnProgress(
+                                    roomId: String, slotId: String, partialText: String,
+                                ) {
+                                    // v1.0.12 — teks parsial kumulatif
+                                    // diteruskan ke holder (UI merendernya
+                                    // live di kartu giliran).
+                                    LiveTurnStateHolder.progress(roomId, slotId, partialText)
+                                }
+
                                 override fun onTurnFinished(
                                     roomId: String, slotId: String, turnsCompleted: Int,
                                 ) {
+                                    // v1.0.12 — tandai selesai, tapi JANGAN
+                                    // clear holder di sini: UI menyembunyikan
+                                    // kartu live saat entri final sudah masuk
+                                    // transkrip (≤2 dtk lewat polling), jadi
+                                    // tidak ada jeda kartu hilang sebelum
+                                    // kartu final muncul. Bila UI tidak
+                                    // terbuka, state FINISHED tetap tersimpan
+                                    // dan diganti giliran berikutnya.
+                                    LiveTurnStateHolder.finished(roomId, slotId)
                                     val name = manager.displayNameFor(slotId)
                                     updateNotification(
                                         "Room \"$roomName\" — $name selesai " +

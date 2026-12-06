@@ -43,6 +43,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -58,6 +59,8 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import com.masdien.musehub.core.AccountRegistry
+import com.masdien.musehub.core.relay.LiveTurnState
+import com.masdien.musehub.core.relay.LiveTurnStateHolder
 import com.masdien.musehub.core.relay.RelayRoom
 import com.masdien.musehub.core.relay.RelayRoomManager
 import com.masdien.musehub.core.relay.RelayService
@@ -180,6 +183,56 @@ fun RoomChatScreen(
         if (transcriptSize > 0) runCatching { listState.scrollToItem(transcriptSize - 1) }
     }
 
+    // Tampilan streaming live (v1.0.12): kartu giliran yang sedang
+    // berjalan — teks parsial mengalir dari LiveTurnStateHolder (diisi
+    // RelayService dari callback onTurnProgress engine). Kartu ini
+    // BUKAN dari store, jadi tidak berkelahi dengan polling refresh
+    // 2 detik; polling hanya dipakai untuk mendeteksi entri final
+    // sudah masuk transkrip (lalu kartu live disembunyikan).
+    // Disembunyikan juga bila status round basi (service mati di
+    // tengah round — giliran itu tidak akan pernah selesai).
+    val liveTurn by LiveTurnStateHolder.liveTurn.collectAsState()
+    val visibleLiveTurn = remember(liveTurn, currentRoom, stale) {
+        val lt = liveTurn
+        val roomNow = currentRoom
+        if (lt == null || roomNow == null || lt.roomId != roomId || stale) null
+        else if (LiveTurnStateHolder.isTurnResolved(lt, roomNow.transcript)) null
+        else if (LiveTurnStateHolder.isStaleFinished(lt)) null
+        else lt
+    }
+    val transcriptItems = if (currentRoom != null) {
+        RoomDisplay.mapTranscript(currentRoom!!, names)
+    } else {
+        emptyList()
+    }
+
+    // Scroll ke kartu live saat giliran baru mulai / selesai — tapi
+    // JANGAN saat teks parsial bertambah (terlalu sering; itu urusan
+    // efek ikuti-teks di bawah).
+    val liveKey = visibleLiveTurn?.let { "${it.roomId}:${it.turnNumber}:${it.state}" }
+    LaunchedEffect(liveKey) {
+        if (visibleLiveTurn != null) {
+            // Kartu live ada di indeks transcriptItems.size.
+            runCatching { listState.scrollToItem(transcriptItems.size) }
+        }
+    }
+
+    // Ikuti teks yang mengalir: bila pengguna sudah di bawah, geser
+    // ke kartu live saat teks bertambah; bila ia sedang membaca pesan
+    // lama, jangan rebut scroll-nya.
+    val liveTextLength = visibleLiveTurn?.text?.length ?: 0
+    LaunchedEffect(liveTextLength) {
+        val lt = visibleLiveTurn ?: return@LaunchedEffect
+        if (lt.state != LiveTurnState.STREAMING) return@LaunchedEffect
+        val layout = listState.layoutInfo
+        val lastVisible = layout.visibleItemsInfo.lastOrNull()?.index
+            ?: return@LaunchedEffect
+        val total = layout.totalItemsCount
+        if (total > 0 && lastVisible >= total - 2) {
+            runCatching { listState.scrollToItem(total - 1) }
+        }
+    }
+
     Scaffold(
         modifier = modifier,
         topBar = {
@@ -197,10 +250,19 @@ fun RoomChatScreen(
             if (currentRoom != null) {
                 Column {
                     // Spanduk status round (berjalan / basi / terblokir).
+                    // v1.0.12: bila ada giliran yang sedang streaming,
+                    // spanduk menyebut siapa yang sedang menulis.
                     if (running && !stale) {
+                        val liveName = visibleLiveTurn?.let {
+                            names[it.slotId] ?: RelayRoom.Display.DETECTING_LABEL
+                        }
                         StatusBanner(
-                            text = "Round berjalan — giliran yang sedang streaming " +
-                                "diselesaikan dulu, lalu round berhenti.",
+                            text = if (liveName != null) {
+                                "Round berjalan — $liveName sedang menulis…"
+                            } else {
+                                "Round berjalan — giliran yang sedang streaming " +
+                                    "diselesaikan dulu, lalu round berhenti."
+                            },
                             actionLabel = "Berhenti",
                             onAction = {
                                 RelayService.stopRound(context, roomId)
@@ -345,7 +407,7 @@ fun RoomChatScreen(
                 verticalArrangement = Arrangement.Center,
             ) { androidx.compose.material3.CircularProgressIndicator() }
             else -> {
-                val items = RoomDisplay.mapTranscript(currentRoom!!, names)
+                val items = transcriptItems
                 LazyColumn(
                     state = listState,
                     modifier = Modifier
@@ -363,6 +425,24 @@ fun RoomChatScreen(
                                 AdminBubble(item)
                             is RoomDisplay.RoomMessageItem.SystemMessage ->
                                 SystemNote(item)
+                        }
+                    }
+                    // Kartu live (v1.0.12): giliran yang sedang streaming
+                    // — BUKAN entri transkrip, jadi key-nya ("live:…")
+                    // tidak akan bentrok dengan item transkrip.
+                    val live = visibleLiveTurn
+                    if (live != null) {
+                        item(key = "live:${live.roomId}:${live.turnNumber}") {
+                            StreamingMemberCard(
+                                slotId = live.slotId,
+                                displayName = names[live.slotId]
+                                    ?: RelayRoom.Display.DETECTING_LABEL,
+                                role = currentRoom!!.members
+                                    .firstOrNull { it.slotId == live.slotId }
+                                    ?.role.orEmpty(),
+                                text = live.text,
+                                streaming = live.state == LiveTurnState.STREAMING,
+                            )
                         }
                     }
                 }
@@ -580,6 +660,108 @@ private fun MemberCard(item: RoomDisplay.RoomMessageItem.MemberMessage) {
             }
         }
     }
+}
+
+/** Kartu giliran yang sedang streaming (v1.0.12) — tampilannya sama
+ * seperti [MemberCard] (border gradien, avatar, nama, peran), tapi
+ * teksnya teks parsial yang bertambah live + label "Mengetik…".
+ * Saat giliran selesai ([streaming] false), label berubah jadi
+ * "Selesai" dan kartu menunjukkan teks lengkap sampai entri final
+ * masuk transkrip (≤2 dtk) dan kartu ini disembunyikan.
+ * Bila teks masih kosong (koneksi baru dibuka, model belum mengirim
+ * apa-apa), bodi menampilkan placeholder "Mengetik…" — tidak pernah
+ * kartu kosong. */
+@Composable
+private fun StreamingMemberCard(
+    slotId: String,
+    displayName: String,
+    role: String,
+    text: String,
+    streaming: Boolean,
+) {
+    Box(
+        modifier = Modifier
+            .fillMaxWidth()
+            .background(relayGradient, RoundedCornerShape(16.dp))
+            .padding(1.5.dp),
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .background(MaterialTheme.colorScheme.surface, RoundedCornerShape(14.5.dp))
+                .padding(12.dp),
+        ) {
+            Box(
+                modifier = Modifier
+                    .size(40.dp)
+                    .clip(CircleShape)
+                    .background(Color(RoomDisplay.avatarAccentArgb(slotId))),
+                contentAlignment = Alignment.Center,
+            ) {
+                Text(
+                    text = RelayRoom.Display.avatarInitial(displayName),
+                    style = MaterialTheme.typography.titleMedium,
+                    fontWeight = FontWeight.Bold,
+                    color = Color.White,
+                )
+            }
+            Spacer(modifier = Modifier.width(10.dp))
+            Column(modifier = Modifier.weight(1f)) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text(
+                        text = displayName,
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.Bold,
+                        modifier = Modifier.weight(1f, fill = false),
+                    )
+                    Spacer(modifier = Modifier.width(6.dp))
+                    if (streaming) {
+                        TypingLabel()
+                    } else {
+                        Text(
+                            text = "Selesai",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.secondary,
+                        )
+                    }
+                }
+                if (role.isNotBlank()) {
+                    Text(
+                        text = role,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.secondary,
+                    )
+                }
+                Spacer(modifier = Modifier.height(4.dp))
+                Text(
+                    text = text.ifBlank { "Mengetik…" },
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = if (text.isBlank()) {
+                        MaterialTheme.colorScheme.onSurfaceVariant
+                    } else {
+                        MaterialTheme.colorScheme.onSurface
+                    },
+                )
+            }
+        }
+    }
+}
+
+/** Label "Mengetik" dengan titik-titik yang beranimasi. */
+@Composable
+private fun TypingLabel() {
+    var dots by remember { mutableStateOf(0) }
+    LaunchedEffect(Unit) {
+        while (true) {
+            delay(400)
+            dots = (dots + 1) % 4
+        }
+    }
+    Text(
+        text = "Mengetik" + ".".repeat(dots),
+        style = MaterialTheme.typography.labelSmall,
+        color = MaterialTheme.colorScheme.secondary,
+    )
 }
 
 /** Bubble admin/user — rata kanan, gradien ungu-biru + centang + jam. */
