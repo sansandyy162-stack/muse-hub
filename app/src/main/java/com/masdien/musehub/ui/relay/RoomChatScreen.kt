@@ -10,6 +10,7 @@ import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -1229,6 +1230,7 @@ private fun StackedAvatars(room: RelayRoom.Room, names: Map<String, String>) {
  *   *italic*, tautan biru + bisa diklik).
  * - Tekan lama isi kartu → menu [Salin] / [Balas].
  */
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun MemberCard(
     item: RoomDisplay.RoomMessageItem.MemberMessage,
@@ -1630,6 +1632,7 @@ private fun TypingLabel() {
  * kartu di bawah teks; teks dirender [RelayMarkdownText] (tautan biru
  * terang + bisa diklik); tekan lama → menu [Salin] / [Balas].
  */
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun AdminBubble(
     item: RoomDisplay.RoomMessageItem.AdminMessage,
@@ -1712,6 +1715,7 @@ private fun AdminBubble(
 }
 
 /** Catatan sistem — teks kecil di tengah. Tekan lama → [Salin] / [Balas] (v1.0.20). */
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun SystemNote(
     item: RoomDisplay.RoomMessageItem.SystemMessage,
