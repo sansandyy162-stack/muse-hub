@@ -47,6 +47,26 @@ object UpdateChecker {
     private const val KEY_LAST_VERSION = "lastVersion"
     private const val KEY_LAST_DOWNLOAD_URL = "lastDownloadUrl"
 
+    /**
+     * Toggle notifikasi update APK (v1.0.13, di Setting).
+     * Default nyala. Saat mati, [checkForUpdate] tidak menyentuh
+     * jaringan dan selalu mengembalikan null — tidak ada update
+     * yang bisa ditampilkan sebagai notifikasi.
+     */
+    private const val KEY_UPDATE_NOTIFICATIONS_ENABLED = "updateNotificationsEnabled"
+
+    /** True bila pemberitahuan update APK diizinkan (default true). */
+    fun isUpdateNotificationsEnabled(context: Context): Boolean =
+        context.applicationContext
+            .getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            .getBoolean(KEY_UPDATE_NOTIFICATIONS_ENABLED, true)
+
+    fun setUpdateNotificationsEnabled(context: Context, enabled: Boolean) {
+        context.applicationContext
+            .getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
+            .putBoolean(KEY_UPDATE_NOTIFICATIONS_ENABLED, enabled).apply()
+    }
+
     /** Cek otomatis max 1x/24 jam (audit §7.6). */
     const val CHECK_INTERVAL_MS = 24L * 60 * 60 * 1000
 
@@ -104,6 +124,9 @@ object UpdateChecker {
      * bila ada release yang lebih baru, atau null bila tidak ada update /
      * cek gagal (offline / error API — gagal diam-diam).
      *
+     * v1.0.13: bila toggle notifikasi update dimatikan di Setting,
+     * callback langsung dipanggil dengan null tanpa menyentuh jaringan.
+     *
      * Bila [force] false dan cek terakhir masih dalam 24 jam, jaringan
      * tidak disentuh dan hasil cache dipakai. Bila [force] true, jaringan
      * selalu dipakai. Kegagalan jaringan tidak dicache (cek berikutnya
@@ -115,6 +138,10 @@ object UpdateChecker {
         callback: (UpdateInfo?) -> Unit,
     ) {
         val appContext = context.applicationContext
+        if (!isUpdateNotificationsEnabled(appContext)) {
+            postResult(callback, null)
+            return
+        }
         val prefs = appContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
         if (!force) {
             val lastCheckedAt = prefs.getLong(KEY_LAST_CHECKED_AT, 0L)

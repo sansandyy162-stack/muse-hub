@@ -37,7 +37,7 @@ private val LightScheme = lightColorScheme(
 /**
  * True bila skema GELAP sedang aktif. Dikenali dari warna background
  * skema (kedua skema memakai background yang berbeda) — bukan dari
- * sistem, karena tema Muse Hub dikendalikan toggle di drawer, bukan
+ * sistem, karena tema Muse Hub dikendalikan toggle di Setting, bukan
  * mengikuti sistem. Dipakai komponen yang butuh warna eksplisit
  * per-tema (mis. latar tab aktif di ChatScreen).
  */
@@ -46,8 +46,31 @@ fun isDarkScheme(): Boolean =
     MaterialTheme.colorScheme.background == MuseHubColors.DarkBackground
 
 /**
+ * Pilihan tema di Setting (v1.0.13). Disimpan sebagai boolean
+ * gelap/terang di prefs yang sama dengan sebelumnya
+ * ([com.masdien.musehub.ui.chat.ChatActivity.THEME_PREFS],
+ * kunci `dark_theme`) supaya ChatActivity di proses lain membaca
+ * tema yang sama tanpa perubahan di sana. Pilihan "System" sengaja
+ * TIDAK ditambah: penyimpanannya boolean, dan mengubahnya ke
+ * tiga-keadaan butuh menyentuh ChatActivity (di luar ruang lingkup
+ * v1.0.13).
+ */
+enum class ThemeMode {
+    DARK,
+    LIGHT;
+
+    /** True bila mode ini gelap. */
+    fun isDark(): Boolean = this == DARK
+
+    companion object {
+        /** Mode dari boolean simpanan (true = gelap, default). */
+        fun of(darkTheme: Boolean): ThemeMode = if (darkTheme) DARK else LIGHT
+    }
+}
+
+/**
  * Tema Muse Hub. Dark neon adalah tema utama (default); light tersedia
- * lewat toggle di drawer. [darkTheme] null = ikut sistem.
+ * lewat toggle di Setting. [darkTheme] null = ikut sistem.
  */
 @Composable
 fun MuseHubTheme(
