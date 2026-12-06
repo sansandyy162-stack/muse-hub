@@ -17,10 +17,14 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.ArrowBack
+import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Groups
+import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.ExtendedFloatingActionButton
 import androidx.compose.material3.Icon
@@ -51,6 +55,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.masdien.musehub.core.CrashLog
 import com.masdien.musehub.core.relay.RelayRoom
+import com.masdien.musehub.core.relay.RelayRoomDeletion
 import com.masdien.musehub.ui.theme.MuseHubColors
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -63,6 +68,12 @@ import kotlinx.coroutines.withContext
  * anggota), cuplikan pesan terakhir + jam, dan lencana "Round berjalan"
  * bila statusnya RUNNING. Ketuk baris → layar chat room.
  * Tombol "Buat room" → layar buat room (verifikasi identitas dulu).
+ *
+ * Hapus room (v1.0.14): menu titik-tiga di tiap baris → "Hapus room"
+ * → dialog konfirmasi (nama room + peringatan tidak bisa dibatalkan).
+ * Hapus HANYA atas perintah user di sini / di detail room — tidak ada
+ * hapus otomatis. Bila round sedang berjalan di room itu, round
+ * dihentikan dulu sebelum room dihapus ([RelayRoomDeletion]).
  */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -76,6 +87,12 @@ fun RoomListScreen(
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val clipboard = LocalClipboardManager.current
+    // v1.0.14: salinan lokal daftar room — hapus room menghilangkan
+    // barisnya dari daftar ini tanpa menunggu navigasi ulang (daftar
+    // dimuat ulang penuh tiap kali layar daftar dibuka).
+    var shownRooms by remember(rooms) { mutableStateOf(rooms) }
+    // v1.0.14: room yang menunggu konfirmasi hapus (dialog).
+    var pendingDelete by remember { mutableStateOf<RelayRoom.Room?>(null) }
     // v1.0.10: jejak crash terakhir (diagnostik tindak lanjut crash
     // live saat buat relay) — dibaca sekali saat layar dibuka.
     var crashLog by remember { mutableStateOf<String?>(null) }
@@ -133,7 +150,7 @@ fun RoomListScreen(
                     )
                 }
             }
-            if (rooms.isEmpty()) {
+            if (shownRooms.isEmpty()) {
             Column(
                 modifier = Modifier
                     .fillMaxSize()
@@ -169,8 +186,12 @@ fun RoomListScreen(
                     .padding(horizontal = 16.dp, vertical = 12.dp),
                 verticalArrangement = Arrangement.spacedBy(12.dp),
             ) {
-                items(rooms, key = { it.id }) { room ->
-                    RoomListItem(room = room, onClick = { onOpenRoom(room.id) })
+                items(shownRooms, key = { it.id }) { room ->
+                    RoomListItem(
+                        room = room,
+                        onClick = { onOpenRoom(room.id) },
+                        onDeleteRequest = { pendingDelete = room },
+                    )
                 }
             }
         }
@@ -193,6 +214,41 @@ fun RoomListScreen(
                 onDismiss = { showCrashDialog = false },
             )
         }
+
+        // v1.0.14: dialog konfirmasi hapus room — SELALU muncul
+        // sebelum hapus (aksi destruktif, tidak bisa dibatalkan).
+        if (pendingDelete != null) {
+            val target = pendingDelete!!
+            DeleteRoomDialog(
+                roomName = target.name,
+                isRunning = target.roundStatus == RelayRoom.RoundStatus.RUNNING,
+                onConfirm = {
+                    pendingDelete = null
+                    scope.launch {
+                        val ok = runCatching {
+                            withContext(Dispatchers.IO) {
+                                RelayRoomDeletion.forContext(context).deleteRoom(target.id)
+                            }
+                        }.getOrDefault(false)
+                        if (ok) {
+                            shownRooms = shownRooms.filter { it.id != target.id }
+                            Toast.makeText(
+                                context,
+                                "Room \"${target.name}\" dihapus.",
+                                Toast.LENGTH_SHORT,
+                            ).show()
+                        } else {
+                            Toast.makeText(
+                                context,
+                                "Gagal menghapus room \"${target.name}\".",
+                                Toast.LENGTH_SHORT,
+                            ).show()
+                        }
+                    }
+                },
+                onDismiss = { pendingDelete = null },
+            )
+        }
     }
 }
 
@@ -201,7 +257,11 @@ fun RoomListScreen(
 private fun RoomListItem(
     room: RelayRoom.Room,
     onClick: () -> Unit,
+    onDeleteRequest: () -> Unit,
 ) {
+    // v1.0.14: menu titik-tiga per baris — satu-satunya jalan hapus
+    // dari daftar (ketuk baris tetap membuka chat room).
+    var showMenu by remember { mutableStateOf(false) }
     val last = RoomDisplay.lastMessage(room)
     Card(
         onClick = onClick,
@@ -236,6 +296,25 @@ private fun RoomListItem(
                         )
                     }
                 }
+                IconButton(onClick = { showMenu = true }) {
+                    Icon(Icons.Filled.MoreVert, contentDescription = "Opsi room")
+                }
+                DropdownMenu(
+                    expanded = showMenu,
+                    onDismissRequest = { showMenu = false },
+                ) {
+                    DropdownMenuItem(
+                        text = { Text("Hapus room") },
+                        leadingIcon = {
+                            Icon(
+                                Icons.Filled.Delete,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.error,
+                            )
+                        },
+                        onClick = { showMenu = false; onDeleteRequest() },
+                    )
+                }
             }
             Spacer(modifier = Modifier.height(4.dp))
             Text(
@@ -267,6 +346,46 @@ private fun RoomListItem(
             }
         }
     }
+}
+
+/**
+ * Dialog konfirmasi hapus room (v1.0.14) — dipakai daftar room dan
+ * detail room. SELALU tampil sebelum hapus: nama room + peringatan
+ * tidak bisa dibatalkan (+ catatan round dihentikan dulu bila sedang
+ * berjalan). Tombol "Hapus" merah (destruktif), "Batal" aman.
+ */
+@Composable
+internal fun DeleteRoomDialog(
+    roomName: String,
+    isRunning: Boolean,
+    onConfirm: () -> Unit,
+    onDismiss: () -> Unit,
+) {
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("Hapus room \"$roomName\"?") },
+        text = {
+            Text(
+                text = "Room beserta seluruh transkripnya akan dihapus " +
+                    "permanen dan tidak bisa dibatalkan." +
+                    if (isRunning) {
+                        " Round yang sedang berjalan di room ini akan " +
+                            "dihentikan dulu."
+                    } else {
+                        ""
+                    },
+                style = MaterialTheme.typography.bodyMedium,
+            )
+        },
+        confirmButton = {
+            TextButton(onClick = onConfirm) {
+                Text("Hapus", color = MaterialTheme.colorScheme.error)
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) { Text("Batal") }
+        },
+    )
 }
 
 /**

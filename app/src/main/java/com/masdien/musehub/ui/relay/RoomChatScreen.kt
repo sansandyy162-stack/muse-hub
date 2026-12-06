@@ -61,6 +61,7 @@ import com.masdien.musehub.core.AccountRegistry
 import com.masdien.musehub.core.relay.LiveTurnState
 import com.masdien.musehub.core.relay.LiveTurnStateHolder
 import com.masdien.musehub.core.relay.RelayRoom
+import com.masdien.musehub.core.relay.RelayRoomDeletion
 import com.masdien.musehub.core.relay.RelayRoomManager
 import com.masdien.musehub.core.relay.RelayService
 import com.masdien.musehub.ui.theme.MuseHubColors
@@ -104,7 +105,9 @@ import kotlinx.coroutines.withContext
  *   balasan + entri [Sistem] muncul begitu giliran selesai.
  * - Detail room: daftar anggota + domainnya, dan aksi "tambah
  *   anggota" untuk akun login yang belum jadi anggota. TIDAK ADA
- *   lagi leader / memori room (v1.0.13).
+ *   lagi leader / memori room (v1.0.13). Hapus room (v1.0.14) juga
+ *   dari detail ini — tombol "Hapus room" merah → dialog konfirmasi
+ *   → kembali ke daftar room.
  */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -131,6 +134,8 @@ fun RoomChatScreen(
     var notice by remember { mutableStateOf<String?>(null) }
     var showPlusMenu by remember { mutableStateOf(false) }
     var showDetail by remember { mutableStateOf(false) }
+    // v1.0.14: dialog konfirmasi hapus room (dari detail room).
+    var showDeleteConfirm by remember { mutableStateOf(false) }
     var roomMissing by remember { mutableStateOf(false) }
 
     suspend fun refresh() {
@@ -490,7 +495,36 @@ fun RoomChatScreen(
                         runCatching { refresh() }
                     }
                 },
+                // v1.0.14: hapus room dari detail — dialog konfirmasi
+                // dulu (DeleteRoomDialog), baru benar-benar dihapus.
+                onDeleteRoom = { showDetail = false; showDeleteConfirm = true },
                 onDismiss = { showDetail = false },
+            )
+        }
+
+        // v1.0.14: konfirmasi hapus room — setelah terhapus, kembali
+        // ke daftar room (room ini sudah tidak ada lagi).
+        if (showDeleteConfirm && currentRoom != null) {
+            val target = currentRoom!!
+            DeleteRoomDialog(
+                roomName = target.name,
+                isRunning = target.roundStatus == RelayRoom.RoundStatus.RUNNING,
+                onConfirm = {
+                    showDeleteConfirm = false
+                    scope.launch {
+                        val ok = runCatching {
+                            withContext(Dispatchers.IO) {
+                                RelayRoomDeletion.forContext(context).deleteRoom(roomId)
+                            }
+                        }.getOrDefault(false)
+                        if (ok) {
+                            onBack()
+                        } else {
+                            notice = "Gagal menghapus room \"${target.name}\"."
+                        }
+                    }
+                },
+                onDismiss = { showDeleteConfirm = false },
             )
         }
     }
@@ -940,6 +974,7 @@ private fun RoomDetailDialog(
     names: Map<String, String>,
     addable: List<RelayRoomManager.MemberPreview>,
     onAddMember: (String) -> Unit,
+    onDeleteRoom: () -> Unit,
     onDismiss: () -> Unit,
 ) {
     // Label kursi netral (R4, 6 Des 00:43 WIB): suffix slot mentah
@@ -1039,6 +1074,14 @@ private fun RoomDetailDialog(
         },
         confirmButton = {
             TextButton(onClick = onDismiss) { Text("Tutup") }
+        },
+        // v1.0.14: hapus room dari detail — destruktif, jadi tombolnya
+        // merah; kliknya hanya membuka dialog konfirmasi (bukan
+        // langsung menghapus).
+        dismissButton = {
+            TextButton(onClick = onDeleteRoom) {
+                Text("Hapus room", color = MaterialTheme.colorScheme.error)
+            }
         },
     )
 }
