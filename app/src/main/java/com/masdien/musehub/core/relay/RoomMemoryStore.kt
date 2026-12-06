@@ -111,8 +111,8 @@ class RoomMemoryStore(private val storeFile: File) {
     /**
      * Cari tombstone: fakta yang DI-RETRACT di room ini dengan teks
      * yang sama persis (setelah [RoomMemory.normalizeText]) dan
-     * kategori yang sama. Dipakai [RelayRoomManager.recordMemory]
-     * untuk menolak pencatatan ulang pernyataan yang pernah ditarik
+     * kategori yang sama. Dipakai (model lama v1.0.9–v1.0.12) untuk
+     * menolak pencatatan ulang pernyataan yang pernah ditarik
      * (ala Ingatan RETRACTION.md — pencocokan sengaja EKSAK, bukan
      * fuzzy, supaya koreksi nilai tetap bisa dicatat).
      */

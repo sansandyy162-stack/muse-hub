@@ -96,11 +96,11 @@ object RoomMemory {
     /**
      * Satu fakta memori room.
      *
-     * [source] = asal pencatatan: "usulan leader" (leader mengusulkan
-     * di chatnya), "pesan ditandai keputusan" (pesan ditandai user /
-     * API [RelayRoomManager.recordDecision]), atau "KEPUTUSAN: dari
-     * balasan leader" (hook engine). [createdBy] = slotId leader yang
-     * mencatat, atau "admin" bila user yang mencatat langsung.
+     * [source] = asal pencatatan (model lama v1.0.9–v1.0.12, tidak
+     * dipakai lagi sejak v1.0.13 — room tanpa leader/memori):
+     * "usulan leader", "pesan ditandai keputusan", atau "KEPUTUSAN:
+     * dari balasan leader". [createdBy] = slotId pencatat, atau
+     * "admin" bila user yang mencatat langsung.
      * [tags] = tag scoping: "keputusan", "peran:<peran>",
      * "topik:<topik>"; TANPA tag = fakta umum (terlihat semua anggota).
      * [reviewDate] = tanggal tinjau (epoch ms); fakta yang lewat
