@@ -7,6 +7,7 @@ import com.masdien.musehub.core.native.MuseAuthClient
 import com.masdien.musehub.core.native.MuseGatewayCreds
 import com.masdien.musehub.core.native.MuseNoiseClient
 import com.masdien.musehub.core.native.NativeOutcome
+import com.masdien.musehub.core.native.NoiseReplyClient
 import com.masdien.musehub.core.native.OkHttpMuseHttpClient
 import com.masdien.musehub.core.native.OkHttpNoiseSocketFactory
 
@@ -52,19 +53,44 @@ import com.masdien.musehub.core.native.OkHttpNoiseSocketFactory
  * / thread worker [RelayService]).
  */
 class NativeRelayMemberSender(
-    context: Context,
+    // Nullable supaya bisa di-unit-test di JVM murni (test menyuntik
+    // cookieReader sendiri dan tidak pernah memakai context ini).
+    // Produksi selalu meneruskan context aplikasi asli.
+    context: Context?,
     private val authClient: MuseAuthClient = MuseAuthClient(OkHttpMuseHttpClient()),
-    private val noiseClient: MuseNoiseClient = MuseNoiseClient(OkHttpNoiseSocketFactory()),
+    private val noiseClient: NoiseReplyClient = MuseNoiseClient(OkHttpNoiseSocketFactory()),
     /** Baca header cookie akun dari file WebView-nya (disuntik untuk test). */
     private val cookieReader: (String) -> String? = { slotId ->
-        AccountCookieReader(context.applicationContext).readCookieHeader(slotId)
+        val ctx = requireNotNull(context) { "NativeRelayMemberSender butuh Context untuk membaca cookie." }
+        AccountCookieReader(ctx.applicationContext).readCookieHeader(slotId)
     },
+    /** Jeda sebelum retry giliran (disuntik untuk test — 0 di test). */
+    private val retryDelayMs: Long = RETRY_DELAY_MS,
+    /** Tidur retry (disuntik untuk test — no-op di test). */
+    private val sleeper: (Long) -> Unit = { Thread.sleep(it) },
 ) : RelayMemberSender {
 
     companion object {
         /** Pesan bila cookie sesi akun tidak ditemukan. */
         const val NO_COOKIE_MESSAGE =
             "Cookie sesi Muse tidak ditemukan — buka akun di WebView dan login dulu"
+
+        /**
+         * v1.0.15 — SATU retry per giliran bila koneksi WS gagal
+         * (bukti live 6 Des 13:41 WIB: giliran Elio gagal padahal
+         * Myong + Dhy di siaran yang sama berhasil — kegagalan WS
+         * dua percobaan di koneksi data seluler yang lemah bersifat
+         * transien). Retry memakai kredensial SEGAR (forceRefresh)
+         * setelah jeda singkat, supaya lease/token basi sesaat tidak
+         * mengulang kegagalan yang sama. Hanya kegagalan koneksi WS
+         * yang di-retry — NeedsAuth / approval / kegagalan kirim
+         * TIDAK (mengulanginya tidak ada gunanya / berbahaya).
+         */
+        const val RETRY_DELAY_MS = 3_000L
+
+        /** True bila pesan outcome ini adalah kegagalan koneksi WS. */
+        fun isWsConnectFailure(message: String): Boolean =
+            message.startsWith("Koneksi WebSocket Noise gagal")
     }
 
     override fun sendTurn(
@@ -77,9 +103,7 @@ class NativeRelayMemberSender(
         } catch (e: Exception) {
             null
         } ?: return RelayTurnResult.Failed(NO_COOKIE_MESSAGE)
-        val getCreds: (Boolean) -> NativeOutcome<MuseGatewayCreds> =
-            { force -> authClient.fetchGatewayCreds(cookie, force) }
-        val sent = noiseClient.sendAndStreamReplyDetailed(getCreds, prompt, onProgress)
+        val sent = sendWithOneWsRetry(cookie, prompt, onProgress)
         return when (val outcome = sent.outcome) {
             is NativeOutcome.Ok ->
                 RelayTurnResult.Replied(outcome.data)
@@ -90,7 +114,43 @@ class NativeRelayMemberSender(
             is NativeOutcome.FallbackWebView ->
                 RelayTurnResult.Failed(outcome.message)
             is NativeOutcome.NeedsApproval ->
-                denyAndResume(getCreds, outcome, onProgress)
+                denyAndResume(
+                    getCreds = { force -> authClient.fetchGatewayCreds(cookie, force) },
+                    outcome = outcome,
+                    onProgress = onProgress,
+                )
+        }
+    }
+
+    /**
+     * Kirim sekali; bila gagal karena koneksi WS tidak terbentuk,
+     * tunggu [retryDelayMs] lalu kirim SEKALI lagi dengan kredensial
+     * segar (forceRefresh). Semua outcome lain langsung dikembalikan
+     * (termasuk NeedsAuth dan NeedsApproval — yang terakhir ditangani
+     * [denyAndResume] oleh pemanggil).
+     */
+    private fun sendWithOneWsRetry(
+        cookie: String,
+        prompt: String,
+        onProgress: ((String) -> Unit)?,
+    ) = run {
+        val first = noiseClient.sendAndStreamReplyDetailed(
+            getCreds = { force -> authClient.fetchGatewayCreds(cookie, force) },
+            prompt = prompt,
+            onProgress = onProgress,
+        )
+        val firstOutcome = first.outcome
+        if (firstOutcome is NativeOutcome.FallbackWebView &&
+            isWsConnectFailure(firstOutcome.message)
+        ) {
+            sleeper(retryDelayMs)
+            noiseClient.sendAndStreamReplyDetailed(
+                getCreds = { authClient.fetchGatewayCreds(cookie, true) },
+                prompt = prompt,
+                onProgress = onProgress,
+            )
+        } else {
+            first
         }
     }
 

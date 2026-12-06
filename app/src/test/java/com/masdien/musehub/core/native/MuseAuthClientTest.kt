@@ -468,4 +468,45 @@ class MuseAuthClientTest {
         assertOutcomeOk(client.fetchGatewayCreds(COOKIE, forceRefresh = true))
         assertTrue(fake.totalCalls > callsAfterFirst)
     }
+
+    @Test
+    fun cache_concurrentAccessFromParallelTurns_isSafe() {
+        // v1.0.15: sejak round paralel v1.0.13, SATU MuseAuthClient
+        // dipakai BERSAMA oleh semua thread giliran (satu
+        // NativeRelayMemberSender per engine). Cache HashMap biasa
+        // yang dibaca/ditulis 3 thread bersamaan bisa rusak internal
+        // / melempar ConcurrentModificationException — kandidat
+        // penyebab crash live saat siaran paralel (6 Des 13:41 WIB).
+        // 10 thread x cookie berbeda, masing-masing 3x fetch — semua
+        // harus Ok, tanpa exception apa pun.
+        val stubByUrl = mapOf(
+            WAKE to ok("{}"),
+            LEASE to ok("""{"status":"assigned","gatewayUrl":"https://gw1.metaaivm.com","vmId":"vm-123","vmName":"vm-name-1"}"""),
+            TOKEN to ok("""{"token":"dummy-auth-token"}"""),
+            NOTARY to ok("""{"notaryToken":"dummy-notary"}"""),
+        )
+        val http = object : MuseHttpClient {
+            override fun post(request: HttpRequest): HttpResponse =
+                stubByUrl[request.url]
+                    ?: throw IOException("fake: no stub for ${request.url}")
+        }
+        val client = MuseAuthClient(http, FakeClock())
+        val errors = java.util.Collections.synchronizedList(mutableListOf<Throwable>())
+        val threads = (0 until 10).map { i ->
+            Thread {
+                try {
+                    repeat(3) {
+                        val outcome = client.fetchGatewayCreds("session=cookie-$i")
+                        assertOutcomeOk(outcome)
+                    }
+                } catch (e: Throwable) {
+                    errors += e
+                }
+            }
+        }
+        threads.forEach { it.start() }
+        threads.forEach { it.join(30_000) }
+        assertTrue("tidak ada thread yang masih jalan", threads.none { it.isAlive })
+        assertTrue("tidak ada exception di thread mana pun: $errors", errors.isEmpty())
+    }
 }

@@ -2,6 +2,7 @@ package com.masdien.musehub.core.native
 
 import java.io.IOException
 import java.security.MessageDigest
+import java.util.concurrent.ConcurrentHashMap
 
 /**
  * Jam yang bisa disuntik — supaya test cache bisa memajukan waktu
@@ -86,9 +87,19 @@ class MuseAuthClient(
 
     private data class CachedCreds(val creds: MuseGatewayCreds, val expiresAtMs: Long)
 
-    // Cache per kunci cookie (satu akun = satu kunci; proses :acc_*
-    // sudah terisolasi per akun, jadi map ini praktis berisi satu entri).
-    private val cache = mutableMapOf<String, CachedCreds>()
+    // Cache per kunci cookie (satu akun = satu kunci).
+    //
+    // v1.0.15 — HARUS ConcurrentHashMap: sejak round paralel v1.0.13,
+    // SATU instance MuseAuthClient dipakai BERSAMA oleh semua thread
+    // giliran (satu NativeRelayMemberSender per engine, satu thread
+    // per anggota). HashMap biasa yang dibaca/ditulis 3 thread
+    // bersamaan bisa rusak internal / melempar
+    // ConcurrentModificationException — kandidat penyebab crash live
+    // saat siaran paralel (banner CrashLog, room "Muse Hub", 6 Des
+    // 13:41 WIB). ConcurrentHashMap membuat get/put/remove aman;
+    // check-then-fetch tetap racy tapi tidak berbahaya (paling buruk
+    // dua thread fetch kredensial yang sama, hasilnya identik).
+    private val cache = ConcurrentHashMap<String, CachedCreds>()
 
     /**
      * Pengamat sub-langkah (M4, diagnostik saja). Ditulis/dibersihkan
@@ -169,7 +180,14 @@ class MuseAuthClient(
         val result = fetchGatewayCredsUncached(cookieHeader)
         if (result is NativeOutcome.Ok) {
             cache[key] = CachedCreds(result.data, clock.nowMillis() + CREDS_CACHE_TTL_MS)
-            if (cache.size > 64) cache.clear()
+            // Batas ukuran: buang SATU entri sembarang bila kebablasan
+            // (bukan clear() menyeluruh — di bawah konkurensi, clear()
+            // sambil thread lain membaca bisa membuang entri yang baru
+            // saja ditulis; dan dengan ≤10 akun batas ini praktis
+            // tidak pernah tercapai).
+            if (cache.size > 64) {
+                cache.keys.firstOrNull()?.let { cache.remove(it) }
+            }
         }
         return result
     }

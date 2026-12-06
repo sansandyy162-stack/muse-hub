@@ -57,9 +57,12 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.text.TextRange
+import androidx.compose.ui.text.input.TextFieldValue
 import com.masdien.musehub.core.AccountRegistry
 import com.masdien.musehub.core.relay.LiveTurnState
 import com.masdien.musehub.core.relay.LiveTurnStateHolder
+import com.masdien.musehub.core.relay.RelayEngine
 import com.masdien.musehub.core.relay.RelayRoom
 import com.masdien.musehub.core.relay.RelayRoomDeletion
 import com.masdien.musehub.core.relay.RelayRoomManager
@@ -130,7 +133,9 @@ fun RoomChatScreen(
     var addable by remember {
         mutableStateOf<List<RelayRoomManager.MemberPreview>>(emptyList())
     }
-    var message by remember { mutableStateOf("") }
+    // v1.0.15: TextFieldValue (bukan String) supaya popup @mention
+    // bisa menyisipkan "@Nama" tepat di posisi kursor.
+    var message by remember { mutableStateOf(TextFieldValue("")) }
     var notice by remember { mutableStateOf<String?>(null) }
     var showPlusMenu by remember { mutableStateOf(false) }
     var showDetail by remember { mutableStateOf(false) }
@@ -181,7 +186,7 @@ fun RoomChatScreen(
 
     val currentRoom = room
     val sendState = if (currentRoom != null) {
-        RoomDisplay.sendState(currentRoom, otherRunningRoom, message)
+        RoomDisplay.sendState(currentRoom, otherRunningRoom, message.text)
     } else {
         RoomDisplay.SendState.EmptyMessage
     }
@@ -253,6 +258,13 @@ fun RoomChatScreen(
         if (total > 0 && lastVisible >= total - 2) {
             runCatching { listState.scrollToItem(total - 1) }
         }
+    }
+
+    // Saran @mention (v1.0.15): saat pengguna sedang mengetik "@..."
+    // di kolom input, tampilkan popup berisi @all + nama-nama anggota;
+    // ketuk untuk menyisipkan mention di posisi kursor.
+    val mentionState = remember(message, currentRoom, names) {
+        computeMentionState(message, currentRoom, names)
     }
 
     Scaffold(
@@ -340,15 +352,26 @@ fun RoomChatScreen(
                             modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp),
                         )
                     }
+                    // Popup saran @mention (v1.0.15): muncul saat
+                    // pengguna mengetik "@..." — ketuk untuk menyisipkan.
+                    if (mentionState.suggestions.isNotEmpty() && mentionState.atIndex != null) {
+                        val atIdx = mentionState.atIndex
+                        MentionSuggestionPopup(
+                            suggestions = mentionState.suggestions,
+                            onPick = { token ->
+                                message = insertMention(message, atIdx, token)
+                            },
+                        )
+                    }
                     InputBar(
                         message = message,
                         onMessageChange = { message = it; notice = null },
                         sendEnabled = sendState == RoomDisplay.SendState.Ready,
                         onSend = {
-                            val text = message.trim()
+                            val text = message.text.trim()
                             if (text.isEmpty()) return@InputBar
                             RelayService.startRound(context, roomId, text)
-                            message = ""
+                            message = TextFieldValue("")
                             notice = "Round dimulai — balasan tiap anggota muncul di sini."
                             scope.launch { refresh() }
                         },
@@ -447,7 +470,18 @@ fun RoomChatScreen(
                             is RoomDisplay.RoomMessageItem.MemberMessage ->
                                 MemberCard(item)
                             is RoomDisplay.RoomMessageItem.AdminMessage ->
-                                AdminBubble(item)
+                                AdminBubble(
+                                    item = item,
+                                    // v1.0.15: siapa yang dituju pesan ini
+                                    // ("Ditujukan ke: Dhy" / "Semua anggota");
+                                    // null bila broadcast tanpa mention.
+                                    targetLabel = RelayEngine.targetDescription(
+                                        item.text,
+                                        currentRoom.members,
+                                        names,
+                                        names,
+                                    ),
+                                )
                             is RoomDisplay.RoomMessageItem.SystemMessage ->
                                 SystemNote(item)
                         }
@@ -811,7 +845,11 @@ private fun TypingLabel() {
 
 /** Bubble admin/user — rata kanan, gradien ungu-biru + centang + jam. */
 @Composable
-private fun AdminBubble(item: RoomDisplay.RoomMessageItem.AdminMessage) {
+private fun AdminBubble(
+    item: RoomDisplay.RoomMessageItem.AdminMessage,
+    /** Label "Ditujukan ke" (v1.0.15) — null bila broadcast tanpa mention. */
+    targetLabel: String? = null,
+) {
     Row(
         modifier = Modifier.fillMaxWidth(),
         horizontalArrangement = Arrangement.End,
@@ -823,6 +861,15 @@ private fun AdminBubble(item: RoomDisplay.RoomMessageItem.AdminMessage) {
                 .padding(horizontal = 14.dp, vertical = 10.dp),
         ) {
             Column {
+                if (targetLabel != null) {
+                    Text(
+                        text = "Ditujukan ke: $targetLabel",
+                        style = MaterialTheme.typography.labelSmall,
+                        fontWeight = FontWeight.Bold,
+                        color = Color.White.copy(alpha = 0.75f),
+                    )
+                    Spacer(modifier = Modifier.height(4.dp))
+                }
                 Text(
                     text = item.text,
                     style = MaterialTheme.typography.bodyMedium,
@@ -902,8 +949,8 @@ private fun StatusBanner(
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun InputBar(
-    message: String,
-    onMessageChange: (String) -> Unit,
+    message: TextFieldValue,
+    onMessageChange: (TextFieldValue) -> Unit,
     sendEnabled: Boolean,
     onSend: () -> Unit,
     onPlusClick: () -> Unit,
@@ -1084,4 +1131,123 @@ private fun RoomDetailDialog(
             }
         },
     )
+}
+
+/** Satu baris saran @mention di popup composer. */
+private data class MentionSuggestion(
+    /** Token yang disisipkan (tanpa "@", mis. "all" / "Dhy"). */
+    val token: String,
+    /** Label baris saran (mis. "@all"). */
+    val label: String,
+    /** Sublabel (mis. "Semua anggota" / peran domain). */
+    val sublabel: String,
+)
+
+/** Hasil pemindaian "@..." yang sedang diketik di composer. */
+private data class MentionState(
+    /** Indeks "@" yang sedang diketik (null bila tidak ada). */
+    val atIndex: Int?,
+    val suggestions: List<MentionSuggestion>,
+)
+
+/**
+ * Pindai "@..." yang sedang diketik di [value] (v1.0.15, murni —
+ * tanpa I/O): "@" terakhir sebelum kursor yang diawali awal teks /
+ * spasi, dan query sesudahnya belum mengandung spasi. Kandidat:
+ * "@all" + nama depan tiap anggota yang namanya sudah terdeteksi
+ * (anggota "Mendeteksi…" dilewati — tidak bisa di-mention dengan
+ * nama). Query kosong → semua kandidat; bila ada query, saring
+ * berdasarkan awalan token (case-insensitive).
+ */
+private fun computeMentionState(
+    value: TextFieldValue,
+    room: RelayRoom.Room?,
+    names: Map<String, String>,
+): MentionState {
+    val cursor = value.selection.start.coerceIn(0, value.text.length)
+    val before = value.text.substring(0, cursor)
+    val atIndex = before.lastIndexOf('@')
+    if (room == null || atIndex < 0) return MentionState(null, emptyList())
+    // "@" harus diawali awal teks / spasi / baris baru — bukan bagian
+    // kata lain (mis. alamat email).
+    if (atIndex > 0) {
+        val prev = before[atIndex - 1]
+        if (!prev.isWhitespace()) return MentionState(null, emptyList())
+    }
+    val query = before.substring(atIndex + 1)
+    if (query.any { it.isWhitespace() } || query.any { !it.isLetterOrDigit() }) {
+        return MentionState(null, emptyList())
+    }
+    val candidates = buildList {
+        add(MentionSuggestion("all", "@all", "Semua anggota"))
+        room.members.forEach { member ->
+            val display = names[member.slotId]
+                ?: RelayRoom.Display.DETECTING_LABEL
+            if (display == RelayRoom.Display.DETECTING_LABEL) return@forEach
+            val firstName = display.substringBefore(" ").trim()
+            if (firstName.isBlank()) return@forEach
+            add(
+                MentionSuggestion(
+                    token = firstName,
+                    label = "@$firstName",
+                    sublabel = if (member.role.isNotBlank()) member.role else display,
+                ),
+            )
+        }
+    }
+    val filtered = if (query.isEmpty()) {
+        candidates
+    } else {
+        candidates.filter { it.token.startsWith(query, ignoreCase = true) }
+    }
+    return MentionState(atIndex, filtered)
+}
+
+/** Sisipkan "@token " menggantikan "@..." yang sedang diketik. */
+private fun insertMention(value: TextFieldValue, atIndex: Int, token: String): TextFieldValue {
+    val cursor = value.selection.start.coerceIn(0, value.text.length)
+    val replacement = "@$token "
+    val newText = value.text.substring(0, atIndex) + replacement + value.text.substring(cursor)
+    val newCursor = atIndex + replacement.length
+    return TextFieldValue(newText, TextRange(newCursor))
+}
+
+/** Popup saran @mention di atas kolom input. */
+@Composable
+private fun MentionSuggestionPopup(
+    suggestions: List<MentionSuggestion>,
+    onPick: (String) -> Unit,
+) {
+    Surface(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 12.dp),
+        shape = RoundedCornerShape(12.dp),
+        color = MaterialTheme.colorScheme.surfaceVariant,
+        tonalElevation = 4.dp,
+    ) {
+        Column(modifier = Modifier.padding(vertical = 4.dp)) {
+            suggestions.forEach { suggestion ->
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clickable { onPick(suggestion.token) }
+                        .padding(horizontal = 16.dp, vertical = 8.dp),
+                ) {
+                    Text(
+                        text = suggestion.label,
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.Bold,
+                    )
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Text(
+                        text = suggestion.sublabel,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+            }
+        }
+    }
 }

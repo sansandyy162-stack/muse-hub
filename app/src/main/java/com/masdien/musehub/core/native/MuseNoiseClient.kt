@@ -103,6 +103,29 @@ data class StreamReplyResult(
 )
 
 /**
+ * Kontrak minimal pengiriman native (v1.0.15): [NativeRelayMemberSender]
+ * memakai interface ini, bukan kelas konkret [MuseNoiseClient], supaya
+ * logika retry per giliran bisa di-unit-test dengan klien palsu tanpa
+ * jaringan. Implementasi produksi tetap [MuseNoiseClient].
+ */
+interface NoiseReplyClient {
+    fun sendAndStreamReplyDetailed(
+        getCreds: (forceRefresh: Boolean) -> NativeOutcome<MuseGatewayCreds>,
+        prompt: String,
+        onProgress: ((String) -> Unit)? = null,
+    ): StreamReplyResult
+
+    fun resolveApprovalAndResumeDetailed(
+        getCreds: (forceRefresh: Boolean) -> NativeOutcome<MuseGatewayCreds>,
+        approvalId: String,
+        decision: String,
+        expectedMessageRevision: Long? = null,
+        allowAlwaysScope: String? = null,
+        onProgress: ((String) -> Unit)? = null,
+    ): StreamReplyResult
+}
+
+/**
  * Klien chat Noise (M3) — port `connect_muse_noise()` +
  * `send_and_stream_reply()` + `resolve_approval_and_resume()`
  * ldjx7 (`protocol_muse.rs` ~baris 1422–1560, 2094–2160, 2162–2260).
@@ -127,7 +150,7 @@ data class StreamReplyResult(
 class MuseNoiseClient(
     private val socketFactory: NoiseSocketFactory,
     private val clock: MuseClock = SystemMuseClock,
-) {
+) : NoiseReplyClient {
 
     companion object {
         /** Stream subscribe selalu id 1 (ldjx7). */
@@ -226,7 +249,7 @@ class MuseNoiseClient(
      * koneksi ditutup) + [MuseReplyStreamer.finishNote].
      * Bila koneksi tidak terbentuk, `attemptIndex = -1`.
      */
-    fun sendAndStreamReplyDetailed(
+    override fun sendAndStreamReplyDetailed(
         getCreds: (forceRefresh: Boolean) -> NativeOutcome<MuseGatewayCreds>,
         prompt: String,
         onProgress: ((String) -> Unit)? = null,
@@ -346,7 +369,7 @@ class MuseNoiseClient(
      * [resolveApprovalAndResume] tapi mengembalikan info koneksi +
      * skippedDecodeCount + finishNote (lihat [StreamReplyResult]).
      */
-    fun resolveApprovalAndResumeDetailed(
+    override fun resolveApprovalAndResumeDetailed(
         getCreds: (forceRefresh: Boolean) -> NativeOutcome<MuseGatewayCreds>,
         approvalId: String,
         decision: String,
@@ -459,7 +482,6 @@ class MuseNoiseClient(
         getCreds: (forceRefresh: Boolean) -> NativeOutcome<MuseGatewayCreds>,
     ): NoiseConnectDetailedResult {
         val traces = mutableListOf<NoiseAttemptTrace>()
-        var lastError = "Koneksi WebSocket Noise gagal"
         // R4: kredensial diambil SEKALI (cache, forceRefresh=false)
         // dan dipakai semua percobaan — tiap percobaan lama memanggil
         // wake + lease + token penuh tanpa guna. Refresh hanya bila
@@ -520,7 +542,9 @@ class MuseNoiseClient(
                             )
                     }
                 }
-                lastError = "Koneksi WebSocket Noise gagal (percobaan ${attemptIndex + 1})"
+                // v1.0.15: jejak mencatat alasan tiap percobaan —
+                // pesan akhir dirangkai dari jejak (lihat akhir
+                // fungsi), bukan hanya nomor percobaan terakhir.
                 traces += NoiseAttemptTrace(
                     attemptIndex = attemptIndex,
                     kind = nextKind,
@@ -613,8 +637,26 @@ class MuseNoiseClient(
             return NoiseConnectDetailedResult(handshakeResult, traces)
         }
         // Semua percobaan WS gagal.
+        // v1.0.15: sebutkan kelas kegagalan TIAP percobaan (bukan
+        // hanya "percobaan 2") — tanpa URL/token, hanya kelas
+        // exception yang sudah diredaksi di jejak. Contoh:
+        // "Koneksi WebSocket Noise gagal (2 percobaan:
+        // SocketTimeoutException, SocketTimeoutException)".
+        // Ini yang tampil di entri sistem transkrip bila giliran
+        // gagal — dulu hanya nomor percobaan terakhir yang terlihat,
+        // sehingga tidak bisa dibedakan timeout vs DNS vs TLS.
+        val attemptSummary = traces
+            .mapNotNull { it.failure?.substringBefore(":")?.trim()?.takeIf { s -> s.isNotEmpty() } }
+            .distinct()
+        val detail = if (traces.isEmpty()) {
+            ""
+        } else if (attemptSummary.isEmpty()) {
+            " (${traces.size} percobaan)"
+        } else {
+            " (${traces.size} percobaan: ${attemptSummary.joinToString(", ")})"
+        }
         return NoiseConnectDetailedResult(
-            NativeOutcome.FallbackWebView(lastError), traces,
+            NativeOutcome.FallbackWebView("Koneksi WebSocket Noise gagal$detail"), traces,
         )
     }
 

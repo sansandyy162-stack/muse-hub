@@ -71,6 +71,127 @@ class RelayEngine(
                 NativeRelayMemberSender(appContext),
             )
         }
+
+        /**
+         * Sasaran giliran dari [adminMessage] — MURNI (tanpa I/O),
+     * dipakai [RelayEngine] dan UI room (label "Ditujukan ke").
+     *
+     * - `@all` (tanpa memperhatikan huruf besar-kecil) → SEMUA
+     *   anggota, eksplisit. v1.0.15: dulu `@all` hanya "kebetulan"
+     *   jadi broadcast karena tidak cocok dengan nama siapa pun;
+     *   kini ditangani eksplisit supaya UI bisa membedakannya
+     *   dari pesan tanpa mention.
+     * - `@NamaAnggota` (nama tampil live / nama terdeteksi / nama
+     *   depan / slotId, tanpa memperhatikan huruf besar-kecil) →
+     *   HANYA anggota yang disebut — anggota lain dilewati.
+     * - Bila tidak ada mention yang cocok dengan anggota mana
+     *   pun, SEMUA anggota mendapat giliran (broadcast). Anggota
+     *   yang namanya belum terdeteksi ("Mendeteksi…") tidak bisa
+     *   di-mention dengan nama — sebut slotId-nya, atau tunggu
+     *   namanya terdeteksi.
+     *
+     * RESOLUSI MENTION HANYA TRANSIEN (R1c): nama ketikan di
+     * [adminMessage] di-resolusi ke slotId SEGAR tiap round dari
+     * nama terdeteksi live saat itu — hasilnya (daftar slotId
+     * sasaran) tidak pernah disimpan sebagai identitas, dan nama
+     * tampil TIDAK PERNAH dipakai sebagai key penyimpanan /
+     * routing / atribusi (transkrip + audit + memori selalu keyed
+     * by slotId / roomId). Bila nama berubah, mention nama lama
+     * otomatis tidak cocok lagi (→ broadcast) — tidak ada
+     * pemetaan nama lama yang tersimpan.
+     *
+     * AMBIGUITAS NAMA (R1c): satu kandidat nama (tampil /
+     * terdeteksi / nama depan) hanya menarget anggota bila UNIK
+     * di room. Bila dua anggota punya nama tampil yang sama
+     * (atau nama depan yang sama), mention nama itu AMBIGU —
+     * keduanya TIDAK cocok lewat nama dan round jadi broadcast;
+     * sebut nama LENGKAP yang unik (bila ada) atau slotId untuk
+     * menarget satu anggota. slotId selalu unik, jadi mention
+     * @slotId selalu menarget pemiliknya.
+     */
+    fun resolveMentionTargets(
+        adminMessage: String,
+        members: List<RelayRoom.Member>,
+        displayNames: Map<String, String>,
+        detectedNameBySlot: Map<String, String> = emptyMap(),
+    ): List<RelayRoom.Member> {
+        if (containsMention(adminMessage, "all")) return members
+        // Kandidat NAMA per anggota (transien — dihitung segar tiap
+        // round dari nama live; tidak pernah disimpan). Anggota yang
+        // namanya belum terdeteksi tidak punya kandidat nama, tapi
+        // tetap bisa di-mention lewat slotId (lihat filter di bawah).
+        val nameCandidates: Map<String, Set<String>> =
+            members.associate { member ->
+                val display = displayNames[member.slotId]
+                    ?: RelayRoom.Display.DETECTING_LABEL
+                val candidates = mutableSetOf<String>()
+                if (display != RelayRoom.Display.DETECTING_LABEL) {
+                    candidates += display
+                    val raw = (detectedNameBySlot[member.slotId] ?: "").trim()
+                    if (raw.isNotBlank()) candidates += raw
+                    val firstName = display.substringBefore(" ").trim()
+                    if (firstName.isNotBlank()) candidates += firstName
+                }
+                member.slotId to candidates
+            }
+        // Hitung pemilik tiap kandidat nama: hanya nama dengan SATU
+        // pemilik yang boleh menarget (nama milik ≥2 anggota = ambigu).
+        val ownersByName: Map<String, Int> =
+            nameCandidates.values.flatten()
+                .groupingBy { it.lowercase() }
+                .eachCount()
+        val matched = members.filter { member ->
+            // slotId selalu unik — mention @slotId menarget pemiliknya,
+            // termasuk bila namanya belum terdeteksi ("Mendeteksi…").
+            if (containsMention(adminMessage, member.slotId)) return@filter true
+            nameCandidates.getValue(member.slotId).any { name ->
+                ownersByName[name.lowercase()] == 1 &&
+                    containsMention(adminMessage, name)
+            }
+        }
+        return if (matched.isEmpty()) members else matched
+    }
+
+    /** True bila [text] mengandung "@[name]" (case-insensitive). */
+    fun containsMention(text: String, name: String): Boolean {
+        val needle = "@$name"
+        var from = 0
+        while (true) {
+            val idx = text.indexOf(needle, from, ignoreCase = true)
+            if (idx < 0) return false
+            val after = idx + needle.length
+            // Batas sesudah nama: akhir teks, spasi, atau tanda baca —
+            // "@Budi" tidak boleh cocok dengan "@Budiman"; "@all"
+            // tidak boleh cocok dengan "@allow".
+            if (after >= text.length || !text[after].isLetterOrDigit()) return true
+            from = idx + 1
+        }
+    }
+
+    /**
+     * Label "Ditujukan ke" untuk bubble admin — null bila pesan
+     * TIDAK menyebut siapa pun secara eksplisit (broadcast
+     * default, tidak perlu label). "@all" → "Semua anggota";
+     * "@Nama" → nama tampil anggota yang dituju (dipisah koma
+     * bila beberapa). Dipakai UI saja; routing tetap lewat
+     * [resolveMentionTargets] (keyed by slotId).
+     */
+    fun targetDescription(
+        adminMessage: String,
+        members: List<RelayRoom.Member>,
+        displayNames: Map<String, String>,
+        detectedNameBySlot: Map<String, String> = emptyMap(),
+    ): String? {
+        if (containsMention(adminMessage, "all")) return "Semua anggota"
+        val matched = resolveMentionTargets(
+            adminMessage, members, displayNames, detectedNameBySlot,
+        )
+        if (matched.size == members.size) return null
+        return matched.joinToString(", ") { member ->
+            displayNames[member.slotId]
+                ?: RelayRoom.Display.DETECTING_LABEL
+        }
+    }
     }
 
     private val lock = Any()
@@ -102,8 +223,7 @@ class RelayEngine(
      * thread-nya sendiri (satu thread per anggota) dan menjawab dari
      * domainnya, tanpa menunggu anggota lain. Kegagalan satu anggota
      * TIDAK menghentikan round: kegagalan dicatat sebagai entri sistem
-     * di transkrip, round lanjut ke anggota lain (yang sudah jalan
-     * paralel).
+     * di transkrip, anggota lain tetap berjalan paralel).
      *
      * [maxTurns] = jumlah MAKSIMUM anggota yang dihubungi per round
      * (default [DEFAULT_MAX_TURNS]); satu "giliran" = satu balasan
@@ -296,7 +416,7 @@ class RelayEngine(
                 record(
                     RelayRoom.SENDER_ADMIN,
                     "[Sistem] Giliran $displayName gagal: ${result.reason}. " +
-                        "Round lanjut ke anggota berikutnya.",
+                        "Anggota lain tetap berjalan.",
                 )
             }
         }
@@ -339,31 +459,10 @@ class RelayEngine(
     // ------------------------------------------------------------------
 
     /**
-     * Sasaran giliran dari [adminMessage]: bila pesan menyebut
-     * `@NamaAnggota` (nama tampil live / nama terdeteksi / nama depan /
-     * slotId, tanpa memperhatikan huruf besar-kecil), HANYA anggota
-     * yang disebut yang mendapat giliran — anggota lain dilewati.
-     * Bila tidak ada mention yang cocok dengan anggota mana pun,
-     * SEMUA anggota mendapat giliran (broadcast). Anggota yang
-     * namanya belum terdeteksi ("Mendeteksi…") tidak bisa di-mention
-     * dengan nama — sebut slotId-nya, atau tunggu namanya terdeteksi.
-     *
-     * RESOLUSI MENTION HANYA TRANSIEN (R1c): nama ketikan di
-     * [adminMessage] di-resolusi ke slotId SEGAR tiap round dari nama
-     * terdeteksi live saat itu — hasilnya (daftar slotId sasaran)
-     * tidak pernah disimpan sebagai identitas, dan nama tampil TIDAK
-     * PERNAH dipakai sebagai key penyimpanan / routing / atribusi
-     * (transkrip + audit + memori selalu keyed by slotId / roomId).
-     * Bila nama berubah, mention nama lama otomatis tidak cocok lagi
-     * (→ broadcast) — tidak ada pemetaan nama lama yang tersimpan.
-     *
-     * AMBIGUITAS NAMA (R1c): satu kandidat nama (tampil / terdeteksi /
-     * nama depan) hanya menarget anggota bila UNIK di room. Bila dua
-     * anggota punya nama tampil yang sama (atau nama depan yang sama),
-     * mention nama itu AMBIGU — keduanya TIDAK cocok lewat nama dan
-     * round jadi broadcast; sebut nama LENGKAP yang unik (bila ada)
-     * atau slotId untuk menarget satu anggota. slotId selalu unik,
-     * jadi mention @slotId selalu menarget pemiliknya.
+     * Sasaran giliran dari [adminMessage] (lihat
+     * [Companion.resolveMentionTargets] untuk aturan lengkap):
+     * `@all` → semua anggota; `@NamaAnggota` → hanya yang disebut;
+     * tanpa mention yang cocok → semua anggota (broadcast).
      */
     fun parseMentionTargets(
         adminMessage: String,
@@ -371,55 +470,9 @@ class RelayEngine(
         detectedNameBySlot: Map<String, String> = emptyMap(),
     ): List<RelayRoom.Member> {
         val names = RelayRoom.Display.memberNames(room, detectedNameBySlot)
-        // Kandidat NAMA per anggota (transien — dihitung segar tiap
-        // round dari nama live; tidak pernah disimpan). Anggota yang
-        // namanya belum terdeteksi tidak punya kandidat nama, tapi
-        // tetap bisa di-mention lewat slotId (lihat filter di bawah).
-        val nameCandidates: Map<String, Set<String>> =
-            room.members.associate { member ->
-                val display = names.getValue(member.slotId)
-                val candidates = mutableSetOf<String>()
-                if (display != RelayRoom.Display.DETECTING_LABEL) {
-                    candidates += display
-                    val raw = (detectedNameBySlot[member.slotId] ?: "").trim()
-                    if (raw.isNotBlank()) candidates += raw
-                    val firstName = display.substringBefore(" ").trim()
-                    if (firstName.isNotBlank()) candidates += firstName
-                }
-                member.slotId to candidates
-            }
-        // Hitung pemilik tiap kandidat nama: hanya nama dengan SATU
-        // pemilik yang boleh menarget (nama milik ≥2 anggota = ambigu).
-        val ownersByName: Map<String, Int> =
-            nameCandidates.values.flatten()
-                .groupingBy { it.lowercase() }
-                .eachCount()
-        val matched = room.members.filter { member ->
-            // slotId selalu unik — mention @slotId menarget pemiliknya,
-            // termasuk bila namanya belum terdeteksi ("Mendeteksi…").
-            if (containsMention(adminMessage, member.slotId)) return@filter true
-            nameCandidates.getValue(member.slotId).any { name ->
-                ownersByName[name.lowercase()] == 1 &&
-                    containsMention(adminMessage, name)
-            }
-        }
-        return if (matched.isEmpty()) room.members else matched
+        return resolveMentionTargets(adminMessage, room.members, names, detectedNameBySlot)
     }
 
-    /** True bila [text] mengandung "@[name]" (case-insensitive). */
-    private fun containsMention(text: String, name: String): Boolean {
-        val needle = "@$name"
-        var from = 0
-        while (true) {
-            val idx = text.indexOf(needle, from, ignoreCase = true)
-            if (idx < 0) return false
-            val after = idx + needle.length
-            // Batas sesudah nama: akhir teks, spasi, atau tanda baca —
-            // "@Budi" tidak boleh cocok dengan "@Budiman".
-            if (after >= text.length || !text[after].isLetterOrDigit()) return true
-            from = idx + 1
-        }
-    }
 
     // ------------------------------------------------------------------
     // Prompt giliran

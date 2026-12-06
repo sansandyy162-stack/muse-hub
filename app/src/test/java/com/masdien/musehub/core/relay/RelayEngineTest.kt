@@ -7,6 +7,7 @@ import java.util.concurrent.atomic.AtomicInteger
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
@@ -63,6 +64,8 @@ class RelayEngineTest {
         private val defaultReply: (String) -> RelayTurnResult = {
             RelayTurnResult.Replied("Balasan dari $it")
         },
+        /** Slot yang sendTurn-nya MELEMPAR (simulasi crash di pengirim). */
+        private val throwing: Set<String> = emptySet(),
     ) : RelayMemberSender {
         val calls = mutableListOf<String>()
         val prompts = mutableMapOf<String, String>()
@@ -76,6 +79,7 @@ class RelayEngineTest {
             synchronized(calls) { calls += slotId }
             synchronized(prompts) { prompts[slotId] = prompt }
             stopHook()
+            if (slotId in throwing) throw RuntimeException("boom-$slotId")
             return replies[slotId] ?: defaultReply(slotId)
         }
     }
@@ -511,5 +515,124 @@ class RelayEngineTest {
         assertEquals(2, second.roundNumber)
         val prompts = sender.prompts.getValue("acc_dhy")
         assertTrue(prompts.contains("Pesan Admin (ronde 2)"))
+    }
+
+    // ------------------------------------------------------------------
+    // @mention v1.0.15: @all, beberapa mention, label "Ditujukan ke"
+    // ------------------------------------------------------------------
+
+    @Test
+    fun `mention all eksplisit ke semua anggota tanpa memperhatikan huruf`() {
+        val room = makeRoom()
+        val engine = RelayEngine(manager, FakeSender())
+        val names = manager.detectedNamesFor(room)
+        val all = listOf("acc_dhy", "acc_elio", "acc_myon")
+        assertEquals(
+            all,
+            engine.parseMentionTargets("@all progres hari ini gimana?", room, names)
+                .map { it.slotId },
+        )
+        assertEquals(
+            all,
+            engine.parseMentionTargets("@ALL tolong jawab semua.", room, names)
+                .map { it.slotId },
+        )
+        assertEquals(
+            all,
+            engine.parseMentionTargets("@All + @Dhy jawab ya.", room, names)
+                .map { it.slotId },
+        )
+        // "@allow" bukan "@all" (batas kata) — tetap broadcast karena
+        // tidak ada mention yang cocok, tapi BUKAN lewat jalur @all.
+        assertEquals(
+            all,
+            engine.parseMentionTargets("@allow tolong jawab.", room, names)
+                .map { it.slotId },
+        )
+    }
+
+    @Test
+    fun `beberapa mention hanya mengirim ke anggota yang disebut`() {
+        val room = makeRoom()
+        val engine = RelayEngine(manager, FakeSender())
+        val names = manager.detectedNamesFor(room)
+        assertEquals(
+            listOf("acc_dhy", "acc_elio"),
+            engine.parseMentionTargets("@Dhy @Elio kerjakan ini.", room, names)
+                .map { it.slotId },
+        )
+        // Case-insensitive: "@dhy" kecil tetap menarget Dhy.
+        assertEquals(
+            listOf("acc_dhy"),
+            engine.parseMentionTargets("@dhy tolong jawab.", room, names)
+                .map { it.slotId },
+        )
+    }
+
+    @Test
+    fun `dispatch tertarget hanya memanggil anggota yang di-mention`() {
+        val room = makeRoom()
+        val sender = FakeSender()
+        val engine = RelayEngine(manager, sender)
+
+        val result = engine.startRound(room.id, "@Elio progres hari ini gimana?", maxTurns = 3)
+
+        assertEquals(RelayRoundOutcome.COMPLETED, result.outcome)
+        assertEquals(1, result.turnsCompleted)
+        assertEquals(listOf("acc_elio"), sender.calls)
+        val after = manager.getRoom(room.id)!!
+        assertTrue(after.transcript.any { it.sender == "acc_elio" })
+        assertTrue(after.transcript.none { it.sender == "acc_dhy" })
+        assertTrue(after.transcript.none { it.sender == "acc_myon" })
+    }
+
+    @Test
+    fun `label Ditujukan ke hanya muncul untuk mention eksplisit`() {
+        val room = makeRoom()
+        val names = manager.detectedNamesFor(room)
+        val members = room.members
+        assertEquals(
+            "Elio Asli",
+            RelayEngine.targetDescription("@Elio progres hari ini?", members, names, names),
+        )
+        assertEquals(
+            "Semua anggota",
+            RelayEngine.targetDescription("@all progres?", members, names, names),
+        )
+        assertEquals(
+            "Dhy Asli, Elio Asli",
+            RelayEngine.targetDescription("@Dhy @Elio kerjakan.", members, names, names),
+        )
+        // Tanpa mention / mention tak dikenal = broadcast default, tanpa label.
+        assertNull(RelayEngine.targetDescription("Halo semua.", members, names, names))
+        assertNull(RelayEngine.targetDescription("@SiapaIni jawab.", members, names, names))
+    }
+
+    // ------------------------------------------------------------------
+    // Isolasi kegagalan paralel v1.0.15 (kasus live Elio, 6 Des 13:41)
+    // ------------------------------------------------------------------
+
+    @Test
+    fun `pengirim yang melempar tidak membunuh round atau anggota lain`() {
+        val room = makeRoom()
+        // acc_myon (Elio) sendTurn-nya MELEMPAR seperti crash di
+        // pengirim; dua anggota lain harus tetap menjawab.
+        val sender = FakeSender(throwing = setOf("acc_myon"))
+        val engine = RelayEngine(manager, sender)
+
+        val result = engine.startRound(room.id, "halo tim. progres hari ini gimana", maxTurns = 3)
+
+        assertEquals(RelayRoundOutcome.COMPLETED, result.outcome)
+        assertEquals(3, result.turnsCompleted)
+        assertEquals(3, sender.calls.size)
+        val after = manager.getRoom(room.id)!!
+        assertTrue(after.transcript.any { it.sender == "acc_dhy" && it.text.contains("Balasan") })
+        assertTrue(after.transcript.any { it.sender == "acc_elio" && it.text.contains("Balasan") })
+        val systemEntry = after.transcript.first { it.text.startsWith("[Sistem]") }
+        assertTrue(systemEntry.text.contains("Myon Asli"))
+        assertTrue(systemEntry.text.contains("boom-acc_myon"))
+        // Bahasa paralel (v1.0.15), bukan bahasa berurutan.
+        assertTrue(systemEntry.text.contains("Anggota lain tetap berjalan."))
+        assertFalse(systemEntry.text.contains("anggota berikutnya"))
     }
 }
