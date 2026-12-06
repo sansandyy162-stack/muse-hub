@@ -32,8 +32,9 @@ import java.net.URL
  *   buang prefix `v` dan suffix `-debug` (juga `-tahap1` dan semacamnya).
  * - Cache: hasil cek terakhir di prefs `"muse_update_check"`; cek
  *   otomatis max 1x/24 jam, cek manual (`force = true`) selalu
- *   memaksa jaringan; offline / error API = gagal diam-diam (tanpa
- *   banner/toast/crash, callback dipanggil dengan null).
+ *   memaksa jaringan; offline / error API = [UpdateCheckResult.CheckFailed]
+ *   (v1.0.17 — dulu gagal diam-diam sebagai null, yang membuat Setting
+ *   menampilkan "sudah terbaru" saat cek gagal; pelajaran bug repo privat).
  * - Dijalankan di thread background — tidak pernah memblokir start
  *   aplikasi. Callback selalu dipanggil di main thread.
  */
@@ -123,26 +124,106 @@ object UpdateChecker {
     }
 
     /**
-     * Cek update. [callback] dipanggil di main thread dengan [UpdateInfo]
-     * bila ada release yang lebih baru, atau null bila tidak ada update /
-     * cek gagal (offline / error API — gagal diam-diam).
+     * Hasil cek update yang jujur (v1.0.17) — bedakan "tidak ada
+     * update" dari "cek gagal".
      *
-     * v1.0.13: bila toggle notifikasi update dimatikan di Setting,
-     * callback langsung dipanggil dengan null tanpa menyentuh jaringan.
-     *
-     * Bila [force] false dan cek terakhir masih dalam 24 jam, jaringan
-     * tidak disentuh dan hasil cache dipakai. Bila [force] true, jaringan
-     * selalu dipakai. Kegagalan jaringan tidak dicache (cek berikutnya
-     * boleh mencoba lagi).
+     * Pelajaran bug repo privat (6 Des 2026): [checkForUpdate] lama
+     * mengembalikan null untuk kedua kasus itu, dan Setting
+     * menerjemahkan null sebagai "Sudah memakai versi terbaru" —
+     * padahal ceknya gagal (API 404 karena repo privat). Sejak
+     * v1.0.17 pemanggil memakai [UpdateCheckResult] supaya kegagalan
+     * ditampilkan sebagai kegagalan, bukan sebagai "sudah terbaru".
+     */
+    sealed interface UpdateCheckResult {
+        /** Ada release yang lebih baru dari versi terpasang. */
+        data class UpdateAvailable(val info: UpdateInfo) : UpdateCheckResult
+
+        /** Release terbaru sama / lebih lama dari versi terpasang. */
+        object UpToDate : UpdateCheckResult
+
+        /** Cek gagal (offline / error API / timeout) — bukan "sudah terbaru". */
+        object CheckFailed : UpdateCheckResult
+
+        /** Toggle notifikasi update dimatikan — cek tidak dijalankan. */
+        object Disabled : UpdateCheckResult
+    }
+
+    /**
+     * Putuskan hasil cek dari temuan jaringan (murni, tanpa Context —
+     * bisa di-unit-test). [found] null = fetch gagal.
+     */
+    fun resolveCheckResult(
+        found: UpdateInfo?,
+        currentVersion: String,
+    ): UpdateCheckResult {
+        if (found == null) return UpdateCheckResult.CheckFailed
+        return if (compareVersions(found.version, currentVersion) > 0) {
+            UpdateCheckResult.UpdateAvailable(found)
+        } else {
+            UpdateCheckResult.UpToDate
+        }
+    }
+
+    /**
+     * Versi update yang sudah ditolak user lewat dialog otomatis
+     * (v1.0.17) — supaya dialog tidak nagih tiap buka aplikasi.
+     * Cek manual di Setting mengabaikan penanda ini.
+     */
+    private const val KEY_DISMISSED_VERSION = "dismissedVersion"
+
+    /** Versi yang terakhir ditolak di dialog otomatis (null bila belum pernah). */
+    fun getDismissedVersion(context: Context): String? =
+        context.applicationContext
+            .getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            .getString(KEY_DISMISSED_VERSION, null)
+
+    /** Catat versi yang ditolak di dialog otomatis. */
+    fun setDismissedVersion(context: Context, version: String) {
+        context.applicationContext
+            .getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
+            .putString(KEY_DISMISSED_VERSION, version).apply()
+    }
+
+    /**
+     * Cek update (lama) — dipertahankan untuk kompatibilitas:
+     * [callback] dipanggil dengan [UpdateInfo] bila ada release yang
+     * lebih baru, atau null bila tidak ada update / cek gagal /
+     * toggle mati. Pemanggil baru sebaiknya memakai
+     * [checkForUpdateDetailed] yang membedakan ketiganya.
      */
     fun checkForUpdate(
         context: Context,
         force: Boolean = false,
         callback: (UpdateInfo?) -> Unit,
     ) {
+        checkForUpdateDetailed(context, force) { result ->
+            callback(
+                if (result is UpdateCheckResult.UpdateAvailable) result.info else null,
+            )
+        }
+    }
+
+    /**
+     * Cek update rinci (v1.0.17). [callback] dipanggil di main thread
+     * dengan [UpdateCheckResult]:
+     *
+     * v1.0.13: bila toggle notifikasi update dimatikan di Setting,
+     * callback langsung dipanggil dengan [UpdateCheckResult.Disabled]
+     * tanpa menyentuh jaringan.
+     *
+     * Bila [force] false dan cek terakhir masih dalam 24 jam, jaringan
+     * tidak disentuh dan hasil cache dipakai. Bila [force] true, jaringan
+     * selalu dipakai. Kegagalan jaringan tidak dicache (cek berikutnya
+     * boleh mencoba lagi).
+     */
+    fun checkForUpdateDetailed(
+        context: Context,
+        force: Boolean = false,
+        callback: (UpdateCheckResult) -> Unit,
+    ) {
         val appContext = context.applicationContext
         if (!isUpdateNotificationsEnabled(appContext)) {
-            postResult(callback, null)
+            postResultDetailed(callback, UpdateCheckResult.Disabled)
             return
         }
         val prefs = appContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
@@ -152,10 +233,8 @@ object UpdateChecker {
                 System.currentTimeMillis() - lastCheckedAt < CHECK_INTERVAL_MS
             ) {
                 val cached = getCachedUpdate(appContext)
-                val result = if (cached != null &&
-                    compareVersions(cached.version, BuildConfig.VERSION_NAME) > 0
-                ) cached else null
-                postResult(callback, result)
+                val result = resolveCheckResult(cached, BuildConfig.VERSION_NAME)
+                postResultDetailed(callback, result)
                 return
             }
         }
@@ -167,16 +246,9 @@ object UpdateChecker {
                     .putString(KEY_LAST_VERSION, found.version)
                     .putString(KEY_LAST_DOWNLOAD_URL, found.downloadUrl)
                     .apply()
-                val result = if (compareVersions(found.version, BuildConfig.VERSION_NAME) > 0) {
-                    found
-                } else {
-                    null
-                }
-                postResult(callback, result)
-            } else {
-                // Offline / error API / tidak ada tag: gagal diam-diam.
-                postResult(callback, null)
             }
+            val result = resolveCheckResult(found, BuildConfig.VERSION_NAME)
+            postResultDetailed(callback, result)
         }.start()
     }
 
@@ -222,7 +294,10 @@ object UpdateChecker {
         }
     }
 
-    private fun postResult(callback: (UpdateInfo?) -> Unit, result: UpdateInfo?) {
+    private fun postResultDetailed(
+        callback: (UpdateCheckResult) -> Unit,
+        result: UpdateCheckResult,
+    ) {
         mainHandler.post { callback(result) }
     }
 }

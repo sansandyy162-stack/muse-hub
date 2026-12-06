@@ -45,6 +45,7 @@ import androidx.navigation.compose.currentBackStackEntryAsState
 import androidx.navigation.compose.rememberNavController
 import androidx.navigation.navArgument
 import com.masdien.musehub.core.AccountStore
+import com.masdien.musehub.core.AppUpdater
 import com.masdien.musehub.core.AutoSleep
 import com.masdien.musehub.core.RealFileRepository
 import com.masdien.musehub.core.ServerActionTokenProvider
@@ -66,6 +67,7 @@ import com.masdien.musehub.ui.relay.RoomChatScreen
 import com.masdien.musehub.ui.relay.RoomListScreen
 import com.masdien.musehub.ui.settings.SettingsScreen
 import com.masdien.musehub.ui.theme.MuseHubTheme
+import com.masdien.musehub.ui.update.UpdateAvailableDialog
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -171,6 +173,27 @@ fun MuseHubRoot() {
     }
 
     LaunchedEffect(Unit) { reloadAccounts() }
+
+    // v1.0.17: cek update otomatis saat aplikasi dibuka — non-force
+    // (cache 24 jam yang sudah ada di UpdateChecker) dan hanya bila
+    // toggle notifikasi update menyala. Dialog muncul sekali per versi:
+    // bila user menekan [Nanti], versi itu dicatat dan tidak ditampilkan
+    // lagi sampai ada versi yang lebih baru. Toggle mati = tidak ada
+    // cek otomatis dan tidak ada dialog.
+    var autoUpdateInfo by remember {
+        mutableStateOf<UpdateChecker.UpdateInfo?>(null)
+    }
+    LaunchedEffect(Unit) {
+        if (!UpdateChecker.isUpdateNotificationsEnabled(context)) return@LaunchedEffect
+        UpdateChecker.checkForUpdateDetailed(context, force = false) { result ->
+            if (result is UpdateChecker.UpdateCheckResult.UpdateAvailable) {
+                val dismissed = UpdateChecker.getDismissedVersion(context)
+                if (AppUpdater.shouldShowAutoUpdateDialog(dismissed, result.info)) {
+                    autoUpdateInfo = result.info
+                }
+            }
+        }
+    }
 
     // Segarkan tiap kembali ke dashboard (mis. sesudah menutup sesi akun).
     DisposableEffect(lifecycleOwner) {
@@ -363,6 +386,18 @@ fun MuseHubRoot() {
                     )
                 }
             }
+        }
+
+        // v1.0.17: dialog update otomatis — muncul di atas layar apa pun
+        // saat aplikasi dibuka dan ada versi lebih baru.
+        autoUpdateInfo?.let { info ->
+            UpdateAvailableDialog(
+                info = info,
+                onDismiss = {
+                    UpdateChecker.setDismissedVersion(context, info.version)
+                    autoUpdateInfo = null
+                },
+            )
         }
     }
 }

@@ -41,4 +41,12 @@ class UpdateCheckerTest {
         assertTrue(UpdateChecker.compareVersions("0.10", "0.9") > 0)
         assertTrue(UpdateChecker.compareVersions("1.0.9", "1.0.10") < 0)
     }
+
+    @Test
+    fun currentReleaseLineComparisons() {
+        // Lini rilis 1.0.16 → 1.0.17 (auto-update v1.0.17).
+        assertTrue(UpdateChecker.compareVersions("1.0.17", "1.0.16") > 0)
+        assertTrue(UpdateChecker.compareVersions("1.0.16", "1.0.17") < 0)
+        assertEquals(0, UpdateChecker.compareVersions("v1.0.16", "1.0.16"))
+    }
 }

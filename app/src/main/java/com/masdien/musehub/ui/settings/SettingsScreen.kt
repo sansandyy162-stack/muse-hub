@@ -37,6 +37,7 @@ import com.masdien.musehub.core.AutoSleep
 import com.masdien.musehub.core.UpdateChecker
 import com.masdien.musehub.ui.relay.MemberConnection
 import com.masdien.musehub.ui.theme.ThemeMode
+import com.masdien.musehub.ui.update.UpdateAvailableDialog
 
 /**
  * Format tampilan versi APK: "1.0.12 (12)" — versionName + versionCode.
@@ -76,6 +77,9 @@ fun SettingsScreen(
     val context = LocalContext.current
     var checkingUpdate by remember { mutableStateOf(false) }
     var updateResult by remember { mutableStateOf<String?>(null) }
+    // v1.0.17: bila cek manual menemukan update, tampilkan dialog
+    // (bukan cuma teks) — dialog yang sama dengan cek otomatis.
+    var pendingUpdate by remember { mutableStateOf<UpdateChecker.UpdateInfo?>(null) }
 
     Scaffold(
         modifier = modifier,
@@ -172,12 +176,29 @@ fun SettingsScreen(
                             }
                             checkingUpdate = true
                             updateResult = null
-                            UpdateChecker.checkForUpdate(context, force = true) { info ->
+                            // v1.0.17: hasil rinci — bedakan "sudah terbaru"
+                            // dari "gagal mengecek" (pelajaran bug repo privat:
+                            // gagal cek JANGAN ditampilkan sebagai "sudah terbaru").
+                            UpdateChecker.checkForUpdateDetailed(context, force = true) { result ->
                                 checkingUpdate = false
-                                updateResult = if (info != null) {
-                                    "Versi baru tersedia: ${info.version}"
-                                } else {
-                                    "Sudah memakai versi terbaru."
+                                when (result) {
+                                    is UpdateChecker.UpdateCheckResult.UpdateAvailable -> {
+                                        // Cek manual mengabaikan penanda "ditolak":
+                                        // user yang meminta, jadi dialog selalu tampil.
+                                        pendingUpdate = result.info
+                                        updateResult = null
+                                    }
+                                    UpdateChecker.UpdateCheckResult.UpToDate -> {
+                                        updateResult = "Sudah memakai versi terbaru."
+                                    }
+                                    UpdateChecker.UpdateCheckResult.CheckFailed -> {
+                                        updateResult = "Tidak bisa mengecek update — " +
+                                            "periksa koneksi internet, lalu coba lagi."
+                                    }
+                                    UpdateChecker.UpdateCheckResult.Disabled -> {
+                                        updateResult = "Pemberitahuan update dimatikan — " +
+                                            "nyalakan toggle di atas untuk mengecek."
+                                    }
                                 }
                             }
                         },
@@ -245,6 +266,16 @@ fun SettingsScreen(
                 Spacer(modifier = Modifier.height(72.dp))
             }
         }
+    }
+
+    // v1.0.17: dialog update dari cek manual — cek manual tidak
+    // mencatat penanda "ditolak" (user yang meminta, jadi dialog
+    // boleh tampil lagi kapan pun).
+    pendingUpdate?.let { info ->
+        UpdateAvailableDialog(
+            info = info,
+            onDismiss = { pendingUpdate = null },
+        )
     }
 }
 
