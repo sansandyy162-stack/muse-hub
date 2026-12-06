@@ -15,19 +15,14 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.padding
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Dashboard
-import androidx.compose.material.icons.filled.DarkMode
 import androidx.compose.material.icons.filled.Folder
-import androidx.compose.material.icons.filled.Groups
-import androidx.compose.material.icons.filled.LightMode
 import androidx.compose.material.icons.filled.Memory
-import androidx.compose.material.icons.filled.Science
-import androidx.compose.material3.DrawerValue
+import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material3.Icon
-import androidx.compose.material3.ModalDrawerSheet
-import androidx.compose.material3.ModalNavigationDrawer
-import androidx.compose.material3.NavigationDrawerItem
+import androidx.compose.material3.NavigationBar
+import androidx.compose.material3.NavigationBarItem
+import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
-import androidx.compose.material3.rememberDrawerState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -37,15 +32,16 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalLifecycleOwner
-import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.navigation.NavType
 import androidx.navigation.compose.NavHost
 import androidx.navigation.compose.composable
+import androidx.navigation.compose.currentBackStackEntryAsState
 import androidx.navigation.compose.rememberNavController
 import androidx.navigation.navArgument
 import com.masdien.musehub.core.AccountStore
@@ -53,6 +49,7 @@ import com.masdien.musehub.core.AutoSleep
 import com.masdien.musehub.core.RealFileRepository
 import com.masdien.musehub.core.ServerActionTokenProvider
 import com.masdien.musehub.core.CrashLog
+import com.masdien.musehub.core.UpdateChecker
 import com.masdien.musehub.core.relay.RelayRoomManager
 import com.masdien.musehub.core.store.DashboardStore
 import com.masdien.musehub.model.Account
@@ -67,6 +64,7 @@ import com.masdien.musehub.ui.notifications.NotificationCenterScreen
 import com.masdien.musehub.ui.relay.CreateRoomScreen
 import com.masdien.musehub.ui.relay.RoomChatScreen
 import com.masdien.musehub.ui.relay.RoomListScreen
+import com.masdien.musehub.ui.settings.SettingsScreen
 import com.masdien.musehub.ui.theme.MuseHubTheme
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -116,9 +114,9 @@ class MainActivity : ComponentActivity() {
 }
 
 /**
- * Root: tema (dark neon default, toggle di drawer, tersimpan di prefs
- * supaya ChatActivity di proses lain membaca tema yang sama) + drawer
- * navigasi + NavHost (Dashboard → File Download).
+ * Root: tema (dark neon default, toggle di Setting, tersimpan di prefs
+ * supaya ChatActivity di proses lain membaca tema yang sama) + footer
+ * navigasi (v1.0.13, ganti drawer) + NavHost.
  *
  * Chat TIDAK lagi rute NavHost: tiap akun dibuka sebagai ChatActivity
  * terpisah di prosesnya sendiri (:acc_*), lewat
@@ -135,7 +133,8 @@ fun MuseHubRoot() {
     val lifecycleOwner = LocalLifecycleOwner.current
     val scope = rememberCoroutineScope()
     val navController = rememberNavController()
-    val drawerState = rememberDrawerState(DrawerValue.Closed)
+    val navBackStackEntry by navController.currentBackStackEntryAsState()
+    val currentRoute = navBackStackEntry?.destination?.route
 
     var darkTheme by remember {
         mutableStateOf(
@@ -146,9 +145,23 @@ fun MuseHubRoot() {
     var accounts by remember { mutableStateOf(emptyList<Account>()) }
 
     // v1.0.6: ambang auto-sleep (menit; 0 = mati) — dibaca sekali saat
-    // komposisi, ditulis tiap pilihan di drawer.
+    // komposisi, ditulis tiap pilihan di Setting (dulu di drawer).
     var autoSleepMinutes by remember {
         mutableStateOf(DashboardStore.getAutoSleepMinutes(context))
+    }
+
+    // v1.0.13: toggle notifikasi update APK (Setting) — dibaca sekali
+    // saat komposisi, ditulis tiap perubahan toggle.
+    var updateNotificationsEnabled by remember {
+        mutableStateOf(UpdateChecker.isUpdateNotificationsEnabled(context))
+    }
+
+    fun setDarkTheme(value: Boolean) {
+        darkTheme = value
+        context.getSharedPreferences(
+            ChatActivity.THEME_PREFS,
+            Context.MODE_PRIVATE,
+        ).edit().putBoolean(ChatActivity.KEY_DARK_THEME, value).apply()
     }
 
     fun reloadAccounts() {
@@ -187,106 +200,47 @@ fun MuseHubRoot() {
     val fileRepository = remember { RealFileRepository(context) }
 
     MuseHubTheme(darkTheme = darkTheme) {
-        ModalNavigationDrawer(
-            drawerState = drawerState,
-            drawerContent = {
-                ModalDrawerSheet {
-                    Text(
-                        text = "Muse Hub",
-                        style = androidx.compose.material3.MaterialTheme.typography.titleLarge,
-                        modifier = Modifier.padding(24.dp),
-                    )
-                    NavigationDrawerItem(
-                        label = { Text("Dashboard") },
-                        selected = false,
-                        icon = { Icon(Icons.Filled.Dashboard, contentDescription = null) },
-                        onClick = {
-                            scope.launch { drawerState.close() }
-                            navController.navigate(Routes.DASHBOARD) {
-                                popUpTo(Routes.DASHBOARD) { inclusive = true }
-                            }
-                        },
-                    )
-                    NavigationDrawerItem(
-                        label = { Text("File Download") },
-                        selected = false,
-                        icon = { Icon(Icons.Filled.Folder, contentDescription = null) },
-                        onClick = {
-                            scope.launch { drawerState.close() }
-                            navController.navigate(Routes.FILES)
-                        },
-                    )
-                    NavigationDrawerItem(
-                        label = { Text("Monitor RAM & CPU") },
-                        selected = false,
-                        icon = { Icon(Icons.Filled.Memory, contentDescription = null) },
-                        onClick = {
-                            scope.launch { drawerState.close() }
-                            navController.navigate(Routes.MONITOR)
-                        },
-                    )
-                    NavigationDrawerItem(
-                        label = { Text("Native PoC (diagnostik)") },
-                        selected = false,
-                        icon = { Icon(Icons.Filled.Science, contentDescription = null) },
-                        onClick = {
-                            scope.launch { drawerState.close() }
-                            navController.navigate(Routes.NATIVE_POC)
-                        },
-                    )
-                    NavigationDrawerItem(
-                        label = { Text("Ruang Relay") },
-                        selected = false,
-                        icon = { Icon(Icons.Filled.Groups, contentDescription = null) },
-                        onClick = {
-                            scope.launch { drawerState.close() }
-                            navController.navigate(Routes.ROOMS)
-                        },
-                    )
-                    // v1.0.6: pilihan auto-tidur sesi nganggur.
-                    Text(
-                        text = "Auto-tidur sesi",
-                        style = androidx.compose.material3.MaterialTheme.typography.labelLarge,
-                        modifier = Modifier.padding(start = 24.dp, top = 16.dp, bottom = 4.dp),
-                    )
-                    AutoSleep.OPTIONS_MINUTES.forEach { minutes ->
-                        NavigationDrawerItem(
-                            label = { Text(AutoSleep.label(minutes)) },
-                            selected = autoSleepMinutes == minutes,
-                            onClick = {
-                                DashboardStore.setAutoSleepMinutes(context, minutes)
-                                autoSleepMinutes = minutes
-                            },
-                        )
-                    }
-                    NavigationDrawerItem(
-                        label = { Text(if (darkTheme) "Mode Terang" else "Mode Gelap") },
-                        selected = false,
-                        icon = {
-                            Icon(
-                                if (darkTheme) Icons.Filled.LightMode else Icons.Filled.DarkMode,
-                                contentDescription = null,
+        Scaffold(
+            // v1.0.13: footer ganti drawer — tampil hanya di 4 tujuan
+            // footer; layar dalam (notifikasi, Native PoC, ruang relay,
+            // buat room, chat room) tanpa footer.
+            bottomBar = {
+                if (currentRoute in Routes.FooterNav.ROUTES) {
+                    NavigationBar {
+                        Routes.FooterNav.ITEMS.forEach { item ->
+                            NavigationBarItem(
+                                selected = currentRoute == item.route,
+                                onClick = {
+                                    navController.navigate(item.route) {
+                                        popUpTo(navController.graph.startDestinationId) {
+                                            saveState = true
+                                        }
+                                        launchSingleTop = true
+                                        restoreState = true
+                                    }
+                                },
+                                icon = {
+                                    Icon(
+                                        footerIconFor(item.route),
+                                        contentDescription = null,
+                                    )
+                                },
+                                label = { Text(item.label) },
                             )
-                        },
-                        onClick = {
-                            darkTheme = !darkTheme
-                            context.getSharedPreferences(
-                                ChatActivity.THEME_PREFS,
-                                Context.MODE_PRIVATE,
-                            ).edit().putBoolean(ChatActivity.KEY_DARK_THEME, darkTheme).apply()
-                        },
-                    )
+                        }
+                    }
                 }
             },
-        ) {
+        ) { padding ->
             NavHost(
                 navController = navController,
                 startDestination = Routes.DASHBOARD,
+                modifier = Modifier.padding(padding),
             ) {
                 composable(Routes.DASHBOARD) {
                     DashboardScreen(
                         accounts = accounts,
-                        onOpenDrawer = { scope.launch { drawerState.open() } },
+                        onOpenRooms = { navController.navigate(Routes.ROOMS) },
                         onOpenAccount = { account ->
                             // Chat kini activity terpisah per akun
                             // (proses :acc_*), bukan rute NavHost.
@@ -343,6 +297,27 @@ fun MuseHubRoot() {
                         onBack = { navController.popBackStack() },
                     )
                 }
+                composable(Routes.SETTINGS) {
+                    SettingsScreen(
+                        versionName = BuildConfig.VERSION_NAME,
+                        versionCode = BuildConfig.VERSION_CODE,
+                        darkTheme = darkTheme,
+                        onThemeChange = { setDarkTheme(it) },
+                        autoSleepMinutes = autoSleepMinutes,
+                        onAutoSleepChange = { minutes ->
+                            DashboardStore.setAutoSleepMinutes(context, minutes)
+                            autoSleepMinutes = minutes
+                        },
+                        updateNotificationsEnabled = updateNotificationsEnabled,
+                        onUpdateNotificationsChange = { enabled ->
+                            UpdateChecker.setUpdateNotificationsEnabled(context, enabled)
+                            updateNotificationsEnabled = enabled
+                        },
+                        onOpenNativePoc = { navController.navigate(Routes.NATIVE_POC) },
+                        onOpenRooms = { navController.navigate(Routes.ROOMS) },
+                        onBack = { navController.popBackStack() },
+                    )
+                }
                 composable(Routes.NATIVE_POC) {
                     NativeDiagnosticScreen(
                         accounts = accounts,
@@ -390,6 +365,15 @@ fun MuseHubRoot() {
             }
         }
     }
+}
+
+/** Ikon tiap tujuan footer (v1.0.13). */
+private fun footerIconFor(route: String): ImageVector = when (route) {
+    Routes.DASHBOARD -> Icons.Filled.Dashboard
+    Routes.MONITOR -> Icons.Filled.Memory
+    Routes.FILES -> Icons.Filled.Folder
+    Routes.SETTINGS -> Icons.Filled.Settings
+    else -> Icons.Filled.Dashboard
 }
 
 /**

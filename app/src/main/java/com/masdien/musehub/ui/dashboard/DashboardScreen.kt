@@ -21,7 +21,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
-import androidx.compose.material.icons.filled.Menu
+import androidx.compose.material.icons.filled.Groups
 import androidx.compose.material.icons.filled.Notifications
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material3.AlertDialog
@@ -61,14 +61,16 @@ import com.masdien.musehub.ui.theme.MuseHubColors
 
 /**
  * Dashboard — layar utama Muse Hub.
- * Sesuai referensi-dashboard-muse-hub.jpg: header hamburger + judul
- * "Muse Hub" + lonceng; daftar kartu akun; tombol + mengambang.
+ * v1.0.13: drawer/sidebar dihapus, diganti footer (NavigationBar di
+ * MainActivity). Header tinggal judul "Muse Hub" + lonceng; kartu
+ * "Ruang Relay" di atas daftar akun membuka daftar room.
  */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun DashboardScreen(
     accounts: List<Account>,
-    onOpenDrawer: () -> Unit,
+    /** Buka daftar room relay (v1.0.13 — pengganti entri drawer). */
+    onOpenRooms: () -> Unit,
     onOpenAccount: (Account) -> Unit,
     /** Tambah akun baru (nama, email) — MainActivity yang menyimpan + membuka sesi. */
     onAddAccount: (String, String) -> Unit,
@@ -94,9 +96,8 @@ fun DashboardScreen(
                     )
                 },
                 navigationIcon = {
-                    IconButton(onClick = onOpenDrawer) {
-                        Icon(Icons.Filled.Menu, contentDescription = "Menu")
-                    }
+                    // v1.0.13: drawer dihapus — tidak ada lagi ikon menu.
+                    Spacer(modifier = Modifier.width(48.dp))
                 },
                 actions = {
                     IconButton(onClick = onRefreshTokens) {
@@ -141,6 +142,10 @@ fun DashboardScreen(
                 .padding(horizontal = 16.dp, vertical = 12.dp),
             verticalArrangement = Arrangement.spacedBy(14.dp),
         ) {
+            // v1.0.13: kartu Ruang Relay — pengganti entri drawer.
+            item {
+                RelayRoomsCard(onClick = onOpenRooms)
+            }
             items(accounts, key = { it.id }) { account ->
                 AccountCard(
                     account = account,
@@ -183,6 +188,55 @@ fun DashboardScreen(
                 showAddDialog = false
             },
         )
+    }
+}
+
+/**
+ * Kartu "Ruang Relay" di atas daftar akun (v1.0.13) — jalan masuk
+ * ke daftar room relay setelah drawer dihapus. Route yang dibuka
+ * tetap [com.masdien.musehub.ui.navigation.Routes.ROOMS].
+ */
+@Composable
+fun RelayRoomsCard(
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    Card(
+        modifier = modifier
+            .fillMaxWidth()
+            .clickable(onClick = onClick),
+        shape = RoundedCornerShape(20.dp),
+        colors = CardDefaults.cardColors(
+            containerColor = MaterialTheme.colorScheme.surface,
+        ),
+        elevation = CardDefaults.cardElevation(defaultElevation = 2.dp),
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(16.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Icon(
+                Icons.Filled.Groups,
+                contentDescription = null,
+                tint = MuseHubColors.NeonPurple,
+                modifier = Modifier.size(32.dp),
+            )
+            Spacer(modifier = Modifier.width(16.dp))
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = "Ruang Relay",
+                    style = MaterialTheme.typography.titleLarge,
+                    fontWeight = FontWeight.Bold,
+                )
+                Text(
+                    text = "Tim paralel per-domain — buka daftar room",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+        }
     }
 }
 
