@@ -188,7 +188,7 @@ object RelayRoom {
         /** Dhy: YouTube + FP PodClips. */
         const val DHY = "YouTube + FP PodClips"
 
-        /** Myong: Shopee affiliate + Neo Fix. */
+        /** Myong/Myon: Shopee affiliate + Neo Fix. */
         const val MYONG = "Shopee affiliate + Neo Fix"
 
         /** Elio: AI UGC + Shutterstock. */
@@ -200,7 +200,10 @@ object RelayRoom {
                 ?.lowercase().orEmpty()
             return when (first) {
                 "dhy" -> DHY
-                "myong" -> MYONG
+                // Nama akun ini dieja "Myon" dan "Myong" di tempat
+                // berbeda (slot acc_myon, nama tampil "Myon Asli") —
+                // terima keduanya supaya domain tidak hilang.
+                "myon", "myong" -> MYONG
                 "elio" -> ELIO
                 else -> ""
             }

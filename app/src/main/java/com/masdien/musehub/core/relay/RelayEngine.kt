@@ -217,9 +217,18 @@ class RelayEngine(
      * kirim lewat [sender], catat hasilnya ke transkrip. Dijalankan
      * di thread-nya sendiri (lihat [startRound]); pengecualian apa
      * pun di sini TIDAK BOLEH membunuh thread lain — kegagalan
-     * dicatat sebagai entri sistem. [turnsDone] hanya naik bila
-     * giliran ini benar-benar diproses (bukan bila room sudah hilang
-     * / stop diminta sebelum mulai).
+     * dicatat sebagai entri sistem. [turnsDone] naik bila giliran
+     * ini diproses (bukan bila room sudah hilang).
+     *
+     * Keputusan giliran jalan/tidak dibuat SEKALI di [startRound]
+     * sebelum thread diluncurkan — begitu thread diluncurkan, giliran
+     * ini SELALU diselesaikan meski [stopRound] dipanggil di tengah
+     * jalan (klien native tidak menyediakan pembatalan streaming).
+     * Dulu ada cek `stopRequested` di sini yang membatalkan giliran
+     * yang thread-nya baru diluncurkan tapi belum sempat jalan —
+     * balapan itu membuat stop di tengah siaran membatalkan giliran
+     * yang sudah "jalan" dan hasil round jadi STOPPED padahal semua
+     * anggota sudah menjawab (regresi v1.0.13, test stopRound).
      */
     private fun runTurn(
         roomId: String,
@@ -231,7 +240,6 @@ class RelayEngine(
         turnsDone: AtomicInteger,
         roomGone: AtomicBoolean,
     ) {
-        if (stopRequested.get()) return
         val room = manager.getRoom(roomId)
         if (room == null) {
             roomGone.set(true)

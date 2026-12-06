@@ -121,6 +121,11 @@ class RelayRoomTest {
         assertEquals("YouTube + FP PodClips", RelayRoom.Domain.domainFor("Dhy Asli"))
         assertEquals("YouTube + FP PodClips", RelayRoom.Domain.domainFor("dhy"))
         assertEquals("Shopee affiliate + Neo Fix", RelayRoom.Domain.domainFor("Myong Asli"))
+        // Ejaan yang dipakai user + nama tampil ("Myon Asli", slot
+        // acc_myon) — regresi CI v1.0.13: dulu hanya "myong" yang
+        // cocok, "myon" jatuh ke "" dan peran anggota jadi kosong.
+        assertEquals("Shopee affiliate + Neo Fix", RelayRoom.Domain.domainFor("Myon Asli"))
+        assertEquals("Shopee affiliate + Neo Fix", RelayRoom.Domain.domainFor("myon"))
         assertEquals("AI UGC + Shutterstock", RelayRoom.Domain.domainFor("Elio Asli"))
         assertEquals("AI UGC + Shutterstock", RelayRoom.Domain.domainFor("ELIO"))
         // Nama tak dikenal / belum terdeteksi -> tanpa domain.

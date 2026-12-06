@@ -73,7 +73,10 @@ object UpdateChecker {
     private const val CONNECT_TIMEOUT_MS = 8_000
     private const val READ_TIMEOUT_MS = 8_000
 
-    private val mainHandler = Handler(Looper.getMainLooper())
+    // Lazy: Handler butuh Looper Android — jangan dibuat saat objek
+    // diinisialisasi, supaya fungsi murni (mis. compareVersions)
+    // tetap bisa dipakai dari unit test JVM.
+    private val mainHandler by lazy { Handler(Looper.getMainLooper()) }
 
     /** Release terbaru yang lebih baru dari versi terpasang. */
     data class UpdateInfo(
