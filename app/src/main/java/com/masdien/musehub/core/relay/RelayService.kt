@@ -67,7 +67,7 @@ class RelayService : Service() {
 
         private const val NOTIFICATION_ID = 2100
         private const val CHANNEL_ID = "relay_round"
-        private const val CHANNEL_NAME = "Relay room berjalan"
+        private const val CHANNEL_NAME = "Agen Hub"
 
         /** Mulai satu round (dari UI room, R3). */
         fun startRound(
@@ -252,7 +252,7 @@ class RelayService : Service() {
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
         )
         val builder = Notification.Builder(this, CHANNEL_ID)
-            .setContentTitle("Relay room berjalan")
+            .setContentTitle("Agen Hub berjalan")
             .setContentText(text)
             .setSmallIcon(R.mipmap.ic_launcher)
             .setContentIntent(openIntent)

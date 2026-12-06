@@ -17,17 +17,22 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.ArrowBack
 import androidx.compose.material.icons.filled.Check
+import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Info
 import androidx.compose.material.icons.filled.Notifications
 import androidx.compose.material.icons.filled.Send
+import androidx.compose.material.icons.filled.SignalWifiOff
 import androidx.compose.material3.AlertDialog
-import androidx.compose.material3.Button
+import androidx.compose.material3.Card
+import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -91,19 +96,23 @@ import kotlinx.coroutines.withContext
  *
  * Perilaku round (R2, revisi paralel v1.0.13):
  * - Kirim → [RelayService.startRound] (maxTurns = 10). Satu round
- *   dalam satu waktu (global): bila round lain berjalan, tombol
- *   kirim diblokir + dijelaskan room mana yang sedang berjalan.
+ *   dalam satu waktu (global): bila round lain berjalan, kirim
+ *   ditunda dengan pemberitahuan singkat (bukan spanduk status).
  * - Satu round = satu siaran paralel: pesan admin dikirim ke SEMUA
  *   anggota sekaligus, tiap anggota streaming jawabannya di
  *   koneksinya sendiri — layar ini merender satu kartu live per
  *   anggota yang sedang menulis, barengan.
- * - Saat round berjalan: spanduk status + tombol Berhenti (stop
- *   berlaku di batas giliran berikutnya — giliran yang sedang
- *   streaming diselesaikan dulu).
+ * - v1.0.16 — ROUND TIDAK LAGI DITAMPILKAN: tidak ada bar/spanduk/
+ *   chip "Round berjalan" di layar ini. Round jalan di latar
+ *   belakang (foreground service); yang tampil sebagai pengganti
+ *   adalah STATUS KONEKSI tiap anggota (header, ketuk → dialog
+ *   daftar online/offline) dan banner mengambang HANYA bila ada
+ *   agen yang terputus (kegagalan koneksi).
  * - Bila status room RUNNING tapi service relay TIDAK berjalan
- *   (sistem membunuh service di tengah round — tidak ada pemulihan
- *   otomatis), spanduk jujur + tombol "Reset status round" yang
- *   mengembalikan status ke IDLE (dicatat sebagai entri sistem).
+ *   (sistem membunuh service di tengah round), status di-reset
+ *   OTOMATIS ke IDLE setelah 2x pengamatan berturut-turut (±4
+ *   detik) + dicatat sebagai entri sistem — tanpa spanduk/tombol,
+ *   supaya layar tidak pernah macet di RUNNING.
  * - Transkrip dibaca ulang dari [RoomStore] tiap 2 detik, jadi
  *   balasan + entri [Sistem] muncul begitu giliran selesai.
  * - Detail room: daftar anggota + domainnya, dan aksi "tambah
@@ -142,6 +151,20 @@ fun RoomChatScreen(
     // v1.0.14: dialog konfirmasi hapus room (dari detail room).
     var showDeleteConfirm by remember { mutableStateOf(false) }
     var roomMissing by remember { mutableStateOf(false) }
+    // v1.0.16: status koneksi anggota — sesi login per slot (dibaca
+    // segar tiap refresh) + dialog status + panduan koneksi ulang.
+    var loggedInBySlot by remember { mutableStateOf<Map<String, Boolean>>(emptyMap()) }
+    var showMemberStatus by remember { mutableStateOf(false) }
+    var guideFor by remember {
+        mutableStateOf<MemberConnection.MemberStatus?>(null)
+    }
+    // v1.0.16: id entri kegagalan koneksi yang banner "terputus"-nya
+    // sudah ditutup user (satu sesi layar) — jangan tampilkan lagi.
+    var dismissedDisconnectIds by remember { mutableStateOf<Set<String>>(emptySet()) }
+    // v1.0.16: berapa kali berturut-turut refresh melihat status
+    // RUNNING yang basi (service mati) — reset otomatis setelah 2x
+    // (±4 detik), supaya jeda start service tidak ikut di-reset.
+    var staleObservations by remember { mutableStateOf(0) }
 
     suspend fun refresh() {
         val r = withContext(Dispatchers.IO) { manager.getRoom(roomId) }
@@ -158,14 +181,47 @@ fun RoomChatScreen(
         val add = withContext(Dispatchers.IO) {
             if (r != null) manager.addablePreviews(r) else emptyList()
         }
+        val loggedIn = withContext(Dispatchers.IO) {
+            if (r != null) {
+                r.members.associate { it.slotId to manager.isSlotLoggedIn(it.slotId) }
+            } else {
+                emptyMap()
+            }
+        }
         room = r
         otherRunningRoom = others
         serviceRunning = svc
         addable = add
+        loggedInBySlot = loggedIn
         if (r == null) roomMissing = true
         if (r != null) {
             names = withContext(Dispatchers.IO) { manager.detectedNamesFor(r) }
                 .mapValues { (_, detected) -> RelayRoom.Display.displayName(detected) }
+        }
+        // v1.0.16: reset OTOMATIS status RUNNING yang basi (service
+        // relay mati di tengah round) setelah 2x pengamatan
+        // berturut-turut — tanpa spanduk/tombol (status round tidak
+        // lagi ditampilkan). Sekali reset, pengamatan dimulai dari 0.
+        if (r != null && RoomDisplay.isStaleRunning(r, svc)) {
+            staleObservations += 1
+            if (staleObservations >= 2) {
+                staleObservations = 0
+                withContext(Dispatchers.IO) {
+                    runCatching {
+                        manager.setRoundStatus(roomId, RelayRoom.RoundStatus.IDLE)
+                        manager.appendMessage(
+                            roomId, RelayRoom.SENDER_ADMIN,
+                            "[Sistem] Status round di-reset otomatis — " +
+                                "service relay tidak berjalan saat dicek, " +
+                                "jadi round yang terpotong tidak bisa " +
+                                "dilanjutkan. Kirim pesan baru untuk memulai lagi.",
+                        )
+                    }
+                }
+                runCatching { refresh() }
+            }
+        } else {
+            staleObservations = 0
         }
     }
 
@@ -192,7 +248,33 @@ fun RoomChatScreen(
     }
     val stale = currentRoom != null &&
         RoomDisplay.isStaleRunning(currentRoom, serviceRunning)
-    val running = currentRoom?.roundStatus == RelayRoom.RoundStatus.RUNNING
+
+    // Kartu live dikumpulkan di sini (dipakai status koneksi di
+    // bawah juga, bukan hanya kartu streaming).
+    val liveTurns by LiveTurnStateHolder.liveTurns.collectAsState()
+
+    // v1.0.16: status koneksi tiap anggota (header + dialog) —
+    // dihitung dari transkrip + kartu live + state sesi login.
+    // Streaming = online; hasil giliran terakhir / sesi menentukan
+    // sisanya (lihat MemberConnection).
+    val memberStatuses = remember(currentRoom, names, loggedInBySlot, liveTurns) {
+        val roomNow = currentRoom ?: return@remember emptyList()
+        val streamingSlotIds = liveTurns
+            .filter { it.roomId == roomId && it.state == LiveTurnState.STREAMING }
+            .map { it.slotId }
+            .toSet()
+        MemberConnection.deriveStatuses(
+            roomNow, names, streamingSlotIds, loggedInBySlot,
+        )
+    }
+
+    // v1.0.16: banner mengambang "Agen X terputus" — hanya bila ada
+    // kegagalan KONEKSI terbaru yang belum ditutup dan anggotanya
+    // belum pulih. Round normal tidak memunculkan apa-apa.
+    val pendingDisconnect = remember(currentRoom, names, dismissedDisconnectIds) {
+        val roomNow = currentRoom ?: return@remember null
+        MemberConnection.latestDisconnect(roomNow, names, dismissedDisconnectIds)
+    }
 
     val listState = rememberLazyListState()
     val transcriptSize = currentRoom?.transcript?.size ?: 0
@@ -212,7 +294,6 @@ fun RoomChatScreen(
     // final sudah masuk transkrip (lalu kartu live disembunyikan).
     // Disembunyikan juga bila status round basi (service mati di
     // tengah round — giliran itu tidak akan pernah selesai).
-    val liveTurns by LiveTurnStateHolder.liveTurns.collectAsState()
     val visibleLiveTurns = remember(liveTurns, currentRoom, stale, names) {
         val roomNow = currentRoom ?: return@remember emptyList()
         if (stale) return@remember emptyList()
@@ -274,76 +355,28 @@ fun RoomChatScreen(
                 RoomHeader(
                     room = currentRoom!!,
                     names = names,
+                    statuses = memberStatuses,
                     onBack = onBack,
                     onInfo = { showDetail = true },
                     onBell = onOpenNotifications,
+                    // v1.0.16: ketuk header (nama + status) → dialog
+                    // daftar anggota online/offline.
+                    onStatusClick = { showMemberStatus = true },
                 )
             }
         },
         bottomBar = {
             if (currentRoom != null) {
                 Column {
-                    // Spanduk status round (berjalan / basi / terblokir).
-                    // v1.0.13: bila ada giliran yang sedang streaming,
-                    // spanduk menyebut siapa saja yang sedang menulis
-                    // (bisa beberapa sekaligus — round paralel).
-                    if (running && !stale) {
-                        val liveNames = visibleLiveTurns
-                            .filter { it.state == LiveTurnState.STREAMING }
-                            .mapNotNull { names[it.slotId] }
-                            .distinct()
-                        StatusBanner(
-                            text = if (liveNames.isNotEmpty()) {
-                                "Round berjalan — ${liveNames.joinToString(", ")} " +
-                                    "sedang menulis…"
-                            } else {
-                                "Round berjalan — giliran yang sedang streaming " +
-                                    "diselesaikan dulu, lalu round berhenti."
-                            },
-                            actionLabel = "Berhenti",
-                            onAction = {
-                                RelayService.stopRound(context, roomId)
-                                notice = "Round akan berhenti di batas giliran berikutnya."
-                            },
-                        )
-                    }
-                    if (stale) {
-                        StatusBanner(
-                            text = "Status round tertinggal di RUNNING, tapi service relay " +
-                                "tidak berjalan — round terpotong (mungkin sistem " +
-                                "menutupnya) dan tidak bisa dilanjutkan.",
-                            actionLabel = "Reset status round",
-                            isWarning = true,
-                            onAction = {
-                                scope.launch {
-                                    runCatching {
-                                        withContext(Dispatchers.IO) {
-                                            manager.setRoundStatus(
-                                                roomId, RelayRoom.RoundStatus.IDLE,
-                                            )
-                                            manager.appendMessage(
-                                                roomId, RelayRoom.SENDER_ADMIN,
-                                                "[Sistem] Status round di-reset manual — " +
-                                                    "service relay tidak berjalan saat dicek, " +
-                                                    "jadi round yang terpotong tidak bisa " +
-                                                    "dilanjutkan. Mulai round baru bila perlu.",
-                                            )
-                                        }
-                                    }.onFailure {
-                                        notice = "Gagal me-reset status round."
-                                    }
-                                    runCatching { refresh() }
-                                }
-                            },
-                        )
-                    }
-                    if (sendState is RoomDisplay.SendState.OtherRoundRunning) {
-                        StatusBanner(
-                            text = RoomDisplay.blockedExplanation(sendState) ?: "",
-                            actionLabel = null,
-                            onAction = null,
-                        )
-                    }
+                    // v1.0.16: TIDAK ADA lagi spanduk status round di
+                    // sini (bar "Round berjalan" + tombol "Berhenti",
+                    // spanduk "X sedang menulis", spanduk status basi,
+                    // dan spanduk "round di room lain" semuanya
+                    // dihapus — round jalan di latar belakang, tanpa
+                    // keterangan tampil). Yang tersisa di bar bawah:
+                    // pemberitahuan singkat (transien, hilang saat
+                    // mengetik), popup @mention, dan bar input.
+                    // Status round basi di-reset OTOMATIS di refresh().
                     if (notice != null) {
                         Text(
                             text = notice!!,
@@ -366,14 +399,28 @@ fun RoomChatScreen(
                     InputBar(
                         message = message,
                         onMessageChange = { message = it; notice = null },
-                        sendEnabled = sendState == RoomDisplay.SendState.Ready,
+                        // v1.0.16: tombol kirim aktif selama ada teks —
+                        // status round tidak lagi memblokir tombol
+                        // secara kasatmata. Bila round lain sedang
+                        // berjalan, kirim ditunda dengan pemberitahuan
+                        // singkat (transien) di onSend.
+                        sendEnabled = message.text.isNotBlank(),
                         onSend = {
                             val text = message.text.trim()
                             if (text.isEmpty()) return@InputBar
-                            RelayService.startRound(context, roomId, text)
-                            message = TextFieldValue("")
-                            notice = "Round dimulai — balasan tiap anggota muncul di sini."
-                            scope.launch { refresh() }
+                            when (sendState) {
+                                RoomDisplay.SendState.Ready -> {
+                                    RelayService.startRound(context, roomId, text)
+                                    message = TextFieldValue("")
+                                    notice = "Pesan dikirim — balasan anggota muncul di sini."
+                                    scope.launch { refresh() }
+                                }
+                                RoomDisplay.SendState.OwnRoundRunning,
+                                is RoomDisplay.SendState.OtherRoundRunning -> {
+                                    notice = RoomDisplay.blockedExplanation(sendState)
+                                }
+                                RoomDisplay.SendState.EmptyMessage -> Unit
+                            }
                         },
                         onPlusClick = { showPlusMenu = true },
                     )
@@ -385,40 +432,11 @@ fun RoomChatScreen(
                             text = { Text("Lihat anggota") },
                             onClick = { showPlusMenu = false; showDetail = true },
                         )
+                        // v1.0.16: status koneksi anggota (online/offline).
                         DropdownMenuItem(
-                            text = { Text("Hentikan round") },
-                            enabled = running && !stale,
-                            onClick = {
-                                showPlusMenu = false
-                                RelayService.stopRound(context, roomId)
-                                notice = "Round akan berhenti di batas giliran berikutnya."
-                            },
+                            text = { Text("Lihat status agen") },
+                            onClick = { showPlusMenu = false; showMemberStatus = true },
                         )
-                        if (stale) {
-                            DropdownMenuItem(
-                                text = { Text("Reset status round") },
-                                onClick = {
-                                    showPlusMenu = false
-                                    scope.launch {
-                                        runCatching {
-                                            withContext(Dispatchers.IO) {
-                                                manager.setRoundStatus(
-                                                    roomId, RelayRoom.RoundStatus.IDLE,
-                                                )
-                                                manager.appendMessage(
-                                                    roomId, RelayRoom.SENDER_ADMIN,
-                                                    "[Sistem] Status round di-reset manual — " +
-                                                        "service relay tidak berjalan saat dicek.",
-                                                )
-                                            }
-                                        }.onFailure {
-                                            notice = "Gagal me-reset status round."
-                                        }
-                                        runCatching { refresh() }
-                                    }
-                                },
-                            )
-                        }
                     }
                 }
             }
@@ -456,14 +474,33 @@ fun RoomChatScreen(
             ) { androidx.compose.material3.CircularProgressIndicator() }
             else -> {
                 val items = transcriptItems
-                LazyColumn(
-                    state = listState,
+                // v1.0.16: banner mengambang "Agen X terputus" di atas
+                // transkrip — HANYA bila ada kegagalan koneksi terbaru
+                // yang belum ditutup dan anggotanya belum pulih.
+                // Ketuk → dialog status agen; X → tutup banner.
+                Column(
                     modifier = Modifier
                         .fillMaxSize()
-                        .padding(padding)
-                        .padding(horizontal = 16.dp, vertical = 12.dp),
-                    verticalArrangement = Arrangement.spacedBy(12.dp),
+                        .padding(padding),
                 ) {
+                    if (pendingDisconnect != null) {
+                        DisconnectBanner(
+                            event = pendingDisconnect,
+                            onOpenStatus = { showMemberStatus = true },
+                            onDismiss = {
+                                dismissedDisconnectIds =
+                                    dismissedDisconnectIds + pendingDisconnect.entryId
+                            },
+                        )
+                    }
+                    LazyColumn(
+                        state = listState,
+                        modifier = Modifier
+                            .weight(1f)
+                            .fillMaxWidth()
+                            .padding(horizontal = 16.dp, vertical = 12.dp),
+                        verticalArrangement = Arrangement.spacedBy(12.dp),
+                    ) {
                     // Transkrip hanya bertambah (append) — indeks stabil.
                     items(items.size) { index ->
                         when (val item = items[index]) {
@@ -506,7 +543,24 @@ fun RoomChatScreen(
                         }
                     }
                 }
+                }
             }
+        }
+
+        if (showMemberStatus && currentRoom != null) {
+            MemberStatusDialog(
+                room = currentRoom!!,
+                statuses = memberStatuses,
+                onGuide = { status -> guideFor = status },
+                onDismiss = { showMemberStatus = false },
+            )
+        }
+
+        if (guideFor != null) {
+            ReconnectGuideDialog(
+                status = guideFor!!,
+                onDismiss = { guideFor = null },
+            )
         }
 
         if (showDetail && currentRoom != null) {
@@ -570,13 +624,23 @@ private val relayGradient: Brush
         listOf(MuseHubColors.NeonPurple, MuseHubColors.NeonBlue),
     )
 
+/**
+ * Header chat room (v1.0.16): panah kembali, avatar grup tumpuk,
+ * nama room + subjudul status koneksi ("N Akun Aktif • Semua
+ * online" / "• 2 online, 1 offline") dengan titik hijau/merah.
+ * TIDAK ADA lagi suffix "• Round berjalan" — status round tidak
+ * dirender. Ketuk area nama/subjudul → dialog daftar anggota
+ * online/offline ([onStatusClick]).
+ */
 @Composable
 private fun RoomHeader(
     room: RelayRoom.Room,
     names: Map<String, String>,
+    statuses: List<MemberConnection.MemberStatus>,
     onBack: () -> Unit,
     onInfo: () -> Unit,
     onBell: () -> Unit,
+    onStatusClick: () -> Unit,
 ) {
     Surface(color = MaterialTheme.colorScheme.surface) {
         Row(
@@ -590,19 +654,39 @@ private fun RoomHeader(
             }
             StackedAvatars(room = room, names = names)
             Spacer(modifier = Modifier.width(10.dp))
-            Column(modifier = Modifier.weight(1f)) {
+            Column(
+                modifier = Modifier
+                    .weight(1f)
+                    .clickable { onStatusClick() },
+            ) {
                 Text(
                     text = room.name,
                     style = MaterialTheme.typography.titleMedium,
                     fontWeight = FontWeight.Bold,
                     maxLines = 1,
                 )
-                Text(
-                    text = room.activeLabel +
-                        if (room.roundStatus == RelayRoom.RoundStatus.RUNNING) " • Round berjalan" else "",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.secondary,
-                )
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    val allOnline = statuses.isNotEmpty() &&
+                        statuses.all { it.status == MemberConnection.Status.ONLINE }
+                    Box(
+                        modifier = Modifier
+                            .size(8.dp)
+                            .clip(CircleShape)
+                            .background(
+                                if (allOnline) Color(0xFF22C55E)
+                                else MaterialTheme.colorScheme.error,
+                            ),
+                    )
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text(
+                        text = MemberConnection.headerSubtitle(
+                            room.activeLabel, statuses,
+                        ),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.secondary,
+                        maxLines = 1,
+                    )
+                }
             }
             IconButton(onClick = onInfo) {
                 Icon(Icons.Filled.Info, contentDescription = "Detail room")
@@ -912,37 +996,195 @@ private fun SystemNote(item: RoomDisplay.RoomMessageItem.SystemMessage) {
     )
 }
 
+/**
+ * Banner mengambang "Agen X terputus" (v1.0.16) — HANYA muncul
+ * saat ada kegagalan koneksi ke seorang agen. Ketuk banner →
+ * dialog status agen; tombol X → tutup banner (tidak muncul lagi
+ * untuk kegagalan yang sama di sesi layar ini).
+ */
 @Composable
-private fun StatusBanner(
-    text: String,
-    actionLabel: String?,
-    onAction: (() -> Unit)?,
-    isWarning: Boolean = false,
+private fun DisconnectBanner(
+    event: MemberConnection.FailureEvent,
+    onOpenStatus: () -> Unit,
+    onDismiss: () -> Unit,
 ) {
-    Surface(
-        color = if (isWarning) {
-            MuseHubColors.Warning.copy(alpha = 0.15f)
-        } else {
-            MaterialTheme.colorScheme.surfaceVariant
-        },
+    Card(
+        onClick = onOpenStatus,
+        colors = CardDefaults.cardColors(
+            containerColor = MaterialTheme.colorScheme.errorContainer,
+        ),
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 16.dp, vertical = 8.dp),
     ) {
         Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 16.dp, vertical = 8.dp),
+            modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            Text(
-                text = text,
-                style = MaterialTheme.typography.bodySmall,
-                modifier = Modifier.weight(1f),
+            Icon(
+                Icons.Filled.SignalWifiOff,
+                contentDescription = null,
+                tint = MaterialTheme.colorScheme.onErrorContainer,
             )
-            if (actionLabel != null && onAction != null) {
-                Spacer(modifier = Modifier.width(8.dp))
-                Button(onClick = onAction) { Text(actionLabel) }
+            Spacer(modifier = Modifier.width(10.dp))
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = "Agen ${event.displayName} terputus",
+                    style = MaterialTheme.typography.titleSmall,
+                    fontWeight = FontWeight.Bold,
+                    color = MaterialTheme.colorScheme.onErrorContainer,
+                )
+                Text(
+                    text = MemberConnection.shortReason(event.reason) +
+                        " — ketuk untuk detail.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onErrorContainer,
+                )
+            }
+            IconButton(onClick = onDismiss) {
+                Icon(
+                    Icons.Filled.Close,
+                    contentDescription = "Tutup",
+                    tint = MaterialTheme.colorScheme.onErrorContainer,
+                )
             }
         }
     }
+}
+
+/**
+ * Dialog daftar anggota dengan status online/offline (v1.0.16) —
+ * dibuka dari header chat grup (ketuk nama/status) atau menu "+".
+ * Anggota offline punya tombol 'i' → panduan koneksi ulang.
+ */
+@Composable
+private fun MemberStatusDialog(
+    room: RelayRoom.Room,
+    statuses: List<MemberConnection.MemberStatus>,
+    onGuide: (MemberConnection.MemberStatus) -> Unit,
+    onDismiss: () -> Unit,
+) {
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("Status agen") },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                Text(
+                    text = "Online/offline dari koneksi terakhir tiap agen " +
+                        "ke room \"${room.name}\".",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                statuses.forEach { status ->
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .size(36.dp)
+                                .clip(CircleShape)
+                                .background(
+                                    Color(RoomDisplay.avatarAccentArgb(status.slotId)),
+                                ),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Text(
+                                text = RelayRoom.Display.avatarInitial(status.displayName),
+                                style = MaterialTheme.typography.titleSmall,
+                                fontWeight = FontWeight.Bold,
+                                color = Color.White,
+                            )
+                        }
+                        Spacer(modifier = Modifier.width(10.dp))
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = status.displayName,
+                                style = MaterialTheme.typography.titleSmall,
+                                fontWeight = FontWeight.Bold,
+                            )
+                            if (status.role.isNotBlank()) {
+                                Text(
+                                    text = status.role,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                            }
+                            Text(
+                                text = status.detail,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = if (status.status == MemberConnection.Status.OFFLINE) {
+                                    MaterialTheme.colorScheme.error
+                                } else {
+                                    MaterialTheme.colorScheme.onSurfaceVariant
+                                },
+                            )
+                        }
+                        Surface(
+                            color = if (status.status == MemberConnection.Status.ONLINE) {
+                                Color(0xFF22C55E)
+                            } else {
+                                MaterialTheme.colorScheme.error
+                            },
+                            shape = MaterialTheme.shapes.small,
+                        ) {
+                            Text(
+                                text = if (status.status == MemberConnection.Status.ONLINE) {
+                                    "Online"
+                                } else {
+                                    "Offline"
+                                },
+                                style = MaterialTheme.typography.labelSmall,
+                                color = Color.White,
+                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                            )
+                        }
+                        if (status.status == MemberConnection.Status.OFFLINE) {
+                            IconButton(onClick = { onGuide(status) }) {
+                                Icon(
+                                    Icons.Filled.Info,
+                                    contentDescription = "Panduan koneksi ulang",
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = onDismiss) { Text("Tutup") }
+        },
+    )
+}
+
+/**
+ * Panduan koneksi ulang untuk agen yang offline + cara pakai grup
+ * chat (v1.0.16) — dibuka dari tombol 'i' di dialog status.
+ */
+@Composable
+private fun ReconnectGuideDialog(
+    status: MemberConnection.MemberStatus,
+    onDismiss: () -> Unit,
+) {
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("Agen ${status.displayName} terputus") },
+        text = {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .verticalScroll(rememberScrollState()),
+            ) {
+                Text(
+                    text = MemberConnection.reconnectGuide(status),
+                    style = MaterialTheme.typography.bodyMedium,
+                )
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = onDismiss) { Text("Tutup") }
+        },
+    )
 }
 
 /** Bar input bawah — [+] + kolom abu gelap + tombol kirim gradien. */

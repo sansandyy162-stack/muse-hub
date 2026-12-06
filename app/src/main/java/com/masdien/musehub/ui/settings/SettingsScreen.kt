@@ -35,6 +35,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import com.masdien.musehub.core.AutoSleep
 import com.masdien.musehub.core.UpdateChecker
+import com.masdien.musehub.ui.relay.MemberConnection
 import com.masdien.musehub.ui.theme.ThemeMode
 
 /**
@@ -47,7 +48,7 @@ fun formatAppVersion(versionName: String, versionCode: Int): String =
 /**
  * Layar Setting (v1.0.13) — pengganti item-item drawer:
  * versi APK, toggle notifikasi update, konfig testing (Native PoC +
- * Ruang Relay), durasi non-aktif (auto-sleep), dan toggle tema.
+ * Agen Hub), durasi non-aktif (auto-sleep), dan toggle tema.
  *
  * Semua state dibaca/ditulis pemanggil (MainActivity); layar ini
  * hanya menampilkan + meneruskan perubahan. Persistensi:
@@ -236,7 +237,7 @@ fun SettingsScreen(
                         onClick = onOpenNativePoc,
                     )
                     SettingsNavRow(
-                        label = "Ruang Relay",
+                        label = MemberConnection.ROOMS_TITLE,
                         description = "Buka daftar room untuk tes relay",
                         onClick = onOpenRooms,
                     )

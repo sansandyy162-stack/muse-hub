@@ -135,7 +135,7 @@ fun CreateRoomScreen(
             TopAppBar(
                 title = {
                     Text(
-                        if (step == CreateStep.FORM) "Buat room relay" else "Verifikasi identitas",
+                        if (step == CreateStep.FORM) "Buat room" else "Verifikasi identitas",
                         style = MaterialTheme.typography.titleLarge,
                     )
                 },

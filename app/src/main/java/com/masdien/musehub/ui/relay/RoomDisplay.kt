@@ -17,11 +17,13 @@ import java.util.Locale
  *   oleh pemanggil (`RelayRoomManager.displayNameFor`) — JANGAN
  *   pernah menebak nama dari slotId (temuan R4b).
  * - Satu round dalam satu waktu (global, R2): bila ada round lain
- *   yang berjalan, tombol kirim diblokir dengan penjelasan.
+ *   yang berjalan, tombol kirim ditunda dengan pemberitahuan singkat
+ *   (transien) — tanpa spanduk status round (v1.0.16).
  * - Status RUNNING yang basi: room RUNNING tapi service relay tidak
  *   berjalan (sistem membunuh service di tengah round — tidak ada
- *   pemulihan otomatis, R2). UI harus menampilkan keadaan itu
- *   dengan jujur + menawarkan reset status ke IDLE.
+ *   pemulihan otomatis, R2). Status di-reset OTOMATIS ke IDLE oleh
+ *   layar room setelah 2x pengamatan berturut-turut (v1.0.16);
+ *   JANGAN biarkan UI macet di RUNNING.
  */
 object RoomDisplay {
 
@@ -183,14 +185,20 @@ object RoomDisplay {
     fun isStaleRunning(room: RelayRoom.Room, serviceRunning: Boolean): Boolean =
         room.roundStatus == RelayRoom.RoundStatus.RUNNING && !serviceRunning
 
-    /** Penjelasan singkat untuk [SendState] yang memblokir kirim. */
+    /**
+     * Penjelasan singkat untuk [SendState] yang menunda kirim —
+     * dipakai sebagai pemberitahuan singkat (transien) saat pengguna
+     * mengetuk kirim. Sengaja TIDAK menyebut "round" (v1.0.16:
+     * status round tidak lagi ditampilkan): yang pengguna perlu
+     * tahu hanya "tunggu sebentar, lalu kirim lagi".
+     */
     fun blockedExplanation(state: SendState): String? = when (state) {
         is SendState.OtherRoundRunning ->
-            "Round sedang berjalan di room \"${state.roomName}\" — " +
-                "satu round dalam satu waktu. Tunggu selesai atau hentikan dulu."
+            "Ada balasan yang masih berjalan di room \"${state.roomName}\" — " +
+                "tunggu sebentar, lalu kirim lagi."
         SendState.OwnRoundRunning ->
-            "Round sedang berjalan — giliran yang sedang streaming " +
-                "diselesaikan dulu, lalu round berhenti di batas giliran berikutnya."
+            "Balasan anggota masih berjalan — tunggu sebentar, " +
+                "lalu kirim lagi."
         SendState.EmptyMessage -> null
         SendState.Ready -> null
     }

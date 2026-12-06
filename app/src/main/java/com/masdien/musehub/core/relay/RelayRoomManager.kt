@@ -94,6 +94,13 @@ class RelayRoomManager(
     private val isKnownSlot: (String) -> Boolean = { slotId ->
         AccountRegistry.slotById(slotId) != null
     },
+    /**
+     * Cek sesi akun masih login (v1.0.16, untuk status koneksi
+     * anggota di header room) — default `true` (dianggap login
+     * sampai state sesi benar-benar dibaca, supaya UI tidak menuduh
+     * offline sebelum data ada).
+     */
+    private val isLoggedIn: (String) -> Boolean = { true },
 ) {
 
     companion object {
@@ -115,6 +122,12 @@ class RelayRoomManager(
                 },
                 detectedNameFor = { slotId ->
                     DashboardStore.getAccountInfo(appContext, slotId).detectedName
+                },
+                isLoggedIn = { slotId ->
+                    // Sama seperti DashboardData: login = stats
+                    // loggedIn DAN sesi tidak kedaluwarsa.
+                    DashboardStore.getStats(appContext, slotId).loggedIn &&
+                        !DashboardStore.getAccountInfo(appContext, slotId).sessionExpired
                 },
             )
         }
@@ -158,6 +171,9 @@ class RelayRoomManager(
     /** Nama tampil live satu slot (untuk render R3). */
     fun displayNameFor(slotId: String): String =
         RelayRoom.Display.displayName(detectedNameFor(slotId))
+
+    /** Sesi akun di [slotId] masih login (v1.0.16 — status koneksi anggota). */
+    fun isSlotLoggedIn(slotId: String): Boolean = isLoggedIn(slotId)
 
     /** Peta slotId -> nama terdeteksi live untuk semua anggota room. */
     fun detectedNamesFor(room: RelayRoom.Room): Map<String, String> =

@@ -22,7 +22,7 @@ object Routes {
      * Item navigasi footer (v1.0.13) — menggantikan drawer/sidebar.
      * Tepat 4 item; layar lain (notifikasi, Native PoC, ruang relay,
      * buat room, chat room) BUKAN tujuan footer — dibuka dari
-     * tempatnya masing-masing (lonceng, Setting, kartu Ruang Relay).
+     * tempatnya masing-masing (lonceng, Setting, kartu Agen Hub).
      */
     object FooterNav {
         data class Item(val route: String, val label: String)
@@ -38,7 +38,7 @@ object Routes {
         val ROUTES: Set<String> = ITEMS.map { it.route }.toSet()
     }
 
-    /** Ruang relay (R3) — daftar room, dibuka dari kartu Ruang Relay
+    /** Agen Hub (R3, dulu "Ruang Relay") — daftar room, dibuka dari kartu Agen Hub
      *  di dashboard / entri Konfig testing di Setting (v1.0.13). */
     const val ROOMS = "rooms"
 

@@ -12,8 +12,6 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
-import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.ArrowBack
@@ -31,13 +29,11 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
-import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -45,18 +41,13 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.text.AnnotatedString
-import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import com.masdien.musehub.core.CrashLog
 import com.masdien.musehub.core.relay.RelayRoom
 import com.masdien.musehub.core.relay.RelayRoomDeletion
-import com.masdien.musehub.ui.theme.MuseHubColors
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -65,9 +56,15 @@ import kotlinx.coroutines.withContext
  * Daftar room relay (R3 — v1.0.9).
  *
  * Satu baris per room: nama room, "N Akun Aktif" (dinamis, mengikuti
- * anggota), cuplikan pesan terakhir + jam, dan lencana "Round berjalan"
- * bila statusnya RUNNING. Ketuk baris → layar chat room.
- * Tombol "Buat room" → layar buat room (verifikasi identitas dulu).
+ * anggota), cuplikan pesan terakhir + jam. Ketuk baris → layar chat
+ * room. Tombol "Buat room" → layar buat room (verifikasi identitas
+ * dulu).
+ *
+ * v1.0.16: TIDAK ADA lagi lencana "Round berjalan" (status round
+ * tidak ditampilkan di mana pun) dan TIDAK ADA lagi penanda crash
+ * (banner "Aplikasi sempat crash" dihapus — penulisan file log
+ * crash CrashLog tetap ada sebagai infrastruktur diagnostik tanpa
+ * permukaan UI). Nama layar: "Agen Hub".
  *
  * Hapus room (v1.0.14): menu titik-tiga di tiap baris → "Hapus room"
  * → dialog konfirmasi (nama room + peringatan tidak bisa dibatalkan).
@@ -86,25 +83,17 @@ fun RoomListScreen(
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
-    val clipboard = LocalClipboardManager.current
     // v1.0.14: salinan lokal daftar room — hapus room menghilangkan
     // barisnya dari daftar ini tanpa menunggu navigasi ulang (daftar
     // dimuat ulang penuh tiap kali layar daftar dibuka).
     var shownRooms by remember(rooms) { mutableStateOf(rooms) }
     // v1.0.14: room yang menunggu konfirmasi hapus (dialog).
     var pendingDelete by remember { mutableStateOf<RelayRoom.Room?>(null) }
-    // v1.0.10: jejak crash terakhir (diagnostik tindak lanjut crash
-    // live saat buat relay) — dibaca sekali saat layar dibuka.
-    var crashLog by remember { mutableStateOf<String?>(null) }
-    var showCrashDialog by remember { mutableStateOf(false) }
-    LaunchedEffect(Unit) {
-        crashLog = withContext(Dispatchers.IO) { CrashLog.readLastCrash(context) }
-    }
     Scaffold(
         modifier = modifier,
         topBar = {
             TopAppBar(
-                title = { Text("Ruang Relay", style = MaterialTheme.typography.titleLarge) },
+                title = { Text(MemberConnection.ROOMS_TITLE, style = MaterialTheme.typography.titleLarge) },
                 navigationIcon = {
                     IconButton(onClick = onBack) {
                         Icon(Icons.Filled.ArrowBack, contentDescription = "Kembali")
@@ -128,28 +117,6 @@ fun RoomListScreen(
                 .fillMaxSize()
                 .padding(padding),
         ) {
-            // v1.0.10: penanda crash terakhir. Ketuk untuk melihat
-            // ringkasan yang sudah diredaksi (tanpa token/cookie),
-            // menyalinnya untuk dikirim, atau menghapusnya.
-            if (crashLog != null) {
-                Card(
-                    onClick = { showCrashDialog = true },
-                    colors = CardDefaults.cardColors(
-                        containerColor = MaterialTheme.colorScheme.errorContainer,
-                    ),
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 16.dp, vertical = 8.dp),
-                ) {
-                    Text(
-                        text = "Aplikasi sempat crash — ketuk untuk melihat ringkasan " +
-                            "(sudah diredaksi, tanpa token/cookie).",
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = MaterialTheme.colorScheme.onErrorContainer,
-                        modifier = Modifier.padding(16.dp),
-                    )
-                }
-            }
             if (shownRooms.isEmpty()) {
             Column(
                 modifier = Modifier
@@ -165,7 +132,7 @@ fun RoomListScreen(
                 )
                 Spacer(modifier = Modifier.height(12.dp))
                 Text(
-                    text = "Belum ada room relay",
+                    text = "Belum ada room",
                     style = MaterialTheme.typography.titleLarge,
                     fontWeight = FontWeight.Bold,
                     textAlign = TextAlign.Center,
@@ -195,24 +162,6 @@ fun RoomListScreen(
                 }
             }
         }
-        }
-
-        if (showCrashDialog && crashLog != null) {
-            CrashLogDialog(
-                crashLog = crashLog!!,
-                onCopy = {
-                    clipboard.setText(AnnotatedString(crashLog!!))
-                    Toast.makeText(context, "Ringkasan crash disalin.", Toast.LENGTH_SHORT).show()
-                },
-                onClear = {
-                    scope.launch {
-                        withContext(Dispatchers.IO) { CrashLog.clear(context) }
-                        crashLog = null
-                        showCrashDialog = false
-                    }
-                },
-                onDismiss = { showCrashDialog = false },
-            )
         }
 
         // v1.0.14: dialog konfirmasi hapus room — SELALU muncul
@@ -282,20 +231,8 @@ private fun RoomListItem(
                     overflow = TextOverflow.Ellipsis,
                     modifier = Modifier.weight(1f),
                 )
-                if (room.roundStatus == RelayRoom.RoundStatus.RUNNING) {
-                    Spacer(modifier = Modifier.width(8.dp))
-                    Surface(
-                        color = MuseHubColors.NeonPurple,
-                        shape = MaterialTheme.shapes.small,
-                    ) {
-                        Text(
-                            text = "Round berjalan",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = androidx.compose.ui.graphics.Color.White,
-                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
-                        )
-                    }
-                }
+                // v1.0.16: TIDAK ADA lagi lencana "Round berjalan" —
+                // status round tidak ditampilkan di mana pun.
                 IconButton(onClick = { showMenu = true }) {
                     Icon(Icons.Filled.MoreVert, contentDescription = "Opsi room")
                 }
@@ -384,46 +321,6 @@ internal fun DeleteRoomDialog(
         },
         dismissButton = {
             TextButton(onClick = onDismiss) { Text("Batal") }
-        },
-    )
-}
-
-/**
- * Dialog ringkasan crash terakhir (v1.0.10 — diagnostik tindak lanjut
- * crash live saat buat relay): teks jejak yang sudah diredaksi
- * (tanpa token/cookie) + tombol salin / hapus / tutup.
- */
-@Composable
-private fun CrashLogDialog(
-    crashLog: String,
-    onCopy: () -> Unit,
-    onClear: () -> Unit,
-    onDismiss: () -> Unit,
-) {
-    AlertDialog(
-        onDismissRequest = onDismiss,
-        title = { Text("Ringkasan crash terakhir") },
-        text = {
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .verticalScroll(rememberScrollState()),
-            ) {
-                Text(
-                    text = crashLog,
-                    style = MaterialTheme.typography.bodySmall,
-                    fontFamily = FontFamily.Monospace,
-                )
-            }
-        },
-        confirmButton = {
-            TextButton(onClick = onCopy) { Text("Salin") }
-        },
-        dismissButton = {
-            Row {
-                TextButton(onClick = onClear) { Text("Hapus") }
-                TextButton(onClick = onDismiss) { Text("Tutup") }
-            }
         },
     )
 }

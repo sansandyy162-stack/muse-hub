@@ -57,13 +57,14 @@ import androidx.compose.ui.unit.dp
 import com.masdien.musehub.model.Account
 import com.masdien.musehub.ui.components.AccountAvatar
 import com.masdien.musehub.ui.components.TokenBar
+import com.masdien.musehub.ui.relay.MemberConnection
 import com.masdien.musehub.ui.theme.MuseHubColors
 
 /**
  * Dashboard — layar utama Muse Hub.
  * v1.0.13: drawer/sidebar dihapus, diganti footer (NavigationBar di
  * MainActivity). Header tinggal judul "Muse Hub" + lonceng; kartu
- * "Ruang Relay" di atas daftar akun membuka daftar room.
+ * "Agen Hub" di atas daftar akun membuka daftar room.
  */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -142,7 +143,7 @@ fun DashboardScreen(
                 .padding(horizontal = 16.dp, vertical = 12.dp),
             verticalArrangement = Arrangement.spacedBy(14.dp),
         ) {
-            // v1.0.13: kartu Ruang Relay — pengganti entri drawer.
+            // v1.0.13: kartu Agen Hub — pengganti entri drawer.
             item {
                 RelayRoomsCard(onClick = onOpenRooms)
             }
@@ -192,7 +193,7 @@ fun DashboardScreen(
 }
 
 /**
- * Kartu "Ruang Relay" di atas daftar akun (v1.0.13) — jalan masuk
+ * Kartu "Agen Hub" di atas daftar akun (v1.0.13) — jalan masuk
  * ke daftar room relay setelah drawer dihapus. Route yang dibuka
  * tetap [com.masdien.musehub.ui.navigation.Routes.ROOMS].
  */
@@ -226,7 +227,7 @@ fun RelayRoomsCard(
             Spacer(modifier = Modifier.width(16.dp))
             Column(modifier = Modifier.weight(1f)) {
                 Text(
-                    text = "Ruang Relay",
+                    text = MemberConnection.ROOMS_TITLE,
                     style = MaterialTheme.typography.titleLarge,
                     fontWeight = FontWeight.Bold,
                 )

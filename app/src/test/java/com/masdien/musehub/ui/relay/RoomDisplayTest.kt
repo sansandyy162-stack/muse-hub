@@ -159,10 +159,17 @@ class RoomDisplayTest {
             RoomDisplay.SendState.OtherRoundRunning("Room Lain"),
         )
         assertTrue(explanation!!.contains("Room Lain"))
-        assertTrue(explanation.contains("satu round dalam satu waktu"))
+        // v1.0.16: penjelasan penundaan kirim TIDAK BOLEH menyebut
+        // "round" (status round tidak lagi ditampilkan di mana pun).
+        assertFalse(explanation.contains("Round"))
+        assertTrue(explanation.contains("tunggu sebentar"))
         assertTrue(
             RoomDisplay.blockedExplanation(RoomDisplay.SendState.OwnRoundRunning)!!
-                .contains("batas giliran berikutnya"),
+                .contains("Balasan anggota masih berjalan"),
+        )
+        assertFalse(
+            RoomDisplay.blockedExplanation(RoomDisplay.SendState.OwnRoundRunning)!!
+                .contains("Round"),
         )
         assertEquals(null, RoomDisplay.blockedExplanation(RoomDisplay.SendState.Ready))
     }
