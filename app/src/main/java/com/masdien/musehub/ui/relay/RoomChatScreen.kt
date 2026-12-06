@@ -86,6 +86,7 @@ import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.input.TextFieldValue
@@ -104,6 +105,7 @@ import com.masdien.musehub.core.relay.RelayRoomManager
 import com.masdien.musehub.core.relay.RelayService
 import com.masdien.musehub.ui.theme.MuseHubColors
 import java.io.File
+import kotlin.math.roundToInt
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -169,6 +171,13 @@ import kotlinx.coroutines.withContext
  *   (4) jawaban agen dirender sesuai asli (case verbatim, **bold**,
  *   *italic*, tautan biru + bisa diklik — [RelayMarkdownText]);
  *   (5) label "Ronde" di samping nama agen di kartu DIHAPUS.
+ * - v1.0.21 — swipe-kiri bubble untuk balas (ala WhatsApp): geser
+ *   bubble agen/admin ke kiri melewati ambang → mode balas yang SAMA
+ *   seperti tekan lama → [Balas] (kutipan + round berikutnya hanya
+ *   dijawab agen yang dibalas); affordance ikon balas di belakang
+ *   bubble mengikuti jari; tekan lama, scroll vertikal, dan ketuk
+ *   tautan tidak terganggu; pesan sistem + kartu streaming live
+ *   tidak bisa di-swipe-balas.
  */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -224,6 +233,23 @@ fun RoomChatScreen(
     }
     val clipboardManager = LocalClipboardManager.current
     val focusRequester = remember { FocusRequester() }
+    // v1.0.21 — masuk mode balas untuk satu pesan: SATU-SATUNYA jalur
+    // yang mengisi replyTarget — dipakai tekan lama → [Balas] MAUPUN
+    // swipe-kiri bubble (ala WhatsApp). Round berikutnya hanya
+    // dijawab agen yang pesannya dibalas (tanpa @mention), atau
+    // broadcast bila yang dibalas pesan admin/sistem.
+    fun startReply(target: MenuTarget) {
+        replyTarget = ReplyTarget(
+            entryId = target.entryId,
+            slotId = target.slotId,
+            displayName = target.displayName,
+            snippet = target.rawText.take(
+                RelayRoomManager.MAX_REPLY_QUOTE_LENGTH,
+            ),
+        )
+        menuEntry = null
+        focusRequester.requestFocus()
+    }
     // v1.0.20 — lebar maksimum bubble (contek ldjx7 `.group-msg`:
     // max-width 88%): bubble mengecil mengikuti teks, tidak pernah
     // selebar layar penuh.
@@ -683,6 +709,19 @@ fun RoomChatScreen(
                                             displayName = item.displayName,
                                         )
                                     },
+                                    // v1.0.21: swipe kiri bubble →
+                                    // mode balas (jalur yang sama
+                                    // dengan tekan lama → [Balas]).
+                                    onSwipeToReply = {
+                                        startReply(
+                                            MenuTarget(
+                                                entryId = item.entryId,
+                                                rawText = item.text,
+                                                slotId = item.slotId,
+                                                displayName = item.displayName,
+                                            ),
+                                        )
+                                    },
                                 )
                             is RoomDisplay.RoomMessageItem.AdminMessage ->
                                 AdminBubble(
@@ -708,6 +747,20 @@ fun RoomChatScreen(
                                             rawText = item.text,
                                             slotId = null,
                                             displayName = "Admin",
+                                        )
+                                    },
+                                    // v1.0.21: swipe kiri bubble →
+                                    // mode balas (balasan ke pesan
+                                    // admin = broadcast, seperti
+                                    // tekan lama → [Balas]).
+                                    onSwipeToReply = {
+                                        startReply(
+                                            MenuTarget(
+                                                entryId = item.entryId,
+                                                rawText = item.text,
+                                                slotId = null,
+                                                displayName = "Admin",
+                                            ),
                                         )
                                     },
                                 )
@@ -839,18 +892,7 @@ fun RoomChatScreen(
                     }) { Text("Salin") }
                 },
                 dismissButton = {
-                    TextButton(onClick = {
-                        replyTarget = ReplyTarget(
-                            entryId = target.entryId,
-                            slotId = target.slotId,
-                            displayName = target.displayName,
-                            snippet = target.rawText.take(
-                                RelayRoomManager.MAX_REPLY_QUOTE_LENGTH,
-                            ),
-                        )
-                        menuEntry = null
-                        focusRequester.requestFocus()
-                    }) { Text("Balas") }
+                    TextButton(onClick = { startReply(target) }) { Text("Balas") }
                 },
             )
         }
@@ -1229,6 +1271,9 @@ private fun StackedAvatars(room: RelayRoom.Room, names: Map<String, String>) {
  * - Teks dirender [RelayMarkdownText] (case verbatim, **bold**,
  *   *italic*, tautan biru + bisa diklik).
  * - Tekan lama isi kartu → menu [Salin] / [Balas].
+ * - v1.0.21: swipe kiri bubble → mode balas (ala WhatsApp) —
+ *   affordance ikon balas di belakang bubble; jalur balas yang
+ *   dipakai SAMA dengan tekan lama → [Balas].
  */
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
@@ -1236,14 +1281,29 @@ private fun MemberCard(
     item: RoomDisplay.RoomMessageItem.MemberMessage,
     maxBubbleWidth: Dp,
     onLongPress: () -> Unit,
+    onSwipeToReply: () -> Unit = {},
 ) {
+    val swipeState = rememberSwipeReplyState()
     Box(
         modifier = Modifier.fillMaxWidth(),
         contentAlignment = Alignment.TopStart,
     ) {
+        // v1.0.21 — affordance balas di belakang bubble (kanan):
+        // hanya tampil saat bubble digeser ke kiri.
+        if (swipeState.progress > 0f) {
+            Box(
+                modifier = Modifier
+                    .align(Alignment.CenterEnd)
+                    .padding(end = 8.dp),
+            ) {
+                SwipeReplyAffordance(progress = swipeState.progress)
+            }
+        }
         Box(
             modifier = Modifier
                 .widthIn(max = maxBubbleWidth)
+                .offset { IntOffset(swipeState.offset.value.roundToInt(), 0) }
+                .swipeLeftToReply(swipeState, onSwipeToReply)
                 .background(relayGradient, memberBubbleShape)
                 .padding(1.5.dp),
         ) {
@@ -1515,7 +1575,13 @@ private fun handleOpenResult(
  * kartu kosong.
  * v1.0.20: bubble mengecil mengikuti teks (seperti [MemberCard]) +
  * teks parsial dirender [RelayMarkdownText] (penanda yang belum
- * berpasangan di tengah streaming tampil sebagai teks biasa). */
+ * berpasangan di tengah streaming tampil sebagai teks biasa).
+ * v1.0.21: kartu ini SENGAJA tidak bisa di-swipe-balas — giliran yang
+ * sedang streaming BELUM punya entri transkrip (tidak ada entryId
+ * untuk dikutip / ditarget), jadi tidak ada yang bisa dibalas;
+ * begitu giliran selesai, entri final masuk transkrip (≤2 dtk) dan
+ * kartu [MemberCard]-nya bisa di-swipe seperti biasa.
+ */
 @Composable
 private fun StreamingMemberCard(
     slotId: String,
@@ -1631,6 +1697,8 @@ private fun TypingLabel() {
  * dibalas di atas teks; lampiran (gambar/file via [+]) tampil sebagai
  * kartu di bawah teks; teks dirender [RelayMarkdownText] (tautan biru
  * terang + bisa diklik); tekan lama → menu [Salin] / [Balas].
+ * v1.0.21: swipe kiri bubble → mode balas (ala WhatsApp) — sama
+ * seperti [MemberCard].
  */
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
@@ -1640,17 +1708,35 @@ private fun AdminBubble(
     /** Label "Ditujukan ke" (v1.0.15) — null bila broadcast tanpa mention. Balasan memakai "Membalas <nama>" (v1.0.20). */
     targetLabel: String? = null,
     onLongPress: () -> Unit = {},
+    onSwipeToReply: () -> Unit = {},
 ) {
-    Row(
+    val swipeState = rememberSwipeReplyState()
+    Box(
         modifier = Modifier.fillMaxWidth(),
-        horizontalArrangement = Arrangement.End,
     ) {
-        Box(
-            modifier = Modifier
-                .widthIn(max = maxBubbleWidth)
-                .background(relayGradient, adminBubbleShape)
-                .padding(horizontal = 14.dp, vertical = 10.dp),
+        // v1.0.21 — affordance balas di belakang bubble (kanan):
+        // hanya tampil saat bubble digeser ke kiri.
+        if (swipeState.progress > 0f) {
+            Box(
+                modifier = Modifier
+                    .align(Alignment.CenterEnd)
+                    .padding(end = 8.dp),
+            ) {
+                SwipeReplyAffordance(progress = swipeState.progress)
+            }
+        }
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.End,
         ) {
+            Box(
+                modifier = Modifier
+                    .widthIn(max = maxBubbleWidth)
+                    .offset { IntOffset(swipeState.offset.value.roundToInt(), 0) }
+                    .swipeLeftToReply(swipeState, onSwipeToReply)
+                    .background(relayGradient, adminBubbleShape)
+                    .padding(horizontal = 14.dp, vertical = 10.dp),
+            ) {
             Column(
                 modifier = Modifier.combinedClickable(onClick = {}, onLongClick = onLongPress),
             ) {
@@ -1711,10 +1797,14 @@ private fun AdminBubble(
                 }
             }
         }
+        }
     }
 }
 
-/** Catatan sistem — teks kecil di tengah. Tekan lama → [Salin] / [Balas] (v1.0.20). */
+/** Catatan sistem — teks kecil di tengah. Tekan lama → [Salin] / [Balas] (v1.0.20).
+ * v1.0.21: TIDAK bisa di-swipe-balas (perintah user) — hanya tekan
+ * lama → menu yang tetap jalan.
+ */
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun SystemNote(
