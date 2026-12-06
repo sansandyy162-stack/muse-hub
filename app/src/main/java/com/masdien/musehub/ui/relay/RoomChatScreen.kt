@@ -36,7 +36,6 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
-import androidx.compose.material3.RadioButton
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -86,10 +85,14 @@ import kotlinx.coroutines.withContext
  * - Tema: skema aplikasi (dark neon default / light proper) — warna
  *   permukaan + teks ikut MaterialTheme, BUKAN hardcode gelap.
  *
- * Perilaku round (R2):
+ * Perilaku round (R2, revisi paralel v1.0.13):
  * - Kirim → [RelayService.startRound] (maxTurns = 10). Satu round
  *   dalam satu waktu (global): bila round lain berjalan, tombol
  *   kirim diblokir + dijelaskan room mana yang sedang berjalan.
+ * - Satu round = satu siaran paralel: pesan admin dikirim ke SEMUA
+ *   anggota sekaligus, tiap anggota streaming jawabannya di
+ *   koneksinya sendiri — layar ini merender satu kartu live per
+ *   anggota yang sedang menulis, barengan.
  * - Saat round berjalan: spanduk status + tombol Berhenti (stop
  *   berlaku di batas giliran berikutnya — giliran yang sedang
  *   streaming diselesaikan dulu).
@@ -99,6 +102,9 @@ import kotlinx.coroutines.withContext
  *   mengembalikan status ke IDLE (dicatat sebagai entri sistem).
  * - Transkrip dibaca ulang dari [RoomStore] tiap 2 detik, jadi
  *   balasan + entri [Sistem] muncul begitu giliran selesai.
+ * - Detail room: daftar anggota + domainnya, dan aksi "tambah
+ *   anggota" untuk akun login yang belum jadi anggota. TIDAK ADA
+ *   lagi leader / memori room (v1.0.13).
  */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -116,10 +122,11 @@ fun RoomChatScreen(
     var names by remember { mutableStateOf(mapOf<String, String>()) }
     var otherRunningRoom by remember { mutableStateOf<String?>(null) }
     var serviceRunning by remember { mutableStateOf(true) }
-    // Leader room (keputusan user 6 Des 00:25 WIB): dibaca dari model
-    // Room (API memori R1b) — room.effectiveLeaderId(), room lama
-    // tanpa leaderId = anggota pertama.
-    var leaderSlotId by remember { mutableStateOf<String?>(null) }
+    // Akun yang bisa ditambahkan ke room ini (login, belum anggota)
+    // — dimuat ulang tiap refresh polling.
+    var addable by remember {
+        mutableStateOf<List<RelayRoomManager.MemberPreview>>(emptyList())
+    }
     var message by remember { mutableStateOf("") }
     var notice by remember { mutableStateOf<String?>(null) }
     var showPlusMenu by remember { mutableStateOf(false) }
@@ -127,25 +134,27 @@ fun RoomChatScreen(
     var roomMissing by remember { mutableStateOf(false) }
 
     suspend fun refresh() {
-        val fresh = withContext(Dispatchers.IO) {
-            val r = manager.getRoom(roomId)
-            val others = if (r != null) {
+        val r = withContext(Dispatchers.IO) { manager.getRoom(roomId) }
+        val others = withContext(Dispatchers.IO) {
+            if (r != null) {
                 manager.listRooms()
                     .firstOrNull { it.id != roomId && it.roundStatus == RelayRoom.RoundStatus.RUNNING }
                     ?.name
             } else {
                 null
             }
-            val svc = isRelayServiceRunning(context)
-            Triple(r, others, svc)
         }
-        room = fresh.first
-        otherRunningRoom = fresh.second
-        serviceRunning = fresh.third
-        if (fresh.first == null) roomMissing = true
-        if (fresh.first != null) {
-            leaderSlotId = fresh.first!!.effectiveLeaderId()
-            names = withContext(Dispatchers.IO) { manager.detectedNamesFor(fresh.first!!) }
+        val svc = withContext(Dispatchers.IO) { isRelayServiceRunning(context) }
+        val add = withContext(Dispatchers.IO) {
+            if (r != null) manager.addablePreviews(r) else emptyList()
+        }
+        room = r
+        otherRunningRoom = others
+        serviceRunning = svc
+        addable = add
+        if (r == null) roomMissing = true
+        if (r != null) {
+            names = withContext(Dispatchers.IO) { manager.detectedNamesFor(r) }
                 .mapValues { (_, detected) -> RelayRoom.Display.displayName(detected) }
         }
     }
@@ -183,22 +192,27 @@ fun RoomChatScreen(
         if (transcriptSize > 0) runCatching { listState.scrollToItem(transcriptSize - 1) }
     }
 
-    // Tampilan streaming live (v1.0.12): kartu giliran yang sedang
-    // berjalan — teks parsial mengalir dari LiveTurnStateHolder (diisi
-    // RelayService dari callback onTurnProgress engine). Kartu ini
-    // BUKAN dari store, jadi tidak berkelahi dengan polling refresh
-    // 2 detik; polling hanya dipakai untuk mendeteksi entri final
-    // sudah masuk transkrip (lalu kartu live disembunyikan).
+    // Tampilan streaming live (v1.0.12, multi-slot sejak v1.0.13):
+    // kartu-kartu giliran yang sedang berjalan — teks parsial mengalir
+    // dari LiveTurnStateHolder (diisi RelayService dari callback
+    // onTurnProgress engine). Satu round paralel = BEBERAPA kartu
+    // sekaligus, satu per anggota yang sedang menulis. Kartu-kartu
+    // ini BUKAN dari store, jadi tidak berkelahi dengan polling
+    // refresh 2 detik; polling hanya dipakai untuk mendeteksi entri
+    // final sudah masuk transkrip (lalu kartu live disembunyikan).
     // Disembunyikan juga bila status round basi (service mati di
     // tengah round — giliran itu tidak akan pernah selesai).
-    val liveTurn by LiveTurnStateHolder.liveTurn.collectAsState()
-    val visibleLiveTurn = remember(liveTurn, currentRoom, stale) {
-        val lt = liveTurn
-        val roomNow = currentRoom
-        if (lt == null || roomNow == null || lt.roomId != roomId || stale) null
-        else if (LiveTurnStateHolder.isTurnResolved(lt, roomNow.transcript)) null
-        else if (LiveTurnStateHolder.isStaleFinished(lt)) null
-        else lt
+    val liveTurns by LiveTurnStateHolder.liveTurns.collectAsState()
+    val visibleLiveTurns = remember(liveTurns, currentRoom, stale, names) {
+        val roomNow = currentRoom ?: return@remember emptyList()
+        if (stale) return@remember emptyList()
+        liveTurns.filter { lt ->
+            lt.roomId == roomId &&
+                !LiveTurnStateHolder.isTurnResolved(
+                    lt, roomNow.transcript, names[lt.slotId],
+                ) &&
+                !LiveTurnStateHolder.isStaleFinished(lt)
+        }
     }
     val transcriptItems = if (currentRoom != null) {
         RoomDisplay.mapTranscript(currentRoom!!, names)
@@ -209,10 +223,12 @@ fun RoomChatScreen(
     // Scroll ke kartu live saat giliran baru mulai / selesai — tapi
     // JANGAN saat teks parsial bertambah (terlalu sering; itu urusan
     // efek ikuti-teks di bawah).
-    val liveKey = visibleLiveTurn?.let { "${it.roomId}:${it.turnNumber}:${it.state}" }
+    val liveKey = visibleLiveTurns.joinToString(",") {
+        "${it.slotId}:${it.turnNumber}:${it.state}"
+    }
     LaunchedEffect(liveKey) {
-        if (visibleLiveTurn != null) {
-            // Kartu live ada di indeks transcriptItems.size.
+        if (visibleLiveTurns.isNotEmpty()) {
+            // Kartu live ada setelah indeks transcriptItems.size.
             runCatching { listState.scrollToItem(transcriptItems.size) }
         }
     }
@@ -220,10 +236,11 @@ fun RoomChatScreen(
     // Ikuti teks yang mengalir: bila pengguna sudah di bawah, geser
     // ke kartu live saat teks bertambah; bila ia sedang membaca pesan
     // lama, jangan rebut scroll-nya.
-    val liveTextLength = visibleLiveTurn?.text?.length ?: 0
+    val liveTextLength = visibleLiveTurns.sumOf { it.text.length }
     LaunchedEffect(liveTextLength) {
-        val lt = visibleLiveTurn ?: return@LaunchedEffect
-        if (lt.state != LiveTurnState.STREAMING) return@LaunchedEffect
+        if (visibleLiveTurns.none { it.state == LiveTurnState.STREAMING }) {
+            return@LaunchedEffect
+        }
         val layout = listState.layoutInfo
         val lastVisible = layout.visibleItemsInfo.lastOrNull()?.index
             ?: return@LaunchedEffect
@@ -250,15 +267,18 @@ fun RoomChatScreen(
             if (currentRoom != null) {
                 Column {
                     // Spanduk status round (berjalan / basi / terblokir).
-                    // v1.0.12: bila ada giliran yang sedang streaming,
-                    // spanduk menyebut siapa yang sedang menulis.
+                    // v1.0.13: bila ada giliran yang sedang streaming,
+                    // spanduk menyebut siapa saja yang sedang menulis
+                    // (bisa beberapa sekaligus — round paralel).
                     if (running && !stale) {
-                        val liveName = visibleLiveTurn?.let {
-                            names[it.slotId] ?: RelayRoom.Display.DETECTING_LABEL
-                        }
+                        val liveNames = visibleLiveTurns
+                            .filter { it.state == LiveTurnState.STREAMING }
+                            .mapNotNull { names[it.slotId] }
+                            .distinct()
                         StatusBanner(
-                            text = if (liveName != null) {
-                                "Round berjalan — $liveName sedang menulis…"
+                            text = if (liveNames.isNotEmpty()) {
+                                "Round berjalan — ${liveNames.joinToString(", ")} " +
+                                    "sedang menulis…"
                             } else {
                                 "Round berjalan — giliran yang sedang streaming " +
                                     "diselesaikan dulu, lalu round berhenti."
@@ -427,12 +447,13 @@ fun RoomChatScreen(
                                 SystemNote(item)
                         }
                     }
-                    // Kartu live (v1.0.12): giliran yang sedang streaming
-                    // — BUKAN entri transkrip, jadi key-nya ("live:…")
-                    // tidak akan bentrok dengan item transkrip.
-                    val live = visibleLiveTurn
-                    if (live != null) {
-                        item(key = "live:${live.roomId}:${live.turnNumber}") {
+                    // Kartu live (v1.0.12, multi-slot sejak v1.0.13):
+                    // giliran-giliran yang sedang streaming — BUKAN
+                    // entri transkrip, jadi key-nya ("live:<slot>:…")
+                    // tidak akan bentrok dengan item transkrip maupun
+                    // antar kartu live (satu per slot anggota).
+                    visibleLiveTurns.forEach { live ->
+                        item(key = "live:${live.roomId}:${live.slotId}:${live.turnNumber}") {
                             StreamingMemberCard(
                                 slotId = live.slotId,
                                 displayName = names[live.slotId]
@@ -453,28 +474,18 @@ fun RoomChatScreen(
             RoomDetailDialog(
                 room = currentRoom!!,
                 names = names,
-                leaderSlotId = leaderSlotId,
-                onLeaderChange = { newLeader ->
-                    if (newLeader == leaderSlotId) return@RoomDetailDialog
-                    val leaderName = names[newLeader]
-                        ?: RelayRoom.Display.DETECTING_LABEL
+                addable = addable,
+                onAddMember = { slotId ->
                     scope.launch {
-                        // v1.0.10: guard — ganti leader tidak boleh crash.
+                        // v1.0.10: guard — tambah anggota tidak boleh crash.
                         runCatching {
                             withContext(Dispatchers.IO) {
-                                // Ganti leader via API memori R1b — memori
-                                // di-key by roomId, jadi tidak ikut pindah /
-                                // hilang; pergantian juga tercatat di audit
-                                // log memori (LEADER_CHANGED).
-                                manager.setLeader(roomId, newLeader)
-                                manager.appendMessage(
-                                    roomId, RelayRoom.SENDER_ADMIN,
-                                    "[Sistem] Leader room diganti ke $leaderName. " +
-                                        "Memori room tetap tersimpan di aplikasi.",
-                                )
+                                manager.addMember(roomId, slotId)
                             }
+                        }.onSuccess {
+                            notice = "Anggota baru ditambahkan ke room."
                         }.onFailure {
-                            notice = "Gagal mengganti leader."
+                            notice = it.message ?: "Gagal menambahkan anggota."
                         }
                         runCatching { refresh() }
                     }
@@ -922,13 +933,13 @@ private fun InputBar(
     }
 }
 
-/** Detail room — daftar anggota + peran (nama tampil live) + ganti leader. */
+/** Detail room — daftar anggota + domainnya, dan tambah anggota. */
 @Composable
 private fun RoomDetailDialog(
     room: RelayRoom.Room,
     names: Map<String, String>,
-    leaderSlotId: String?,
-    onLeaderChange: (String) -> Unit,
+    addable: List<RelayRoomManager.MemberPreview>,
+    onAddMember: (String) -> Unit,
     onDismiss: () -> Unit,
 ) {
     // Label kursi netral (R4, 6 Des 00:43 WIB): suffix slot mentah
@@ -948,62 +959,73 @@ private fun RoomDetailDialog(
                     color = MaterialTheme.colorScheme.secondary,
                 )
                 Text(
-                    text = "Leader: " + (
-                        leaderSlotId?.let { names[it] }
-                            ?: RelayRoom.Display.DETECTING_LABEL
-                        ) + " — memegang memori room. Ketuk anggota lain " +
-                        "untuk mengganti leader; memori tidak hilang.",
+                    text = "Tiap anggota mengerjakan domainnya sendiri-sendiri, " +
+                        "barengan — pesan admin dikirim ke semua anggota sekaligus.",
                     style = MaterialTheme.typography.bodySmall,
                 )
                 room.members.forEach { member ->
-                    val isLeader = member.slotId == leaderSlotId
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
-                        // BUG LIVE v1.0.9 (6 Des 2026 05:40 WIB): baris
-                        // anggota hanya bisa diganti lewat RadioButton.
-                        // Seluruh baris kini bisa diketuk untuk ganti
-                        // leader (ketuk langsung pada RadioButton hanya
-                        // memicu RadioButton-nya). Baris ini TIDAK PERNAH
-                        // membuka ChatActivity/WebView.
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clickable { onLeaderChange(member.slotId) },
+                        modifier = Modifier.fillMaxWidth(),
                     ) {
-                        RadioButton(
-                            selected = isLeader,
-                            onClick = { onLeaderChange(member.slotId) },
-                        )
                         Column(modifier = Modifier.weight(1f)) {
-                            Row(verticalAlignment = Alignment.CenterVertically) {
-                                Text(
-                                    text = names[member.slotId]
-                                        ?: RelayRoom.Display.DETECTING_LABEL,
-                                    style = MaterialTheme.typography.titleSmall,
-                                    fontWeight = FontWeight.Bold,
-                                )
-                                if (isLeader) {
-                                    Spacer(modifier = Modifier.width(6.dp))
-                                    Surface(
-                                        color = MuseHubColors.NeonPurple,
-                                        shape = MaterialTheme.shapes.small,
-                                    ) {
-                                        Text(
-                                            text = "Leader",
-                                            style = MaterialTheme.typography.labelSmall,
-                                            color = Color.White,
-                                            modifier = Modifier.padding(
-                                                horizontal = 8.dp, vertical = 4.dp,
-                                            ),
-                                        )
-                                    }
-                                }
-                            }
+                            Text(
+                                text = names[member.slotId]
+                                    ?: RelayRoom.Display.DETECTING_LABEL,
+                                style = MaterialTheme.typography.titleSmall,
+                                fontWeight = FontWeight.Bold,
+                            )
                             Text(
                                 text = (if (member.role.isNotBlank()) member.role + " — " else "") +
                                     RoomDisplay.slotLabel(member.slotId, slotLabels),
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                             )
+                        }
+                    }
+                }
+                if (addable.isNotEmpty()) {
+                    Text(
+                        text = "Tambah anggota",
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.Bold,
+                    )
+                    Text(
+                        text = "Akun yang sedang login tapi belum jadi anggota — " +
+                            "ketuk untuk menambahkan ke room.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    addable.forEach { candidate ->
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            // Seluruh baris bisa diketuk untuk menambah
+                            // (pola v1.0.9: ketuk baris = aksi, bukan
+                            // hanya tombol kecil). Baris ini TIDAK PERNAH
+                            // membuka ChatActivity/WebView.
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clickable { onAddMember(candidate.slotId) },
+                        ) {
+                            Icon(
+                                Icons.Filled.Add,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.secondary,
+                            )
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = candidate.displayName,
+                                    style = MaterialTheme.typography.titleSmall,
+                                    fontWeight = FontWeight.Bold,
+                                )
+                                Text(
+                                    text = (if (candidate.role.isNotBlank()) candidate.role + " — " else "") +
+                                        RoomDisplay.slotLabel(candidate.slotId, slotLabels),
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                            }
                         }
                     }
                 }

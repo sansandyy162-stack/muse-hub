@@ -196,31 +196,6 @@ object RoomDisplay {
     }
 
     // ------------------------------------------------------------------
-    // Leader room (keputusan user 6 Des 2026, 00:25 WIB + generisitas
-    // 6 Des 00:42 WIB)
-    // ------------------------------------------------------------------
-
-    /**
-     * Leader = peran per-room yang memegang memori room; bisa akun
-     * mana saja dan bisa diganti kapan saja tanpa kehilangan memori
-     * (memori = store aplikasi, bukan chat akun).
-     *
-     * GENERIK (6 Des 00:42 WIB): TIDAK ADA leader default dan TIDAK
-     * ADA akun default — nama akun di setup user ini bukan patokan,
-     * pengguna lain punya akun lain. Pemilihan leader HARUS eksplisit
-     * (user mengetuk satu anggota); tidak ada pre-select anggota
-     * pertama. [leaderIsValid] adalah satu-satunya aturan leader di
-     * lapisan tampilan: pilihan valid = slotId yang dipilih user DAN
-     * masih anggota yang dicentang. Resolusi leader room yang sudah
-     * jadi ada di model ([RelayRoom.Room.effectiveLeaderId] —
-     * migrasi room lama tanpa leaderId, wilayah core/relay).
-     */
-    fun leaderIsValid(
-        leaderSlotId: String?,
-        selectedSlotIds: Set<String>,
-    ): Boolean = leaderSlotId != null && leaderSlotId in selectedSlotIds
-
-    // ------------------------------------------------------------------
     // Label kursi netral (kesimpulan verifikasi R4, 6 Des 00:43 WIB)
     // ------------------------------------------------------------------
 

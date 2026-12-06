@@ -17,10 +17,17 @@ import java.util.UUID
  * - Header room DINAMIS: nama room buatan user, "N Akun Aktif" +
  *   avatar menyesuaikan anggota.
  *
- * Modul ini murni model + JSON codec (tanpa Context Android) supaya
- * bisa di-unit-test di JVM. Penyimpanan ada di [RoomStore], alur buat
- * room + validasi ada di [RelayRoomManager]. Tidak ada ketergantungan
- * ke alur WebView / Dashboard / Chat yang sudah jalan.
+ * v1.0.13 (6 Des 2026 — revisi disetujui user 11:09 WIB):
+ * TANPA LEADER, TANPA MEMORI ROOM. Room lama yang masih menyimpan
+ * kunci "leaderId" di JSON tetap bisa dibuka: kunci itu DIABAIKAN
+ * saat parse (tidak dibaca, tidak ditulis lagi) — migrasi aman tanpa
+ * crash. Tidak ada lagi peran leader di model/UI.
+ *
+ * v1.0.13 — ROOM PARALEL PER-DOMAIN: tiap anggota = agen dengan
+ * domainnya sendiri (lihat [Domain]). Domain di-resolve dari NAMA
+ * TERDETEKSI akun (bukan slotId — slot adalah kursi tetap, nama
+ * penghuninya yang bergeser, R4b), disimpan sebagai [Member.role]
+ * saat room dibuat, dan dipakai sebagai brief domain tiap giliran.
  */
 object RelayRoom {
 
@@ -51,7 +58,11 @@ object RelayRoom {
      * ([RelayRoomDisplay]) setiap kali di-render (header R3, kartu
      * pesan, brief). JANGAN pernah snapshot nama saat room dibuat
      * (temuan R4b, 5 Des 2026).
-     * [role] = peran teks bebas di room ini (mis. "penulis naskah").
+     * [role] = peran teks bebas di room ini. v1.0.13: saat room dibuat
+     * otomatis, peran diisi domain agen itu ([Domain.domainFor] dari
+     * nama terdeteksi) — mis. "YouTube + FP PodClips". Bila peran
+     * kosong, prompt memakai domain live saat itu
+     * ([Domain.effectiveRole]).
      *
      * JANGAN rename/migrasi slotId (nama proses + WebView data dir) —
      * yang diperbaiki hanya lapisan tampil.
@@ -161,6 +172,56 @@ object RelayRoom {
     }
 
     /**
+     * Domain tiap agen (v1.0.13 — revisi disetujui user 6 Des 2026
+     * 11:09 WIB). Room paralel: tiap akun mengerjakan domainnya
+     * sendiri-sendiri, barengan, tanpa tunggu-tungguan.
+     *
+     * Domain di-resolve dari NAMA TERDETEKSI akun — BUKAN slotId.
+     * Slot adalah kursi tetap (R4b): label kursi (acc_dhy/acc_elio/
+     * acc_myon) adalah nama lama, penghuninya yang bergeser
+     * (Myong→acc_dhy, Dhy→acc_elio, Elio→acc_myon). Yang stabil
+     * adalah nama orangnya, jadi pemetaan domain memakai nama depan
+     * terdeteksi (case-insensitive). Nama yang tidak dikenal -> ""
+     * (tanpa domain — anggota itu tetap jalan sebagai anggota umum).
+     */
+    object Domain {
+        /** Dhy: YouTube + FP PodClips. */
+        const val DHY = "YouTube + FP PodClips"
+
+        /** Myong: Shopee affiliate + Neo Fix. */
+        const val MYONG = "Shopee affiliate + Neo Fix"
+
+        /** Elio: AI UGC + Shutterstock. */
+        const val ELIO = "AI UGC + Shutterstock"
+
+        /** Domain dari nama terdeteksi (nama depan, tanpa memperhatikan huruf besar-kecil). */
+        fun domainFor(detectedName: String?): String {
+            val first = detectedName?.trim()?.substringBefore(" ")
+                ?.lowercase().orEmpty()
+            return when (first) {
+                "dhy" -> DHY
+                "myong" -> MYONG
+                "elio" -> ELIO
+                else -> ""
+            }
+        }
+
+        /**
+         * Peran efektif satu anggota untuk prompt/brief: peran yang
+         * tersimpan di room menang; bila kosong, pakai domain dari
+         * nama terdeteksi live saat itu; bila keduanya kosong,
+         * "anggota".
+         */
+        fun effectiveRole(storedRole: String, detectedName: String?): String {
+            val stored = storedRole.trim()
+            if (stored.isNotBlank()) return stored
+            val domain = domainFor(detectedName)
+            if (domain.isNotBlank()) return domain
+            return "anggota"
+        }
+    }
+
+    /**
      * Satu room relay.
      *
      * TIDAK ADA chatId native (temuan R2, 5 Des 2026 — terverifikasi
@@ -182,6 +243,10 @@ object RelayRoom {
      * Nilai lain (mis. UUID telanjang / node_id) DITOLAK store.
      *
      * [transcript] = transkrip LENGKAP room, urut waktu menaik.
+     *
+     * v1.0.13: TANPA LEADER (field leaderId dihapus dari model).
+     * JSON room lama yang masih membawa kunci "leaderId" tetap
+     * di-parse tanpa crash — kuncinya diabaikan di [fromJson].
      */
     data class Room(
         val id: String,
@@ -192,23 +257,6 @@ object RelayRoom {
         val createdAt: Long,
         val updatedAt: Long,
         val roundStatus: RoundStatus = RoundStatus.IDLE,
-        /**
-         * SlotId LEADER room (R1b/R2b — keputusan user 6 Des 2026).
-         * Leader = pengelola memori room: merangkum, memutuskan mana
-         * yang jadi fakta/keputusan; chat leader menerima brief
-         * lengkap (recall) dari memori room. Peran per-room, dipilih
-         * user saat buat room; bisa diganti kapan saja via
-         * [RelayRoomManager.setLeader] TANPA kehilangan memori —
-         * memori di-key by roomId, bukan leader.
-         *
-         * R1c (keputusan user 6 Des 2026 00:42 WIB — tidak ada leader
-         * default): room BARU selalu punya leaderId eksplisit —
-         * [RelayRoomManager.createRoom] MENOLAK room tanpa leader.
-         * Null = HANYA room lama (sebelum R1b) yang belum punya
-         * leader; jalurnya [effectiveLeaderId] (migrasi, bukan
-         * default produk).
-         */
-        val leaderId: String? = null,
     ) {
         /** Jumlah anggota — dipakai header "N Akun Aktif" (R3). */
         val activeMemberCount: Int get() = members.size
@@ -231,25 +279,6 @@ object RelayRoom {
         val allMembersMarked: Boolean get() =
             members.isNotEmpty() && members.all { hasLocalMarker(it.slotId) }
 
-        /**
-         * SlotId leader yang berlaku (R1b).
-         *
-         * JALUR MIGRASI SAJA (R1c): fallback ke anggota pertama
-         * HANYA berlaku untuk room lama sebelum R1b (leaderId null
-         * / leader bukan anggota lagi) supaya room lama tetap jalan
-         * tanpa migrasi paksa file. Ini BUKAN default produk:
-         * room baru SELALU punya leaderId eksplisit (createRoom
-         * menolak tanpa leader), dan UI TIDAK PERNAH menampilkan
-         * hasil fallback ini sebagai pilihan default / pre-select
-         * saat buat room.
-         */
-        fun effectiveLeaderId(): String =
-            leaderId?.takeIf { id -> members.any { it.slotId == id } }
-                ?: members.first().slotId
-
-        /** True bila slot ini leader room yang berlaku. */
-        fun isLeader(slotId: String): Boolean = effectiveLeaderId() == slotId
-
         fun toJson(): JSONObject = JSONObject().apply {
             put("id", id)
             put("name", name)
@@ -265,9 +294,8 @@ object RelayRoom {
             put("createdAt", createdAt)
             put("updatedAt", updatedAt)
             put("roundStatus", roundStatus.name)
-            // leaderId null = room lama (sebelum R1b) — jangan tulis
-            // kunci kosong; fromJson memperlakukannya sama.
-            if (leaderId != null) put("leaderId", leaderId)
+            // v1.0.13: leaderId TIDAK ditulis lagi. Room lama yang
+            // masih membawa kunci itu diabaikan saat parse (di bawah).
         }
 
         companion object {
@@ -310,9 +338,9 @@ object RelayRoom {
                     } catch (e: IllegalArgumentException) {
                         RoundStatus.IDLE
                     },
-                    // Room lama tanpa leaderId -> null; migrasi di
-                    // effectiveLeaderId() (anggota pertama).
-                    leaderId = obj.optString("leaderId", "").ifBlank { null },
+                    // v1.0.13: kunci "leaderId" dari room lama (v1.0.9–
+                    // v1.0.12) sengaja TIDAK dibaca — diabaikan, bukan
+                    // error. Room lama tetap terbuka, anggotanya tetap.
                 )
             } catch (e: Exception) {
                 null
@@ -332,21 +360,15 @@ object RelayRoom {
      * 6 Des 2026 06:10:25: `IllegalArgumentException: Key "acc_dhy"
      * was already used`).
      *
-     * Satu LazyColumn form berisi DUA items() — daftar anggota dan
-     * pemilih leader — yang sama-sama memakai key slotId mentah.
-     * Begitu satu akun dicentang, slotId-nya muncul dua kali dalam
-     * satu LazyColumn dan Compose meledak saat item duplikat terukur
-     * (scroll/fling). DATANYA tidak ganda (accounts() unik karena
-     * registry slot tetap + Map; validateMembers menolak duplikat;
-     * selected = Set) — yang bentrok adalah namespace key-nya.
-     * Maka key dibedakan per seksi: "member:<slotId>" vs
-     * "leader:<slotId>". Jangan pernah memakai slotId mentah sebagai
-     * key bila satu LazyColumn memuat akun yang sama di dua seksi.
+     * Penyebab lama: satu LazyColumn form berisi DUA items() — daftar
+     * anggota dan pemilih leader — yang sama-sama memakai key slotId
+     * mentah. v1.0.13 menghapus pemilih leader (dan checklist anggota
+     * — buat room kini auto-anggota), jadi LazyColumn form hanya punya
+     * SATU seksi akun; kelas bug key ganda itu hilang bersama
+     * seksinya. Key tetap diberi namespace "member:" supaya tetap
+     * unik bila satu daftar memuat akun yang sama di dua peran.
      */
     fun memberItemKey(slotId: String): String = "member:$slotId"
-
-    /** Key item pemilih leader di form buat room (lihat [memberItemKey]). */
-    fun leaderItemKey(slotId: String): String = "leader:$slotId"
 
     /**
      * Penanda lokal thread room (R2): "local:<roomId>".

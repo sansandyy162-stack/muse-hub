@@ -3,15 +3,18 @@ package com.masdien.musehub.core.relay
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
-import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
 /**
- * Regresi tampilan streaming live (v1.0.12): kartu giliran yang sedang
- * berjalan harus muncul saat giliran mulai, teks parsial bertambah
- * live, dan berubah jadi entri final saat giliran selesai — tanpa
- * pernah duplikat dengan kartu transkrip.
+ * Regresi tampilan streaming live (v1.0.12, multi-slot sejak v1.0.13):
+ * kartu giliran yang sedang berjalan harus muncul saat giliran mulai,
+ * teks parsial bertambah live, dan berubah jadi entri final saat
+ * giliran selesai — tanpa pernah duplikat dengan kartu transkrip.
+ *
+ * v1.0.13: satu round paralel = BEBERAPA giliran streaming bersamaan
+ * (satu per slot anggota) — holder menampung semuanya sekaligus,
+ * dan progres satu slot tidak boleh menimpa slot lain.
  *
  * Holder ini global per proses, jadi tiap test memakai roomId unik
  * dan membersihkannya di @After supaya tidak saling mengotori.
@@ -31,20 +34,23 @@ class LiveTurnTest {
         usedRooms.forEach { LiveTurnStateHolder.clear(it) }
     }
 
+    private fun live(room: String, slotId: String): LiveTurn? =
+        LiveTurnStateHolder.liveTurnsFor(room).firstOrNull { it.slotId == slotId }
+
     // ------------------------------------------------------------------
-    // Transisi state holder
+    // Transisi state holder (satu slot)
     // ------------------------------------------------------------------
 
     @Test
     fun started_menampilkan_kartu_kosong_streaming() {
         val room = roomId("start")
         LiveTurnStateHolder.started(room, "acc_dhy", 1)
-        val live = LiveTurnStateHolder.liveTurn.value
-        assertEquals(room, live?.roomId)
-        assertEquals("acc_dhy", live?.slotId)
-        assertEquals(1, live?.turnNumber)
-        assertEquals("", live?.text)
-        assertEquals(LiveTurnState.STREAMING, live?.state)
+        val turn = live(room, "acc_dhy")
+        assertEquals(room, turn?.roomId)
+        assertEquals("acc_dhy", turn?.slotId)
+        assertEquals(1, turn?.turnNumber)
+        assertEquals("", turn?.text)
+        assertEquals(LiveTurnState.STREAMING, turn?.state)
     }
 
     @Test
@@ -53,9 +59,9 @@ class LiveTurnTest {
         LiveTurnStateHolder.started(room, "acc_dhy", 2)
         LiveTurnStateHolder.progress(room, "acc_dhy", "Halo")
         LiveTurnStateHolder.progress(room, "acc_dhy", "Halo tim, gue Dhy")
-        val live = LiveTurnStateHolder.liveTurn.value
-        assertEquals("Halo tim, gue Dhy", live?.text)
-        assertEquals(LiveTurnState.STREAMING, live?.state)
+        val turn = live(room, "acc_dhy")
+        assertEquals("Halo tim, gue Dhy", turn?.text)
+        assertEquals(LiveTurnState.STREAMING, turn?.state)
     }
 
     @Test
@@ -66,14 +72,14 @@ class LiveTurnTest {
         LiveTurnStateHolder.progress(room, "acc_elio", "basi")
         LiveTurnStateHolder.progress("room-lain", "acc_dhy", "basi")
         LiveTurnStateHolder.progress(room, "acc_dhy", "asli")
-        assertEquals("asli", LiveTurnStateHolder.liveTurn.value?.text)
+        assertEquals("asli", live(room, "acc_dhy")?.text)
     }
 
     @Test
     fun progress_tanpa_started_diabaikan() {
         val room = roomId("no-start")
         LiveTurnStateHolder.progress(room, "acc_dhy", "basi")
-        assertNull(LiveTurnStateHolder.liveTurn.value)
+        assertTrue(LiveTurnStateHolder.liveTurnsFor(room).isEmpty())
     }
 
     @Test
@@ -82,29 +88,28 @@ class LiveTurnTest {
         LiveTurnStateHolder.started(room, "acc_elio", 3)
         LiveTurnStateHolder.progress(room, "acc_elio", "Siap, brief diterima.")
         LiveTurnStateHolder.finished(room, "acc_elio")
-        val live = LiveTurnStateHolder.liveTurn.value
-        assertEquals(LiveTurnState.FINISHED, live?.state)
-        assertEquals("Siap, brief diterima.", live?.text)
+        val turn = live(room, "acc_elio")
+        assertEquals(LiveTurnState.FINISHED, turn?.state)
+        assertEquals("Siap, brief diterima.", turn?.text)
     }
 
     @Test
     fun finished_tanpa_started_diabaikan() {
         val room = roomId("no-finish")
         LiveTurnStateHolder.finished(room, "acc_dhy")
-        assertNull(LiveTurnStateHolder.liveTurn.value)
+        assertTrue(LiveTurnStateHolder.liveTurnsFor(room).isEmpty())
     }
 
     @Test
-    fun started_baru_menggantikan_giliran_sebelumnya() {
+    fun started_baru_slot_yang_sama_menggantikan_giliran_sebelumnya() {
         val room = roomId("replace")
         LiveTurnStateHolder.started(room, "acc_dhy", 1)
         LiveTurnStateHolder.progress(room, "acc_dhy", "lama")
-        LiveTurnStateHolder.started(room, "acc_elio", 2)
-        val live = LiveTurnStateHolder.liveTurn.value
-        assertEquals("acc_elio", live?.slotId)
-        assertEquals(2, live?.turnNumber)
-        assertEquals("", live?.text)
-        assertEquals(LiveTurnState.STREAMING, live?.state)
+        LiveTurnStateHolder.started(room, "acc_dhy", 2)
+        val turn = live(room, "acc_dhy")
+        assertEquals(2, turn?.turnNumber)
+        assertEquals("", turn?.text)
+        assertEquals(LiveTurnState.STREAMING, turn?.state)
     }
 
     @Test
@@ -113,9 +118,69 @@ class LiveTurnTest {
         val roomB = roomId("clear-b")
         LiveTurnStateHolder.started(roomA, "acc_dhy", 1)
         LiveTurnStateHolder.clear(roomB)
-        assertEquals(roomA, LiveTurnStateHolder.liveTurn.value?.roomId)
+        assertEquals(roomA, live(roomA, "acc_dhy")?.roomId)
         LiveTurnStateHolder.clear(roomA)
-        assertNull(LiveTurnStateHolder.liveTurn.value)
+        assertTrue(LiveTurnStateHolder.liveTurnsFor(roomA).isEmpty())
+    }
+
+    // ------------------------------------------------------------------
+    // Multi-slot: beberapa giliran paralel dalam satu room (v1.0.13)
+    // ------------------------------------------------------------------
+
+    @Test
+    fun multiSlot_tiga_giliran_paralel_hidup_bersamaan() {
+        val room = roomId("multi")
+        LiveTurnStateHolder.started(room, "acc_dhy", 1)
+        LiveTurnStateHolder.started(room, "acc_elio", 2)
+        LiveTurnStateHolder.started(room, "acc_myon", 3)
+
+        val turns = LiveTurnStateHolder.liveTurnsFor(room)
+        assertEquals(3, turns.size)
+        assertEquals(
+            listOf("acc_dhy", "acc_elio", "acc_myon"),
+            turns.map { it.slotId },
+        )
+        // Urut waktu mulai menaik (yang mulai dulu tampil dulu).
+        assertTrue(turns.zipWithNext().all { (a, b) -> a.startedAtMs <= b.startedAtMs })
+    }
+
+    @Test
+    fun multiSlot_progress_satu_slot_tidak_menimpa_slot_lain() {
+        val room = roomId("multi-progress")
+        LiveTurnStateHolder.started(room, "acc_dhy", 1)
+        LiveTurnStateHolder.started(room, "acc_elio", 2)
+        LiveTurnStateHolder.progress(room, "acc_dhy", "Dhy ngetik")
+        LiveTurnStateHolder.progress(room, "acc_elio", "Elio ngetik")
+
+        assertEquals("Dhy ngetik", live(room, "acc_dhy")?.text)
+        assertEquals("Elio ngetik", live(room, "acc_elio")?.text)
+        // Progres lanjutan satu slot tetap tidak menyentuh yang lain.
+        LiveTurnStateHolder.progress(room, "acc_dhy", "Dhy ngetik panjang")
+        assertEquals("Dhy ngetik panjang", live(room, "acc_dhy")?.text)
+        assertEquals("Elio ngetik", live(room, "acc_elio")?.text)
+    }
+
+    @Test
+    fun multiSlot_finished_satu_slot_slot_lain_tetap_streaming() {
+        val room = roomId("multi-finish")
+        LiveTurnStateHolder.started(room, "acc_dhy", 1)
+        LiveTurnStateHolder.started(room, "acc_elio", 2)
+        LiveTurnStateHolder.progress(room, "acc_dhy", "selesai nih")
+        LiveTurnStateHolder.progress(room, "acc_elio", "masih ngetik")
+        LiveTurnStateHolder.finished(room, "acc_dhy")
+
+        assertEquals(LiveTurnState.FINISHED, live(room, "acc_dhy")?.state)
+        assertEquals(LiveTurnState.STREAMING, live(room, "acc_elio")?.state)
+        assertEquals("masih ngetik", live(room, "acc_elio")?.text)
+    }
+
+    @Test
+    fun multiSlot_clear_room_menghapus_semua_slot_room_itu() {
+        val room = roomId("multi-clear")
+        LiveTurnStateHolder.started(room, "acc_dhy", 1)
+        LiveTurnStateHolder.started(room, "acc_elio", 2)
+        LiveTurnStateHolder.clear(room)
+        assertTrue(LiveTurnStateHolder.liveTurnsFor(room).isEmpty())
     }
 
     // ------------------------------------------------------------------
@@ -171,15 +236,18 @@ class LiveTurnTest {
     }
 
     @Test
-    fun resolve_catatan_sistem_gagal_setelah_mulai() {
+    fun resolve_catatan_sistem_gagal_anggota_itu_setelah_mulai() {
         val entries = listOf(
+            entry("acc_dhy", "Halo tim", 500L),
             entry(RelayRoom.SENDER_ADMIN, "[Sistem] Giliran Dhy gagal: timeout.", 3_000L),
         )
-        assertTrue(LiveTurnStateHolder.isTurnResolved(turn(), entries))
+        assertTrue(
+            LiveTurnStateHolder.isTurnResolved(turn(), entries, displayName = "Dhy"),
+        )
     }
 
     @Test
-    fun resolve_catatan_sistem_izin_ditolak_setelah_mulai() {
+    fun resolve_catatan_sistem_izin_ditolak_anggota_itu_setelah_mulai() {
         val entries = listOf(
             entry(
                 RelayRoom.SENDER_ADMIN,
@@ -187,19 +255,34 @@ class LiveTurnTest {
                 3_000L,
             ),
         )
-        assertTrue(LiveTurnStateHolder.isTurnResolved(turn(), entries))
+        assertTrue(
+            LiveTurnStateHolder.isTurnResolved(turn(), entries, displayName = "Dhy"),
+        )
     }
 
     @Test
-    fun resolve_ganti_leader_bukan_hasil_giliran() {
-        // Ganti leader di tengah giliran tidak boleh menyembunyikan
-        // kartu live — giliran itu masih berjalan.
+    fun resolve_catatan_sistem_gagal_anggota_LAIN_tidak_menyembunyikan_kartu_ini() {
+        // v1.0.13 (paralel): Elio gagal di tengah Dhy masih streaming
+        // — entri sistem Elio TIDAK BOLEH menyembunyikan kartu Dhy.
         val entries = listOf(
-            entry(
-                RelayRoom.SENDER_ADMIN,
-                "[Sistem] Leader room diganti ke Elio. Memori room tetap tersimpan.",
-                3_000L,
-            ),
+            entry(RelayRoom.SENDER_ADMIN, "[Sistem] Giliran Elio gagal: timeout.", 3_000L),
+        )
+        assertFalse(
+            LiveTurnStateHolder.isTurnResolved(turn(), entries, displayName = "Dhy"),
+        )
+        // Tapi kartu Elio sendiri terselesaikan oleh entri itu.
+        val elioTurn = turn().copy(slotId = "acc_elio")
+        assertTrue(
+            LiveTurnStateHolder.isTurnResolved(elioTurn, entries, displayName = "Elio"),
+        )
+    }
+
+    @Test
+    fun resolve_tanpa_nama_hanya_balasan_sendiri_yang_terhitung() {
+        // Tanpa displayName, entri sistem tidak terhitung — hanya
+        // balasan anggota itu sendiri yang menyelesaikan gilirannya.
+        val entries = listOf(
+            entry(RelayRoom.SENDER_ADMIN, "[Sistem] Giliran Dhy gagal: timeout.", 3_000L),
         )
         assertFalse(LiveTurnStateHolder.isTurnResolved(turn(), entries))
     }

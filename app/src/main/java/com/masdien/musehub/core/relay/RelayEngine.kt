@@ -2,6 +2,7 @@ package com.masdien.musehub.core.relay
 
 import android.content.Context
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 
 /**
  * Mesin relay (R2 — v1.0.9). Logika round MURNI (tanpa jaringan,
@@ -24,16 +25,22 @@ import java.util.concurrent.atomic.AtomicBoolean
  *   ([RelayRoom.RoundStatus]) sehingga survive rotasi / pindah layar.
  * - SATU round dalam satu waktu (global): round kedua yang dimulai
  *   selagi ada round berjalan ditolak ([RelayRoundOutcome.ALREADY_RUNNING]).
- *   Ini menjaga giliran tetap sekuensial (klien native + cache
- *   kredensial tidak dirancang untuk dua round paralel) dan transkrip
- *   tidak tercampur.
- * - R1b — RECALL MEMORI + HEURISTIK KEPUTUSAN v1: prompt giliran
- *   membawa recall memori room — leader dapat brief lengkap, anggota
- *   lain brief terbatas peran (lihat
- *   [RelayRoomManager.memberPromptContext]); bila balasan LEADER
- *   mengandung baris "KEPUTUSAN: ..." maka baris itu dicatat sebagai
- *   fakta keputusan ke memori room ([recordDecisionLines]). Tanpa
- *   penanda itu tidak ada yang auto-dicatat.
+ *   Ini menjaga transkrip tidak tercampur.
+ * - v1.0.13 — PARALEL PER-DOMAIN (ganti round-robin sebagai model
+ *   utama): satu round = SATU siaran ke semua anggota sekaligus.
+ *   Tiap anggota dikirimi di thread-nya sendiri (satu thread per
+ *   anggota, masing-masing lewat jalur stateless yang sudah ada —
+ *   koneksi native baru per anggota, kredensial/cookie per slot,
+ *   jadi tidak saling berebut), dan masing-masing menjawab dari
+ *   domainnya ([RelayRoom.Domain]). TIDAK ADA urutan giliran, TIDAK
+ *   ADA yang menunggu jawaban anggota lain. [maxTurns] membatasi
+ *   jumlah anggota yang dihubungi dalam satu round (bukan jumlah
+ *   putaran — satu anggota = satu balasan per round).
+ * - v1.0.13 — TANPA LEADER, TANPA MEMORI: prompt giliran tidak lagi
+ *   membawa recall memori room, dan balasan TIDAK LAGI dipindai
+ *   untuk baris "KEPUTUSAN:" — tidak ada yang dicatat ke memori
+ *   room dari round. Konteks tiap agen jalan lewat chat-nya
+ *   masing-masing (stateless relay + konteks di prompt).
  */
 class RelayEngine(
     private val manager: RelayRoomManager,
@@ -86,20 +93,27 @@ class RelayEngine(
     /**
      * Jalankan satu round di room [roomId]: kirim [adminMessage] ke
      * tiap anggota sasaran (semua anggota, atau hanya yang di-@mention
-     * — lihat [parseMentionTargets]), terima balasan tiap anggota
-     * lewat [sender], tambahkan tiap balasan ke transkrip room dengan
-     * nama + jam anggota (nama tampil live via manager).
+     * — lihat [parseMentionTargets]) SECARA PARALEL, terima balasan
+     * tiap anggota lewat [sender], tambahkan tiap balasan ke transkrip
+     * room dengan nama + jam anggota (nama tampil live via manager).
      *
      * BLOCKING — panggil di luar main thread (produksi: [RelayService]).
-     * Giliran berjalan sekuensial (satu anggota dalam satu waktu).
-     * Kegagalan satu anggota TIDAK menghentikan round: kegagalan
-     * dicatat sebagai entri sistem di transkrip, round lanjut ke
-     * anggota berikutnya.
+     * Satu round = satu siaran paralel: tiap anggota jalan di
+     * thread-nya sendiri (satu thread per anggota) dan menjawab dari
+     * domainnya, tanpa menunggu anggota lain. Kegagalan satu anggota
+     * TIDAK menghentikan round: kegagalan dicatat sebagai entri sistem
+     * di transkrip, round lanjut ke anggota lain (yang sudah jalan
+     * paralel).
      *
-     * [maxTurns] = jumlah MAKSIMUM balasan anggota per round (default
-     * [DEFAULT_MAX_TURNS]); satu "giliran" = satu balasan satu anggota.
-     * Round berhenti saat mencapai [maxTurns], saat [stopRound]
-     * dipanggil, atau saat room dihapus di tengah jalan.
+     * [maxTurns] = jumlah MAKSIMUM anggota yang dihubungi per round
+     * (default [DEFAULT_MAX_TURNS]); satu "giliran" = satu balasan
+     * satu anggota, satu anggota = satu balasan per round. Round
+     * berhenti saat semua anggota sasaran selesai, saat [stopRound]
+     * dipanggil sebelum giliran dimulai, atau saat room dihapus di
+     * tengah jalan. Giliran yang SUDAH dimulai diselesaikan dulu
+     * (klien native tidak menyediakan pembatalan streaming) — stop
+     * di tengah siaran paralel praktis hanya mencegah giliran yang
+     * belum sempat dimulai.
      */
     fun startRound(
         roomId: String,
@@ -135,102 +149,41 @@ class RelayEngine(
         manager.appendMessage(
             roomId, RelayRoom.SENDER_ADMIN, adminMessage, round = roundNumber,
         )
+        // Sasaran = semua anggota (broadcast) atau hanya yang
+        // di-@mention; dibatasi [maxTurns] anggota per round.
         val targets = parseMentionTargets(
             adminMessage, room0, manager.detectedNamesFor(room0),
-        )
-        var turns = 0
+        ).take(maxTurns)
+        val turnsDone = AtomicInteger(0)
+        val roomGone = AtomicBoolean(false)
         var stopped = false
-        var roomGone = false
         try {
-            outer@ while (turns < maxTurns) {
-                if (stopRequested.get()) {
-                    stopped = true
-                    break
+            if (stopRequested.get()) {
+                stopped = true
+            } else {
+                // Satu thread per anggota — semua mulai bersamaan,
+                // masing-masing lewat jalur stateless-nya sendiri.
+                // Thread (bukan coroutine): startRound memang sudah
+                // blocking dan dipanggil dari thread worker service;
+                // thread per anggota di sini = unit paralel terkecil
+                // tanpa menambah dependensi baru.
+                val threads = targets.mapIndexed { index, member ->
+                    Thread {
+                        runTurn(
+                            roomId = roomId,
+                            member = member,
+                            adminMessage = adminMessage,
+                            roundNumber = roundNumber,
+                            turnNumber = index + 1,
+                            listener = listener,
+                            turnsDone = turnsDone,
+                            roomGone = roomGone,
+                        )
+                    }.apply { name = "relay-turn-$roomId-${member.slotId}" }
                 }
-                for (member in targets) {
-                    if (turns >= maxTurns) break
-                    if (stopRequested.get()) {
-                        stopped = true
-                        break@outer
-                    }
-                    val room = manager.getRoom(roomId)
-                    if (room == null) {
-                        roomGone = true
-                        break@outer
-                    }
-                    val names = manager.detectedNamesFor(room)
-                    val displayName =
-                        RelayRoom.Display.displayName(names[member.slotId])
-                    val prompt = buildTurnPrompt(
-                        room, member.slotId, adminMessage, names, roundNumber,
-                    )
-                    listener?.onTurnStarted(roomId, member.slotId, turns + 1)
-                    val result = try {
-                        sender.sendTurn(member.slotId, prompt) { partial ->
-                            listener?.onTurnProgress(roomId, member.slotId, partial)
-                        }
-                    } catch (e: Exception) {
-                        // Pengirim tidak boleh membunuh round dengan
-                        // exception — ubah jadi kegagalan tercatat.
-                        RelayTurnResult.Failed(e.message ?: e.javaClass.simpleName)
-                    }
-                    when (result) {
-                        is RelayTurnResult.Replied -> {
-                            manager.appendMessage(
-                                roomId, member.slotId, result.text, round = roundNumber,
-                            )
-                            // R1b — HEURISTIK KEPUTUSAN v1 (eksplisit saja):
-                            // bila balasan LEADER mengandung baris
-                            // "KEPUTUSAN: ..." (format di
-                            // [RoomMemory.DECISION_MARKER]), tiap baris
-                            // itu dicatat sebagai fakta keputusan ke
-                            // memori room. Balasan anggota BUKAN leader
-                            // tidak dipindai. TANPA penanda ini tidak ada
-                            // yang auto-dicatat. Kegagalan pencatatan
-                            // (mis. teks pernah di-retract / tombstone)
-                            // TIDAK boleh membunuh round — dilewati.
-                            if (manager.isLeader(room, member.slotId)) {
-                                recordDecisionLines(
-                                    roomId, member.slotId, result.text,
-                                )
-                            }
-                            result.approvalDenied?.let { summary ->
-                                manager.appendMessage(
-                                    roomId, RelayRoom.SENDER_ADMIN,
-                                    "[Sistem] $displayName meminta izin di tengah giliran " +
-                                        "($summary) — ditolak otomatis (kebijakan relay: " +
-                                        "tidak ada auto-setuju). Balasan lanjutan tetap diterima.",
-                                    round = roundNumber,
-                                )
-                            }
-                        }
-                        is RelayTurnResult.ApprovalDenied -> {
-                            if (result.partialText.isNotBlank()) {
-                                manager.appendMessage(
-                                    roomId, member.slotId, result.partialText,
-                                    round = roundNumber,
-                                )
-                            }
-                            manager.appendMessage(
-                                roomId, RelayRoom.SENDER_ADMIN,
-                                "[Sistem] $displayName meminta izin (${result.summary}) — " +
-                                    "ditolak otomatis (kebijakan relay: tidak ada " +
-                                    "auto-setuju). Balasan lanjutan tidak diterima.",
-                                round = roundNumber,
-                            )
-                        }
-                        is RelayTurnResult.Failed -> {
-                            manager.appendMessage(
-                                roomId, RelayRoom.SENDER_ADMIN,
-                                "[Sistem] Giliran $displayName gagal: ${result.reason}. " +
-                                    "Round lanjut ke anggota berikutnya.",
-                                round = roundNumber,
-                            )
-                        }
-                    }
-                    turns++
-                    listener?.onTurnFinished(roomId, member.slotId, turns)
-                }
+                threads.forEach { it.start() }
+                threads.forEach { it.join() }
+                stopped = stopRequested.get() && turnsDone.get() < targets.size
             }
         } finally {
             manager.setRoundStatus(roomId, RelayRoom.RoundStatus.IDLE)
@@ -239,8 +192,9 @@ class RelayEngine(
             }
             stopRequested.set(false)
         }
+        val turns = turnsDone.get()
         val outcome = when {
-            roomGone -> RelayRoundOutcome.ROOM_NOT_FOUND
+            roomGone.get() -> RelayRoundOutcome.ROOM_NOT_FOUND
             stopped -> RelayRoundOutcome.STOPPED
             else -> RelayRoundOutcome.COMPLETED
         }
@@ -256,6 +210,90 @@ class RelayEngine(
         val result = RelayRoundResult(roomId, roundNumber, turns, outcome, message)
         listener?.onRoundFinished(result)
         return result
+    }
+
+    /**
+     * Satu giliran paralel untuk satu anggota: bangun prompt domain,
+     * kirim lewat [sender], catat hasilnya ke transkrip. Dijalankan
+     * di thread-nya sendiri (lihat [startRound]); pengecualian apa
+     * pun di sini TIDAK BOLEH membunuh thread lain — kegagalan
+     * dicatat sebagai entri sistem. [turnsDone] hanya naik bila
+     * giliran ini benar-benar diproses (bukan bila room sudah hilang
+     * / stop diminta sebelum mulai).
+     */
+    private fun runTurn(
+        roomId: String,
+        member: RelayRoom.Member,
+        adminMessage: String,
+        roundNumber: Int,
+        turnNumber: Int,
+        listener: RelayRoundListener?,
+        turnsDone: AtomicInteger,
+        roomGone: AtomicBoolean,
+    ) {
+        if (stopRequested.get()) return
+        val room = manager.getRoom(roomId)
+        if (room == null) {
+            roomGone.set(true)
+            return
+        }
+        val names = manager.detectedNamesFor(room)
+        val displayName =
+            RelayRoom.Display.displayName(names[member.slotId])
+        val prompt = buildTurnPrompt(
+            room, member.slotId, adminMessage, names, roundNumber,
+        )
+        listener?.onTurnStarted(roomId, member.slotId, turnNumber)
+        val result = try {
+            sender.sendTurn(member.slotId, prompt) { partial ->
+                listener?.onTurnProgress(roomId, member.slotId, partial)
+            }
+        } catch (e: Exception) {
+            // Pengirim tidak boleh membunuh round dengan exception —
+            // ubah jadi kegagalan tercatat.
+            RelayTurnResult.Failed(e.message ?: e.javaClass.simpleName)
+        }
+        // Catat hasil ke transkrip. appendMessage mengembalikan null
+        // bila room dihapus di tengah jalan — tandai, jangan crash.
+        // (RoomStore.addTranscriptEntry @Synchronized, jadi penulisan
+        // dari thread-thread paralel tidak saling menimpa.)
+        fun record(senderId: String, text: String): Boolean =
+            manager.appendMessage(roomId, senderId, text, round = roundNumber) != null
+        when (result) {
+            is RelayTurnResult.Replied -> {
+                if (!record(member.slotId, result.text)) {
+                    roomGone.set(true)
+                }
+                result.approvalDenied?.let { summary ->
+                    record(
+                        RelayRoom.SENDER_ADMIN,
+                        "[Sistem] $displayName meminta izin di tengah giliran " +
+                            "($summary) — ditolak otomatis (kebijakan relay: " +
+                            "tidak ada auto-setuju). Balasan lanjutan tetap diterima.",
+                    )
+                }
+            }
+            is RelayTurnResult.ApprovalDenied -> {
+                if (result.partialText.isNotBlank()) {
+                    record(member.slotId, result.partialText)
+                }
+                record(
+                    RelayRoom.SENDER_ADMIN,
+                    "[Sistem] $displayName meminta izin (${result.summary}) — " +
+                        "ditolak otomatis (kebijakan relay: tidak ada " +
+                        "auto-setuju). Balasan lanjutan tidak diterima.",
+                )
+            }
+            is RelayTurnResult.Failed -> {
+                record(
+                    RelayRoom.SENDER_ADMIN,
+                    "[Sistem] Giliran $displayName gagal: ${result.reason}. " +
+                        "Round lanjut ke anggota berikutnya.",
+                )
+            }
+        }
+        turnsDone.incrementAndGet()
+        listener?.onTurnFinished(roomId, member.slotId, turnsDone.get())
     }
 
     /** Kembalikan [finishStart]-style result untuk jalan gagal awal. */
@@ -277,53 +315,15 @@ class RelayEngine(
      * batas giliran BERIKUTNYA: giliran yang sedang streaming
      * diselesaikan dulu (balasannya tetap dicatat), lalu round
      * berhenti — klien native tidak menyediakan pembatalan
-     * streaming. Return true bila ada round berjalan di room itu.
+     * streaming. Dalam mode paralel (v1.0.13) semua giliran dimulai
+     * bersamaan, jadi stop di tengah siaran praktis hanya mencegah
+     * giliran yang belum sempat dimulai. Return true bila ada round
+     * berjalan di room itu.
      */
     fun stopRound(roomId: String): Boolean {
         if (currentRoomId != roomId) return false
         stopRequested.set(true)
         return true
-    }
-
-    // ------------------------------------------------------------------
-    // Heuristik keputusan v1 (R1b)
-    // ------------------------------------------------------------------
-
-    /**
-     * Ambil baris-baris keputusan dari satu balasan: baris yang
-     * diawali [RoomMemory.DECISION_MARKER] ("KEPUTUSAN:", tanpa
-     * memperhatikan huruf besar-kecil), isi setelah penanda yang
-     * tidak kosong. Bukan penanda -> bukan keputusan (tidak ada
-     * auto-catat dari teks bebas).
-     */
-    fun extractDecisionLines(text: String): List<String> =
-        text.lines()
-            .map { it.trim() }
-            .filter { it.startsWith(RoomMemory.DECISION_MARKER, ignoreCase = true) }
-            .map { it.substring(RoomMemory.DECISION_MARKER.length).trim() }
-            .filter { it.isNotBlank() }
-
-    /**
-     * Catat tiap baris keputusan dari balasan leader ke memori room
-     * ([RelayRoomManager.recordDecision], sumber "KEPUTUSAN: dari
-     * balasan leader"). Kegagalan satu baris (tombstone, manager
-     * tanpa memoryStore) dilewati — round tidak boleh crash karena
-     * pencatatan memori.
-     */
-    private fun recordDecisionLines(roomId: String, leaderSlotId: String, text: String) {
-        for (line in extractDecisionLines(text)) {
-            try {
-                manager.recordDecision(
-                    roomId = roomId,
-                    text = line,
-                    source = "KEPUTUSAN: dari balasan leader",
-                    createdBy = leaderSlotId,
-                )
-            } catch (e: Exception) {
-                // Sengaja ditelan: pencatatan memori tidak boleh
-                // membunuh round (tombstone / store tidak terpasang).
-            }
-        }
     }
 
     // ------------------------------------------------------------------
@@ -424,13 +424,14 @@ class RelayEngine(
     /**
      * Prompt SATU giliran untuk akun [slotId]: konteks room +
      * pesan admin ronde ini. Jalur normal memakai
-     * [RelayRoomManager.memberPromptContext] (brief/peran + recall
-     * memori room: lengkap untuk leader, terbatas peran untuk anggota
-     * + riwayat terakhir). Bila transkrip terlalu panjang
-     * ([needsRollover]), riwayat diganti ringkasan rollover
-     * ([RelayRoomManager.buildRolloverSummary] — kini memuat fakta
-     * memori aktif + transkrip terakhir) + 5 entri terakhir —
+     * [RelayRoomManager.memberPromptContext] (brief/domain + riwayat
+     * terakhir). Bila transkrip terlalu panjang ([needsRollover]),
+     * riwayat diganti ringkasan rollover
+     * ([RelayRoomManager.buildRolloverSummary]) + 5 entri terakhir —
      * konteks tidak pernah di-reset kosong.
+     *
+     * v1.0.13: tidak ada lagi recall memori / peran leader di prompt
+     * — tiap anggota menjawab dari domainnya sendiri.
      */
     fun buildTurnPrompt(
         room: RelayRoom.Room,
@@ -444,9 +445,13 @@ class RelayEngine(
         val context = if (needsRollover(room)) {
             val member = room.members.firstOrNull { it.slotId == slotId }
                 ?: throw IllegalArgumentException("Slot $slotId bukan anggota room.")
-            val myRole = member.role.ifBlank { "anggota" }
+            val myRole = RelayRoom.Domain.effectiveRole(
+                member.role, detectedNameBySlot[slotId],
+            )
             val others = room.members.filter { it.slotId != slotId }.joinToString(", ") { m ->
-                val role = m.role.ifBlank { "anggota" }
+                val role = RelayRoom.Domain.effectiveRole(
+                    m.role, detectedNameBySlot[m.slotId],
+                )
                 "${names.getValue(m.slotId)} ($role)"
             }
             val tail = room.transcript.takeLast(ROLLOVER_TAIL_ENTRIES)
@@ -456,7 +461,9 @@ class RelayEngine(
             }
             buildString {
                 append("Kamu berada di room relay \"${room.name}\" (lanjutan setelah rollover).\n")
-                append("Peranmu: $myRole.\n")
+                append("Domainmu: $myRole. Kerjakan dari domainmu — ")
+                append("jawabanmu dibaca bersama jawaban anggota lain yang bekerja ")
+                append("paralel di domainnya masing-masing; jangan menunggu mereka.\n")
                 append("Anggota lain: $others.\n")
                 append(manager.buildRolloverSummary(room, detectedNameBySlot))
                 append("\nPercakapan terakhir:\n")

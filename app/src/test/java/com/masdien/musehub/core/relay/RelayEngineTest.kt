@@ -3,6 +3,7 @@ package com.masdien.musehub.core.relay
 import java.io.File
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -13,6 +14,10 @@ import org.junit.Test
 /**
  * Unit test R2 — RelayEngine (murni JVM: store memakai File temp,
  * pengirim di-mock, tanpa jaringan / tanpa Context Android).
+ *
+ * v1.0.13: satu round = SATU SIARAN PARALEL — semua anggota sasaran
+ * dihubungi sekaligus (satu thread per anggota), satu balasan per
+ * anggota per round. Tidak ada lagi round-robin berurutan.
  */
 class RelayEngineTest {
 
@@ -48,17 +53,9 @@ class RelayEngineTest {
         File(file.parentFile, "${file.name}.tmp").delete()
     }
 
-    private fun threeMembers() = listOf(
-        RelayRoomManager.MemberInput("acc_dhy", "penulis naskah"),
-        RelayRoomManager.MemberInput("acc_elio", "editor"),
-        RelayRoomManager.MemberInput("acc_myon", "peneliti"),
-    )
-
-    private fun makeRoom(members: List<RelayRoomManager.MemberInput> = threeMembers()): RelayRoom.Room =
-        manager.createRoom(
-            "Sosmed automation", members, identityConfirmed = true,
-            leaderSlotId = "acc_dhy",
-        )
+    /** Room auto-anggota (v1.0.13): ketiga akun login jadi anggota. */
+    private fun makeRoom(): RelayRoom.Room =
+        manager.createRoom("Sosmed automation", identityConfirmed = true)
 
     /** Pengirim mock: balasan per slot + prompt yang ditangkap. */
     private class FakeSender(
@@ -76,19 +73,19 @@ class RelayEngineTest {
             prompt: String,
             onProgress: ((String) -> Unit)?,
         ): RelayTurnResult {
-            calls += slotId
-            prompts[slotId] = prompt
+            synchronized(calls) { calls += slotId }
+            synchronized(prompts) { prompts[slotId] = prompt }
             stopHook()
             return replies[slotId] ?: defaultReply(slotId)
         }
     }
 
     // ------------------------------------------------------------------
-    // Susun prompt konteks
+    // Susun prompt konteks (dengan domain, v1.0.13)
     // ------------------------------------------------------------------
 
     @Test
-    fun `prompt giliran membawa brief peran riwayat dan pesan admin`() {
+    fun `prompt giliran membawa brief domain riwayat dan pesan admin`() {
         val room = makeRoom()
         manager.appendMessage(room.id, RelayRoom.SENDER_ADMIN, "Ringkasan minggu lalu sudah oke.")
         val sender = FakeSender()
@@ -99,19 +96,23 @@ class RelayEngineTest {
         assertEquals(1, result.turnsCompleted)
         val prompt = sender.prompts.getValue("acc_dhy")
         assertTrue(prompt.contains("Sosmed automation"))
-        assertTrue(prompt.contains("penulis naskah"))
+        // Peran acc_dhy = domainnya (Dhy -> YouTube + FP PodClips).
+        assertTrue(prompt.contains("YouTube + FP PodClips"))
         assertTrue(prompt.contains("Ringkasan minggu lalu sudah oke."))
         assertTrue(prompt.contains("Lanjutkan rencana konten minggu ini."))
         assertTrue(prompt.contains("Pesan Admin (ronde 1)"))
         assertTrue(prompt.contains("Dhy Asli"))
+        // v1.0.13: tidak ada lagi recall memori / instruksi KEPUTUSAN:.
+        assertFalse(prompt.contains("Memori room"))
+        assertFalse(prompt.contains("KEPUTUSAN:"))
     }
 
     // ------------------------------------------------------------------
-    // Round-robin ke semua anggota
+    // Round paralel ke semua anggota
     // ------------------------------------------------------------------
 
     @Test
-    fun `round robin semua anggota urut dan transkrip tercatat`() {
+    fun `round paralel semua anggota dan transkrip tercatat`() {
         val room = makeRoom()
         val sender = FakeSender()
         val engine = RelayEngine(manager, sender)
@@ -120,44 +121,91 @@ class RelayEngineTest {
 
         assertEquals(RelayRoundOutcome.COMPLETED, result.outcome)
         assertEquals(3, result.turnsCompleted)
-        assertEquals(listOf("acc_dhy", "acc_elio", "acc_myon"), sender.calls)
+        // Semua anggota dihubungi — urutan kedatangan tidak dijamin
+        // (paralel), jadi bandingkan sebagai himpunan.
+        assertEquals(setOf("acc_dhy", "acc_elio", "acc_myon"), sender.calls.toSet())
         val after = manager.getRoom(room.id)!!
         assertEquals(RelayRoom.RoundStatus.IDLE, after.roundStatus)
         // brief + pesan admin + 3 balasan.
         assertEquals(5, after.transcript.size)
-        assertEquals("acc_dhy", after.transcript[2].sender)
-        assertEquals("acc_elio", after.transcript[3].sender)
-        assertEquals("acc_myon", after.transcript[4].sender)
-        assertEquals(1, after.transcript[2].round)
+        assertEquals(setOf("acc_dhy", "acc_elio", "acc_myon"), after.transcript.takeLast(3).map { it.sender }.toSet())
+        assertTrue(after.transcript.takeLast(3).all { it.round == 1 })
         assertFalse(engine.isRunning)
     }
 
     @Test
-    fun `maxTurns default 10 membatasi giliran`() {
-        val room = makeRoom(
-            listOf(
-                RelayRoomManager.MemberInput("acc_dhy", "penulis"),
-                RelayRoomManager.MemberInput("acc_elio", "editor"),
-            ),
-        )
-        val sender = FakeSender()
+    fun `semua anggota benar-benar jalan bersamaan bukan berurutan`() {
+        // Bukti paralel level unit: pengirim mencatat konkurensi
+        // maksimum di dalam sendTurn. Sekuensial -> maks 1; paralel
+        // (v1.0.13) -> 3, karena ketiga thread tidur 200 ms bersamaan.
+        val room = makeRoom()
+        val concurrent = AtomicInteger(0)
+        val maxConcurrent = AtomicInteger(0)
+        val sender = object : RelayMemberSender {
+            override fun sendTurn(
+                slotId: String, prompt: String, onProgress: ((String) -> Unit)?,
+            ): RelayTurnResult {
+                val now = concurrent.incrementAndGet()
+                maxConcurrent.updateAndGet { max -> maxOf(max, now) }
+                try {
+                    Thread.sleep(200)
+                } finally {
+                    concurrent.decrementAndGet()
+                }
+                return RelayTurnResult.Replied("Balasan dari $slotId")
+            }
+        }
         val engine = RelayEngine(manager, sender)
+
+        val result = engine.startRound(room.id, "Mulai bareng.", maxTurns = 3)
+
+        assertEquals(RelayRoundOutcome.COMPLETED, result.outcome)
+        assertEquals(3, result.turnsCompleted)
+        assertEquals(
+            "ketiga anggota harus berada di dalam sendTurn pada saat yang sama",
+            3, maxConcurrent.get(),
+        )
+    }
+
+    @Test
+    fun `satu anggota satu balasan per round dan maxTurns membatasi anggota`() {
+        // Default maxTurns 10 dengan 2 anggota -> 2 giliran (bukan 10:
+        // tidak ada lagi putaran round-robin yang mengulang anggota).
+        val twoLogin = RelayRoomManager(
+            store = store,
+            eligibleSlotIds = { setOf("acc_dhy", "acc_elio") },
+            detectedNameFor = { detected[it] ?: "" },
+            isKnownSlot = { it in loggedIn + "acc_04" },
+        )
+        val room = twoLogin.createRoom("R Dua", identityConfirmed = true)
+        val sender = FakeSender()
+        val engine = RelayEngine(twoLogin, sender)
 
         val result = engine.startRound(room.id, "Diskusi panjang.")
 
         assertEquals(RelayRoundOutcome.COMPLETED, result.outcome)
-        assertEquals(10, result.turnsCompleted)
-        assertEquals(10, sender.calls.size)
-        assertEquals(5, sender.calls.count { it == "acc_dhy" })
-        assertEquals(5, sender.calls.count { it == "acc_elio" })
+        assertEquals(2, result.turnsCompleted)
+        assertEquals(2, sender.calls.size)
+        assertEquals(1, sender.calls.count { it == "acc_dhy" })
+        assertEquals(1, sender.calls.count { it == "acc_elio" })
+
+        // maxTurns = 2 dengan 3 anggota -> hanya 2 anggota pertama
+        // yang dihubungi.
+        val room3 = makeRoom()
+        val sender3 = FakeSender()
+        val engine3 = RelayEngine(manager, sender3)
+        val capped = engine3.startRound(room3.id, "Diskusi.", maxTurns = 2)
+        assertEquals(RelayRoundOutcome.COMPLETED, capped.outcome)
+        assertEquals(2, capped.turnsCompleted)
+        assertEquals(setOf("acc_dhy", "acc_elio"), sender3.calls.toSet())
     }
 
     // ------------------------------------------------------------------
-    // @mention hanya ke satu anggota
+    // @mention hanya ke anggota itu (satu balasan per round)
     // ------------------------------------------------------------------
 
     @Test
-    fun `mention nama hanya mengirim ke anggota itu`() {
+    fun `mention nama hanya mengirim ke anggota itu sekali`() {
         val room = makeRoom()
         val sender = FakeSender()
         val engine = RelayEngine(manager, sender)
@@ -166,9 +214,11 @@ class RelayEngineTest {
             room.id, "@Elio Asli tolong lanjutkan idenya.", maxTurns = 2,
         )
 
+        // v1.0.13: satu anggota = satu balasan per round, meski
+        // maxTurns lebih besar — tidak ada pengulangan round-robin.
         assertEquals(RelayRoundOutcome.COMPLETED, result.outcome)
-        assertEquals(2, result.turnsCompleted)
-        assertEquals(listOf("acc_elio", "acc_elio"), sender.calls)
+        assertEquals(1, result.turnsCompleted)
+        assertEquals(listOf("acc_elio"), sender.calls)
         val after = manager.getRoom(room.id)!!
         assertTrue(after.transcript.filter { it.round == 1 }.all { it.sender != "acc_dhy" })
     }
@@ -266,12 +316,14 @@ class RelayEngineTest {
     // ------------------------------------------------------------------
 
     @Test
-    fun `stopRound menghentikan giliran berikutnya`() {
+    fun `stopRound di tengah siaran paralel tidak membatalkan giliran yang sudah jalan`() {
         val room = makeRoom()
         val sender = FakeSender()
         val engine = RelayEngine(manager, sender)
-        // Berhenti di tengah giliran pertama: giliran itu selesai
-        // dan dicatat, giliran berikutnya tidak jalan.
+        // Semua giliran dimulai bersamaan; stop yang diminta di tengah
+        // giliran pertama tidak bisa membatalkan giliran yang sudah
+        // streaming (klien native tidak menyediakan pembatalan) —
+        // ketiganya selesai dan dicatat.
         var stopped = false
         sender.stopHook = {
             if (!stopped) {
@@ -282,9 +334,9 @@ class RelayEngineTest {
 
         val result = engine.startRound(room.id, "Mulai.", maxTurns = 10)
 
-        assertEquals(RelayRoundOutcome.STOPPED, result.outcome)
-        assertEquals(1, result.turnsCompleted)
-        assertEquals(listOf("acc_dhy"), sender.calls)
+        assertEquals(RelayRoundOutcome.COMPLETED, result.outcome)
+        assertEquals(3, result.turnsCompleted)
+        assertEquals(3, sender.calls.size)
         assertEquals(RelayRoom.RoundStatus.IDLE, manager.getRoom(room.id)!!.roundStatus)
     }
 
@@ -356,12 +408,13 @@ class RelayEngineTest {
 
     @Test
     fun `approval yang ditolak otomatis dicatat di transkrip`() {
-        val room = makeRoom(
-            listOf(
-                RelayRoomManager.MemberInput("acc_dhy", "penulis"),
-                RelayRoomManager.MemberInput("acc_elio", "editor"),
-            ),
+        val twoLogin = RelayRoomManager(
+            store = store,
+            eligibleSlotIds = { setOf("acc_dhy", "acc_elio") },
+            detectedNameFor = { detected[it] ?: "" },
+            isKnownSlot = { it in loggedIn + "acc_04" },
         )
+        val room = twoLogin.createRoom("R Setuju", identityConfirmed = true)
         val sender = FakeSender(
             replies = mapOf(
                 "acc_dhy" to RelayTurnResult.ApprovalDenied(
@@ -370,16 +423,42 @@ class RelayEngineTest {
                 ),
             ),
         )
-        val engine = RelayEngine(manager, sender)
+        val engine = RelayEngine(twoLogin, sender)
 
         val result = engine.startRound(room.id, "Mulai.", maxTurns = 2)
 
         assertEquals(RelayRoundOutcome.COMPLETED, result.outcome)
-        val after = manager.getRoom(room.id)!!
+        val after = twoLogin.getRoom(room.id)!!
         assertTrue(after.transcript.any { it.sender == "acc_dhy" && it.text == "Saya perlu izin dulu." })
         val systemEntry = after.transcript.first { it.text.startsWith("[Sistem]") }
         assertTrue(systemEntry.text.contains("Jalankan perintah shell"))
         assertTrue(systemEntry.text.contains("ditolak otomatis"))
+    }
+
+    @Test
+    fun `balasan berisi KEPUTUSAN tidak lagi dicatat ke mana pun`() {
+        // v1.0.13: penanda "KEPUTUSAN:" di balasan TIDAK LAGI dipindai
+        // — balasan masuk transkrip apa adanya, tanpa efek samping.
+        val room = makeRoom()
+        val sender = FakeSender(
+            replies = mapOf(
+                "acc_dhy" to RelayTurnResult.Replied(
+                    "Setuju. KEPUTUSAN: posting jam 10 pagi.",
+                ),
+            ),
+        )
+        val engine = RelayEngine(manager, sender)
+
+        val result = engine.startRound(room.id, "Mulai.", maxTurns = 1)
+
+        assertEquals(RelayRoundOutcome.COMPLETED, result.outcome)
+        val after = manager.getRoom(room.id)!!
+        assertTrue(
+            after.transcript.any {
+                it.sender == "acc_dhy" &&
+                    it.text.contains("KEPUTUSAN: posting jam 10 pagi.")
+            },
+        )
     }
 
     // ------------------------------------------------------------------

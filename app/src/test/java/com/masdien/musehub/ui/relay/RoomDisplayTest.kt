@@ -187,22 +187,10 @@ class RoomDisplayTest {
     }
 
     // ------------------------------------------------------------------
-    // Leader room (keputusan user 6 Des 2026, 00:25 WIB + generisitas
-    // 6 Des 00:42 WIB — TIDAK ADA leader default / pre-select)
+    // v1.0.13 — TANPA LEADER: tidak ada lagi pilihan/validasi leader
+    // di lapisan tampilan (aturan leaderIsValid dihapus bersama
+    // peran leader). Tidak ada pengganti: buat room auto-anggota.
     // ------------------------------------------------------------------
-
-    @Test
-    fun leader_hanyaPilihanEksplisitYangValid() {
-        val selected = setOf("acc_dhy", "acc_elio")
-        // Tidak ada yang terpilih = tidak valid (tombol buat nonaktif).
-        assertFalse(RoomDisplay.leaderIsValid(null, selected))
-        // Pilihan user yang masih anggota = valid — akun mana saja.
-        assertTrue(RoomDisplay.leaderIsValid("acc_elio", selected))
-        assertTrue(RoomDisplay.leaderIsValid("acc_dhy", selected))
-        // Pilihan yang bukan anggota / tidak dicentang = tidak valid.
-        assertFalse(RoomDisplay.leaderIsValid("acc_myon", selected))
-        assertFalse(RoomDisplay.leaderIsValid("acc_elio", emptySet()))
-    }
 
     // ------------------------------------------------------------------
     // Label kursi netral (kesimpulan verifikasi R4, 6 Des 00:43 WIB)

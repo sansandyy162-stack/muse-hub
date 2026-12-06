@@ -6,14 +6,23 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 
 /**
- * Giliran relay yang sedang streaming — tampilan live (v1.0.12).
+ * Giliran relay yang sedang streaming — tampilan live (v1.0.12,
+ * multi-slot sejak v1.0.13).
  *
- * Masalah yang dipecahkan: satu giliran memakan ~60–90 detik
+ * Masalah yang dipecahkan (v1.0.12): satu giliran memakan ~60–90 detik
  * (koneksi native baru + model generate jawaban penuh) dan giliran
  * berjalan berurutan, jadi kartu anggota baru muncul saat giliran
  * SELESAI — jeda ~2 menit antar kartu terasa kosong. Engine SUDAH
  * mengirim teks parsial lewat [RelayRoundListener.onTurnProgress],
  * tapi tidak ada yang menampilkannya.
+ *
+ * v1.0.13 — ROOM PARALEL: satu round = satu siaran ke SEMUA anggota
+ * sekaligus, tiap anggota streaming di koneksinya sendiri secara
+ * konkuren. Holder lama hanya menampung SATU giliran (kartu giliran
+ * kedua akan menimpa yang pertama) — holder kini menampung SATU
+ * giliran PER SLOT ANGGOTA (map roomId+slotId -> giliran), dan
+ * RoomChatScreen merender satu kartu streaming per anggota yang
+ * sedang menulis, barengan.
  *
  * Desain (sengaja minimal, jangan diperluas tanpa alasan):
  * - State live disimpan di holder proses-utama ini (in-memory
@@ -64,15 +73,37 @@ object LiveTurnStateHolder {
      */
     const val FINISHED_STALE_MS = 10_000L
 
-    private val _liveTurn = MutableStateFlow<LiveTurn?>(null)
+    private fun key(roomId: String, slotId: String): String = "$roomId|$slotId"
 
-    /** Giliran yang sedang/selesai streaming saat ini (null bila tidak ada). */
-    val liveTurn: StateFlow<LiveTurn?> = _liveTurn.asStateFlow()
+    private val _liveTurns = MutableStateFlow<Map<String, LiveTurn>>(emptyMap())
+
+    // Satu MutableStateFlow daftar (cerminan _liveTurns, urut waktu
+    // mulai) — inilah yang diekspos ke UI supaya Compose cukup
+    // collect satu flow dan menyaring per roomId. Map dipakai sebagai
+    // sumber tulis per slot (update atomik per kunci); daftar dipakai
+    // sebagai sumber baca (urut tampil). Keduanya diperbarui bersama
+    // di [publish] supaya tidak pernah berbeda.
+    private val _liveTurnList = MutableStateFlow<List<LiveTurn>>(emptyList())
+
+    /** Semua giliran live saat ini, urut waktu mulai menaik. */
+    val liveTurns: StateFlow<List<LiveTurn>> = _liveTurnList.asStateFlow()
+
+    /** Giliran live satu room (urut waktu mulai menaik). */
+    fun liveTurnsFor(roomId: String): List<LiveTurn> =
+        _liveTurnList.value.filter { it.roomId == roomId }
+
+    private fun publish() {
+        // Dibaca dari _liveTurns SETELAH update selesai (bukan di
+        // dalam lambda update — lambda bisa diulang CAS dan dua thread
+        // bisa saling mendahului): daftar selalu cerminan map terbaru
+        // pada saat pemanggilan, dan event berikutnya menyegarkan lagi.
+        _liveTurnList.value = _liveTurns.value.values.sortedBy { it.startedAtMs }
+    }
 
     /** Giliran baru dimulai — kartu live muncul dengan teks kosong. */
     fun started(roomId: String, slotId: String, turnNumber: Int) {
         val now = System.currentTimeMillis()
-        _liveTurn.value = LiveTurn(
+        val turn = LiveTurn(
             roomId = roomId,
             slotId = slotId,
             turnNumber = turnNumber,
@@ -81,39 +112,46 @@ object LiveTurnStateHolder {
             startedAtMs = now,
             updatedAtMs = now,
         )
+        _liveTurns.update { current -> current + (key(roomId, slotId) to turn) }
+        publish()
     }
 
     /**
      * Teks parsial kumulatif ("teks balasan sejauh ini") — hanya
-     * berlaku untuk giliran yang sedang berjalan; progres basi
-     * (room/slot lain, mis. callback terlambat) diabaikan.
+     * berlaku untuk giliran slot itu yang sedang berjalan; progres
+     * basi (room/slot lain, mis. callback terlambat) diabaikan.
      */
     fun progress(roomId: String, slotId: String, partialText: String) {
-        _liveTurn.update { current ->
-            if (current == null || current.roomId != roomId || current.slotId != slotId) {
-                current
-            } else {
-                current.copy(text = partialText, updatedAtMs = System.currentTimeMillis())
-            }
+        _liveTurns.update { current ->
+            val k = key(roomId, slotId)
+            val turn = current[k] ?: return@update current
+            current + (k to turn.copy(
+                text = partialText,
+                updatedAtMs = System.currentTimeMillis(),
+            ))
         }
+        publish()
     }
 
     /** Giliran selesai — teks dipertahankan sampai transkrip menyusul. */
     fun finished(roomId: String, slotId: String) {
-        _liveTurn.update { current ->
-            if (current == null || current.roomId != roomId || current.slotId != slotId) {
-                current
-            } else {
-                current.copy(state = LiveTurnState.FINISHED, updatedAtMs = System.currentTimeMillis())
-            }
+        _liveTurns.update { current ->
+            val k = key(roomId, slotId)
+            val turn = current[k] ?: return@update current
+            current + (k to turn.copy(
+                state = LiveTurnState.FINISHED,
+                updatedAtMs = System.currentTimeMillis(),
+            ))
         }
+        publish()
     }
 
     /** Hapus state live untuk satu room (dipakai bila room dihapus / reset). */
     fun clear(roomId: String) {
-        _liveTurn.update { current ->
-            if (current?.roomId == roomId) null else current
+        _liveTurns.update { current ->
+            current.filterKeys { it.substringBefore("|") != roomId }
         }
+        publish()
     }
 
     /**
@@ -125,24 +163,29 @@ object LiveTurnStateHolder {
      * berbagi milidetik yang sama — entri itu bukan hasil giliran) dan
      * entrinya adalah:
      * - balasan anggota itu sendiri (sender == slotId), ATAU
-     * - catatan sistem apa pun selama giliran itu — kegagalan giliran
-     *   ("Giliran X gagal") dan penolakan izin ("meminta izin") sama-
-     *   sama dicatat engine sebagai entri sistem — KECUALI ganti
-     *   leader ("Leader room diganti"), yang tidak ada hubungannya
-     *   dengan giliran dan tidak boleh menyembunyikan kartu live.
+     * - catatan sistem yang menyebut nama tampil anggota itu
+     *   ([displayName]) — kegagalan gilirannya ("Giliran <nama>
+     *   gagal") atau penolakan izin ("<nama> meminta izin").
+     *
+     * Pembatasan nama itu penting di mode PARALEL (v1.0.13): entri
+     * sistem kegagalan SATU anggota tidak boleh menyembunyikan kartu
+     * anggota LAIN yang masih streaming. Tanpa [displayName], hanya
+     * balasan anggota itu sendiri yang terhitung.
      *
      * Entri dari giliran SEBELUMNYA oleh anggota yang sama tidak
-     * terhitung: giliran berjalan sekuensial, jadi timestamp-nya selalu
-     * lebih tua dari giliran ini.
+     * terhitung: giliran berjalan paralel per round, jadi entri ronde
+     * lalu timestamp-nya selalu lebih tua dari giliran ini.
      */
     fun isTurnResolved(
         turn: LiveTurn,
         entries: List<RelayRoom.TranscriptEntry>,
+        displayName: String? = null,
     ): Boolean {
         return entries.any { entry ->
             entry.timestamp > turn.startedAtMs && (
                 entry.sender == turn.slotId ||
-                    (entry.isAdmin && !entry.text.contains(LEADER_CHANGE_MARKER))
+                    (entry.isAdmin && displayName != null &&
+                        entry.text.contains(displayName))
                 )
         }
     }
@@ -150,6 +193,4 @@ object LiveTurnStateHolder {
     /** Kartu FINISHED yang sudah terlalu lama tanpa entri transkrip. */
     fun isStaleFinished(turn: LiveTurn, nowMs: Long = System.currentTimeMillis()): Boolean =
         turn.state == LiveTurnState.FINISHED && nowMs - turn.updatedAtMs > FINISHED_STALE_MS
-
-    private const val LEADER_CHANGE_MARKER = "Leader room diganti"
 }

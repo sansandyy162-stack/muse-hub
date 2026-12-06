@@ -110,6 +110,63 @@ class RelayRoomTest {
         assertEquals(RelayRoom.RoundStatus.IDLE, room?.roundStatus)
     }
 
+    // ------------------------------------------------------------------
+    // v1.0.13 — domain per-nama + room lama ber-leaderId tetap dibuka
+    // ------------------------------------------------------------------
+
+    @Test
+    fun domain_dariNamaTerdeteksi_bukanSlotId() {
+        // Slot adalah kursi tetap (R4b) — domain ikut NAMA orangnya.
+        // Myong duduk di acc_dhy, Dhy di acc_elio, Elio di acc_myon.
+        assertEquals("YouTube + FP PodClips", RelayRoom.Domain.domainFor("Dhy Asli"))
+        assertEquals("YouTube + FP PodClips", RelayRoom.Domain.domainFor("dhy"))
+        assertEquals("Shopee affiliate + Neo Fix", RelayRoom.Domain.domainFor("Myong Asli"))
+        assertEquals("AI UGC + Shutterstock", RelayRoom.Domain.domainFor("Elio Asli"))
+        assertEquals("AI UGC + Shutterstock", RelayRoom.Domain.domainFor("ELIO"))
+        // Nama tak dikenal / belum terdeteksi -> tanpa domain.
+        assertEquals("", RelayRoom.Domain.domainFor("Budi"))
+        assertEquals("", RelayRoom.Domain.domainFor(""))
+        assertEquals("", RelayRoom.Domain.domainFor(null))
+    }
+
+    @Test
+    fun domain_effectiveRole_peranTersimpanMenang_laluDomain_laluAnggota() {
+        assertEquals(
+            "penulis naskah",
+            RelayRoom.Domain.effectiveRole("penulis naskah", "Dhy Asli"),
+        )
+        assertEquals(
+            "YouTube + FP PodClips",
+            RelayRoom.Domain.effectiveRole("", "Dhy Asli"),
+        )
+        assertEquals("anggota", RelayRoom.Domain.effectiveRole("", "Budi"))
+        assertEquals("anggota", RelayRoom.Domain.effectiveRole("   ", null))
+    }
+
+    @Test
+    fun room_jsonLama_denganLeaderId_tetapDibuka_danLeaderDiabaikan() {
+        // Room "sosmed" v1.0.9–v1.0.12 menyimpan leaderId — file lama
+        // harus tetap bisa dibuka tanpa crash; field leader diabaikan.
+        val legacy = JSONObject().apply {
+            put("id", "room_sosmed")
+            put("name", "sosmed")
+            put("members", org.json.JSONArray().apply {
+                put(JSONObject().apply { put("slotId", "acc_dhy") })
+                put(JSONObject().apply { put("slotId", "acc_elio") })
+                put(JSONObject().apply { put("slotId", "acc_myon") })
+            })
+            put("leaderId", "acc_dhy")
+            put("createdAt", 1L)
+            put("updatedAt", 2L)
+        }
+        val room = RelayRoom.Room.fromJson(legacy)
+        assertEquals("room_sosmed", room?.id)
+        assertEquals(3, room?.members?.size)
+        assertEquals("3 Akun Aktif", room?.activeLabel)
+        // Tulis ulang: kunci leaderId TIDAK ikut tersimpan lagi.
+        assertFalse(room?.toJson()?.has("leaderId") ?: true)
+    }
+
     @Test
     fun room_allMembersMarked_hanyaBilaSemuaPunyaPenanda() {
         val room = RelayRoom.Room(

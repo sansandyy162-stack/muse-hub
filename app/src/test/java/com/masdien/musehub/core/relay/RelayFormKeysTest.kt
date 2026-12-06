@@ -1,8 +1,6 @@
 package com.masdien.musehub.core.relay
 
 import org.junit.Assert.assertEquals
-import org.junit.Assert.assertNotEquals
-import org.junit.Assert.assertTrue
 import org.junit.Test
 
 /**
@@ -16,58 +14,42 @@ import org.junit.Test
  * slotId-nya muncul dua kali dalam satu LazyColumn dan Compose meledak
  * saat item duplikat terukur. DATANYA tidak ganda (accounts() unik;
  * validateMembers menolak duplikat; selected = Set) — yang bentrok
- * adalah namespace key-nya. Perbaikan: key dibedakan per seksi
- * ([RelayRoom.memberItemKey] vs [RelayRoom.leaderItemKey]).
+ * adalah namespace key-nya.
  *
- * Test ini mengunci invarian itu: untuk slotId apa pun, key anggota
- * dan key leader tidak pernah sama, dan gabungan key form tidak
- * pernah mengandung duplikat — termasuk skenario persis crash
- * (akun pertama, acc_dhy, dicentang lalu daftar di-scroll).
+ * v1.0.13: pemilih leader + checklist anggota DIHAPUS dari form
+ * (buat room kini auto-anggota) — form hanya punya SATU seksi akun,
+ * jadi kelas bug key ganda itu hilang bersama seksinya. Test ini
+ * mengunci invarian yang tersisa: key anggota ber-namespace
+ * ("member:<slotId>") dan tidak pernah ganda dalam satu daftar,
+ * termasuk skenario persis crash (akun pertama, acc_dhy).
  */
 class RelayFormKeysTest {
 
     @Test
-    fun member_dan_leader_key_berbeda_untuk_slotId_yang_sama() {
-        for (slotId in listOf("acc_dhy", "acc_elio", "acc_myon", "acc_04")) {
-            assertNotEquals(
-                "member dan leader key harus beda untuk $slotId",
-                RelayRoom.memberItemKey(slotId),
-                RelayRoom.leaderItemKey(slotId),
-            )
-        }
-    }
-
-    @Test
     fun key_berawalan_seksi_dan_stabil() {
         assertEquals("member:acc_dhy", RelayRoom.memberItemKey("acc_dhy"))
-        assertEquals("leader:acc_dhy", RelayRoom.leaderItemKey("acc_dhy"))
+        assertEquals("member:acc_elio", RelayRoom.memberItemKey("acc_elio"))
     }
 
     @Test
-    fun skenario_crash_v1_0_10_akun_pertama_dicentang_tanpa_key_ganda() {
-        // Eligible: 3 akun seperti di HP user; selected: acc_dhy —
-        // akun pertama yang diketuk user sebelum crash 06:10:25.
+    fun skenario_crash_v1_0_10_daftar_akun_tanpa_key_ganda() {
+        // Eligible: 3 akun seperti di HP user saat crash 06:10:25.
+        // Form v1.0.13 hanya merender SATU seksi (daftar auto-anggota),
+        // jadi tiap slotId muncul tepat sekali sebagai key.
         val eligible = listOf("acc_dhy", "acc_elio", "acc_myon")
-        val selected = setOf("acc_dhy")
-        val keys = eligible.map { RelayRoom.memberItemKey(it) } +
-            eligible.filter { it in selected }.map { RelayRoom.leaderItemKey(it) }
+        val keys = eligible.map { RelayRoom.memberItemKey(it) }
         assertEquals(
-            "gabungan key daftar anggota + pemilih leader tidak boleh ganda",
+            "key daftar anggota form buat room tidak boleh ganda",
             keys.size,
             keys.toSet().size,
         )
-        assertTrue(keys.contains("member:acc_dhy"))
-        assertTrue(keys.contains("leader:acc_dhy"))
     }
 
     @Test
-    fun semua_akun_dicentang_tanpa_key_ganda() {
-        // Kasus terburuk: semua eligible terpilih — tiap slotId muncul
-        // di kedua seksi sekaligus.
-        val eligible = listOf("acc_dhy", "acc_elio", "acc_myon")
-        val selected = eligible.toSet()
-        val keys = eligible.map { RelayRoom.memberItemKey(it) } +
-            eligible.filter { it in selected }.map { RelayRoom.leaderItemKey(it) }
+    fun key_unik_per_slotId() {
+        // Dua slot berbeda tidak pernah berbagi key.
+        val keys = listOf("acc_dhy", "acc_elio", "acc_myon", "acc_04")
+            .map { RelayRoom.memberItemKey(it) }
         assertEquals(keys.size, keys.toSet().size)
     }
 }

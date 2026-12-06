@@ -4,12 +4,10 @@ import android.content.Context
 import com.masdien.musehub.core.AccountRegistry
 import com.masdien.musehub.core.AccountStore
 import com.masdien.musehub.core.store.DashboardStore
-import java.text.SimpleDateFormat
-import java.util.Date
-import java.util.Locale
 
 /**
- * Alur domain buat room (R1 — v1.0.9). Tanpa UI — UI di R3.
+ * Alur domain buat room (R1 — v1.0.9; revisi v1.0.13, 6 Des 2026).
+ * Tanpa UI — UI di R3.
  *
  * KEPUTUSAN yang didokumentasikan (tugas R1 butir 4):
  * - **Minimal 2 anggota.** Relay adalah percakapan ANTAR agen: room
@@ -60,42 +58,29 @@ import java.util.Locale
  *   threadUrl — semua tersedia lewat [memberPromptContext] +
  *   [RelayRoom.Room.threadFor].
  *
- * KOREKSI R1b/R2b — MEMORI ROOM + LEADER (keputusan user 6 Des 2026):
- * - Penyimpanan memori = DI APLIKASI (source of truth, file
- *   `relay/memories.json` — lihat [RoomMemoryStore]): hanya aplikasi
- *   yang melihat SEMUA pesan SEMUA anggota; memori di-key by roomId,
- *   bukan leader — ganti leader TIDAK menghapus memori.
- * - Pengelola memori = akun LEADER (peran per-room, dipilih user saat
- *   buat room, bisa diganti kapan saja via [setLeader]): leader yang
- *   merangkum + memutuskan mana yang jadi fakta/keputusan; chat
- *   leader menerima brief LENGKAP (recall), anggota lain menerima
- *   brief TERBATAS sesuai peran + topik (aturan scoping di
- *   [RoomMemory.isVisibleToMember]).
- * - Keputusan baru dicatat ke memori lewat API eksplisit
- *   ([recordDecision]) atau penanda eksplisit "KEPUTUSAN: ..." di
- *   balasan leader (heuristik v1 di [RelayEngine]) — TIDAK ADA
- *   auto-catat tanpa penanda / panggilan eksplisit.
- * - Rollover: [buildRolloverSummary] kini memuat fakta memori aktif
- *   (pin dulu) + ringkasan transkrip; saat transkrip melewati ambang
- *   R2 (12.000 karakter), prompt giliran berikutnya memakai
- *   ringkasan ini sebagai seed (itulah "chat baru" di jalur stateless).
- *
- * KOREKSI R1c — LEADER WAJIB EKSPLISIT (keputusan user 6 Des 2026,
- * 00:42 WIB: tidak ada akun default / leader default):
- * - [createRoom] MENOLAK room tanpa [leaderSlotId] eksplisit
- *   (kosong/blank = [IllegalArgumentException]); TIDAK ADA lagi
- *   default diam-diam ke anggota pertama. Leader harus salah satu
- *   anggota room.
- * - [RelayRoom.Room.effectiveLeaderId] dipertahankan HANYA sebagai
- *   jalur MIGRASI untuk room lama sebelum R1b (tanpa leaderId) —
- *   BUKAN default produk: UI tidak pernah menampilkannya sebagai
- *   pilihan default / pre-select, dan room baru SELALU punya
- *   leaderId eksplisit.
- *
- * [memoryStore] boleh null (konstruktor JVM tanpa file) — bila null,
- * operasi memori melempar [IllegalStateException] dan konteks prompt
- * / rollover jalan TANPA bagian memori (kompatibel dengan test R1/R2
- * lama); produksi SELALU memasangnya lewat [forContext].
+ * REVISI v1.0.13 (disetujui user 6 Des 2026 11:09 WIB):
+ * - **Room paralel per-domain (ganti round-robin):** satu round =
+ *   satu siaran paralel — pesan admin dikirim ke SEMUA anggota
+ *   sekaligus, tiap anggota menjawab dari domainnya sendiri
+ *   ([RelayRoom.Domain]: Dhy → YouTube + FP PodClips, Myong →
+ *   Shopee affiliate + Neo Fix, Elio → AI UGC + Shutterstock),
+ *   tanpa menunggu jawaban anggota lain. Mode Review dan A2A
+ *   DIPARKIR — tidak dibangun.
+ * - **Buat room auto-anggota:** [createRoom] tidak lagi menerima
+ *   daftar anggota / leader — SEMUA akun yang sudah terdaftar dan
+ *   login OTOMATIS jadi anggota ([autoMembers]), peran diisi domain
+ *   dari nama terdeteksi. Checklist anggota + pemilih leader dihapus
+ *   dari UI (sekaligus menghilangkan kelas bug crash v1.0.10/11).
+ * - **Tambah anggota:** akun terdaftar yang belum jadi anggota bisa
+ *   ditambahkan belakangan lewat [addMember].
+ * - **TANPA LEADER, TANPA MEMORI ROOM:** peran leader dihapus dari
+ *   model/UI (field `leaderId` di data lama diabaikan saat parse —
+ *   lihat [RelayRoom.Room]); memori room TIDAK LAGI dibaca/ditulis
+ *   dari sini — tidak ada recall, tidak ada penanda "KEPUTUSAN:".
+ *   File memori yang sudah ada di disk (`relay/memories.json`)
+ *   DIBIARKAN saja (tidak dihapus, tidak dibaca). Konteks tiap agen
+ *   jalan lewat chat-nya masing-masing (stateless relay + konteks di
+ *   prompt, seperti sekarang).
  */
 class RelayRoomManager(
     private val store: RoomStore,
@@ -109,11 +94,6 @@ class RelayRoomManager(
     private val isKnownSlot: (String) -> Boolean = { slotId ->
         AccountRegistry.slotById(slotId) != null
     },
-    /**
-     * Store memori room (R1b). Null = tidak dipasang (hanya test
-     * lama); produksi memasang via [forContext].
-     */
-    private val memoryStore: RoomMemoryStore? = null,
 ) {
 
     companion object {
@@ -136,7 +116,6 @@ class RelayRoomManager(
                 detectedNameFor = { slotId ->
                     DashboardStore.getAccountInfo(appContext, slotId).detectedName
                 },
-                memoryStore = RoomMemoryStore.forContext(appContext),
             )
         }
     }
@@ -173,15 +152,8 @@ class RelayRoomManager(
 
     fun getRoom(roomId: String): RelayRoom.Room? = store.getRoom(roomId)
 
-    /**
-     * Hapus room + state memorinya (fakta + audit log room itu).
-     * Return true bila room ada dan terhapus.
-     */
-    fun deleteRoom(roomId: String): Boolean {
-        val deleted = store.deleteRoom(roomId)
-        if (deleted) memoryStore?.deleteRoomState(roomId)
-        return deleted
-    }
+    /** Hapus room. Return true bila room ada dan terhapus. */
+    fun deleteRoom(roomId: String): Boolean = store.deleteRoom(roomId)
 
     /** Nama tampil live satu slot (untuk render R3). */
     fun displayNameFor(slotId: String): String =
@@ -192,18 +164,45 @@ class RelayRoomManager(
         room.members.associate { it.slotId to detectedNameFor(it.slotId) }
 
     // ------------------------------------------------------------------
-    // Verifikasi identitas (R4b) + buat room
+    // Auto-anggota (v1.0.13) + verifikasi identitas (R4b) + buat room
     // ------------------------------------------------------------------
 
     /**
-     * Langkah verifikasi identitas: kembalikan satu baris per anggota
-     * berisi nama terdeteksi LIVE dari sesi. UI (R3) WAJIB menampilkan
-     * daftar ini dan meminta user mengonfirmasi bahwa pemetaan
-     * slot -> akun sudah benar, sebelum memanggil [createRoom] dengan
+     * Daftar anggota OTOMATIS untuk room baru (v1.0.13): SEMUA akun
+     * yang sudah terdaftar dan sedang login ([eligibleSlotIds]),
+     * urut slotId supaya deterministik. Peran tiap anggota = domain
+     * agen itu ([RelayRoom.Domain.domainFor] dari nama terdeteksi
+     * live) — Dhy → YouTube + FP PodClips, Myong → Shopee affiliate
+     * + Neo Fix, Elio → AI UGC + Shutterstock; nama yang belum
+     * terdeteksi / tidak dikenal -> peran kosong (prompt memakai
+     * fallback domain live / "anggota").
+     */
+    fun autoMembers(): List<MemberInput> =
+        eligibleSlotIds().sorted().map { slotId ->
+            MemberInput(
+                slotId = slotId,
+                role = RelayRoom.Domain.domainFor(detectedNameFor(slotId)),
+            )
+        }
+
+    /**
+     * Langkah verifikasi identitas untuk anggota otomatis: kembalikan
+     * satu baris per akun yang akan jadi anggota, berisi nama
+     * terdeteksi LIVE dari sesi. UI (R3) WAJIB menampilkan daftar ini
+     * dan meminta user mengonfirmasi bahwa pemetaan slot -> akun
+     * sudah benar, sebelum memanggil [createRoom] dengan
      * `identityConfirmed = true`.
      *
-     * Validasi dasar (jumlah, duplikat, slot dikenal, akun login)
-     * sudah dijalankan di sini — gagal = [IllegalArgumentException].
+     * Validasi dasar (jumlah minimum) sudah dijalankan di sini —
+     * gagal = [IllegalArgumentException].
+     */
+    fun previewAutoMembers(): List<MemberPreview> = previewMembers(autoMembers())
+
+    /**
+     * Langkah verifikasi identitas (R4b): kembalikan satu baris per
+     * anggota berisi nama terdeteksi LIVE dari sesi. Validasi dasar
+     * (jumlah, duplikat, slot dikenal, akun login) sudah dijalankan
+     * di sini — gagal = [IllegalArgumentException].
      */
     fun previewMembers(members: List<MemberInput>): List<MemberPreview> {
         val clean = validateMembers(members)
@@ -225,67 +224,48 @@ class RelayRoomManager(
     }
 
     /**
-     * Buat room baru + simpan. Semua anggota langsung mendapat penanda
-     * lokal `"local:<roomId>"` (koreksi R2 — bukan chatId). Pesan
-     * pertama transkrip = brief room (dibangun [buildBriefText] dengan
-     * nama terdeteksi live saat itu) supaya rekaman room lengkap sejak
-     * awal.
-     *
-     * [leaderSlotId] = slotId leader room (R1b) — WAJIB dipilih
-     * EKSPLISIT oleh user (R1c, keputusan user 6 Des 2026 00:42 WIB:
-     * tidak ada akun default / leader default). Tanpa leader, atau
-     * leader bukan anggota room = [IllegalArgumentException]; TIDAK
-     * ADA default diam-diam ke anggota pertama. Leader bisa diganti
-     * kapan saja via [setLeader] tanpa kehilangan memori (memori
-     * di-key by roomId).
+     * Buat room baru + simpan (v1.0.13 — auto-anggota). Semua akun
+     * yang sudah terdaftar dan login OTOMATIS jadi anggota
+     * ([autoMembers]); tidak ada checklist, tidak ada pilih leader.
+     * Semua anggota langsung mendapat penanda lokal
+     * `"local:<roomId>"` (koreksi R2 — bukan chatId). Pesan pertama
+     * transkrip = brief room (dibangun [buildBriefText] dengan nama
+     * terdeteksi live saat itu) supaya rekaman room lengkap sejak awal.
      *
      * Validasi (gagal = [IllegalArgumentException]):
      * - nama kosong / hanya spasi;
-     * - anggota kurang dari [MIN_MEMBERS];
-     * - slotId ganda;
-     * - slotId tidak dikenal / akun belum terdaftar atau belum login;
-     * - leader kosong / bukan anggota room.
+     * - akun login kurang dari [MIN_MEMBERS] (buat room butuh minimal
+     *   2 akun yang sedang login).
      * Tanpa `identityConfirmed = true` = [IllegalStateException]:
-     * verifikasi identitas ([previewMembers] + konfirmasi user) wajib
-     * dilakukan dulu (R4b).
+     * verifikasi identitas ([previewAutoMembers] + konfirmasi user)
+     * wajib dilakukan dulu (R4b).
      */
     fun createRoom(
         name: String,
-        members: List<MemberInput>,
         identityConfirmed: Boolean,
-        leaderSlotId: String,
         now: Long = System.currentTimeMillis(),
     ): RelayRoom.Room {
         check(identityConfirmed) {
             "Verifikasi identitas belum dikonfirmasi: tampilkan nama " +
-                "terdeteksi per slot (previewMembers) dan minta user " +
+                "terdeteksi per slot (previewAutoMembers) dan minta user " +
                 "mengonfirmasi pemetaannya sebelum room dibuat."
         }
         val cleanName = name.trim().take(RelayRoom.MAX_NAME_LENGTH)
         require(cleanName.isNotBlank()) { "Nama room tidak boleh kosong." }
-        val cleanMembers = validateMembers(members)
-        val leader = leaderSlotId.trim()
-        require(leader.isNotBlank()) {
-            "Leader room wajib dipilih eksplisit: berikan leaderSlotId " +
-                "salah satu anggota room. Tidak ada leader default."
-        }
-        require(cleanMembers.any { it.slotId == leader }) {
-            "Leader $leader bukan anggota room."
-        }
+        val cleanMembers = validateMembers(autoMembers())
         val room = RelayRoom.Room(
             id = RelayRoom.newId(),
             name = cleanName,
             members = cleanMembers.map { RelayRoom.Member(it.slotId, it.role) },
             createdAt = now,
             updatedAt = now,
-            leaderId = leader,
         )
         val marked = room.copy(
             threadsBySlot = room.members.associate {
                 it.slotId to RelayRoom.localMarker(room.id)
             },
         )
-        // Pesan pertama = brief room (topik, peran, daftar anggota).
+        // Pesan pertama = brief room (topik, peran/domain, daftar anggota).
         // Teks brief adalah rekaman historis saat room dibuat; render
         // nama anggota selanjutnya SELALU resolve live (R4b).
         val brief = marked.copy(
@@ -299,27 +279,83 @@ class RelayRoomManager(
             ),
         )
         check(store.saveRoom(brief)) { "Gagal menyimpan room baru." }
-        // Audit: leader awal room ini (aksi tingkat room, tanpa
-        // memoryId). Gagal tulis audit tidak membatalkan room.
-        memoryStore?.appendAudit(
-            brief.id,
-            RoomMemory.AuditEntry(
-                id = RoomMemory.newAuditId(),
-                roomId = brief.id,
-                memoryId = null,
-                timestamp = now,
-                action = RoomMemory.AuditAction.LEADER_CHANGED,
-                actor = RelayRoom.SENDER_ADMIN,
-                detail = "Leader awal: $leader (dipilih eksplisit saat buat room).",
-            ),
-        )
         return brief
+    }
+
+    /**
+     * Tambah satu anggota ke room yang sudah ada (v1.0.13): akun
+     * terdaftar yang sedang login dan BELUM jadi anggota. Peran =
+     * domain dari nama terdeteksi. Anggota baru langsung mendapat
+     * penanda lokal `"local:<roomId>"`, dan bergabungnya dicatat
+     * sebagai entri sistem di transkrip ("[Sistem] <nama> bergabung
+     * ke room.").
+     *
+     * Return room terbaru, atau null bila room tidak ada.
+     * Gagal = [IllegalArgumentException]: slot tidak dikenal / akun
+     * belum login / slot sudah jadi anggota.
+     */
+    fun addMember(
+        roomId: String,
+        slotId: String,
+        now: Long = System.currentTimeMillis(),
+    ): RelayRoom.Room? {
+        val room = store.getRoom(roomId) ?: return null
+        require(isKnownSlot(slotId)) {
+            "Slot akun tidak dikenal: $slotId."
+        }
+        require(eligibleSlotIds().contains(slotId)) {
+            "Akun $slotId belum terdaftar atau belum login."
+        }
+        require(room.members.none { it.slotId == slotId }) {
+            "Akun $slotId sudah jadi anggota room ini."
+        }
+        val role = RelayRoom.Domain.domainFor(detectedNameFor(slotId))
+        val updated = room.copy(
+            members = room.members + RelayRoom.Member(slotId, role),
+            threadsBySlot = room.threadsBySlot + (slotId to RelayRoom.localMarker(roomId)),
+            updatedAt = now,
+        )
+        check(store.saveRoom(updated)) { "Gagal menyimpan anggota baru." }
+        val displayName = displayNameFor(slotId)
+        return appendMessage(
+            roomId, RelayRoom.SENDER_ADMIN,
+            "[Sistem] $displayName bergabung ke room.",
+            now = now,
+        ) ?: updated
+    }
+
+    /**
+     * Akun yang BISA ditambahkan ke [room] (v1.0.13): terdaftar +
+     * login, tapi belum jadi anggota. Dipakai dialog detail room
+     * ("tambah anggota") — satu baris per akun dengan nama terdeteksi
+     * live + peringatan bila belum terdeteksi.
+     */
+    fun addablePreviews(room: RelayRoom.Room): List<MemberPreview> {
+        val memberSlots = room.members.map { it.slotId }.toSet()
+        return eligibleSlotIds().sorted()
+            .filter { it !in memberSlots }
+            .map { slotId ->
+                val detected = detectedNameFor(slotId)
+                MemberPreview(
+                    slotId = slotId,
+                    role = RelayRoom.Domain.domainFor(detected),
+                    detectedName = detected,
+                    displayName = RelayRoom.Display.displayName(detected),
+                    warning = if (detected.isBlank()) {
+                        "Nama akun di slot $slotId belum terdeteksi — " +
+                            "pastikan akun yang login di slot ini benar sebelum lanjut."
+                    } else {
+                        null
+                    },
+                )
+            }
     }
 
     /** Validasi bersama [previewMembers] + [createRoom]. */
     private fun validateMembers(members: List<MemberInput>): List<MemberInput> {
         require(members.size >= MIN_MEMBERS) {
-            "Room relay butuh minimal $MIN_MEMBERS anggota."
+            "Room relay butuh minimal $MIN_MEMBERS anggota — " +
+                "saat ini hanya ${members.size} akun yang sedang login."
         }
         val slotIds = members.map { it.slotId }
         require(slotIds.size == slotIds.toSet().size) {
@@ -402,346 +438,18 @@ class RelayRoomManager(
         store.setRoundStatus(roomId, status)
 
     // ------------------------------------------------------------------
-    // Leader room (R1b)
-    // ------------------------------------------------------------------
-
-    /**
-     * SlotId leader yang berlaku untuk room ini. Room baru SELALU
-     * punya leaderId eksplisit (R1c — [createRoom] menolak tanpa
-     * leader); fallback ke anggota pertama di
-     * [RelayRoom.Room.effectiveLeaderId] HANYA untuk room lama
-     * sebelum R1b (tanpa leaderId) — itu jalur MIGRASI, bukan default
-     * produk, dan UI tidak pernah menampilkannya sebagai pilihan
-     * default.
-     */
-    fun leaderSlotId(room: RelayRoom.Room): String = room.effectiveLeaderId()
-
-    /** True bila slot ini leader room yang berlaku. */
-    fun isLeader(room: RelayRoom.Room, slotId: String): Boolean = room.isLeader(slotId)
-
-    /**
-     * Ganti leader room. [newLeaderSlotId] HARUS anggota room
-     * (gagal = [IllegalArgumentException]); room tidak ada = null.
-     * Memori TIDAK ikut pindah/dihapus — memori di-key by roomId
-     * ([RoomMemoryStore]), jadi ganti leader kapan saja aman.
-     * Pergantian dicatat di audit log memori ([AuditAction.LEADER_CHANGED]).
-     * Leader yang sama = no-op (return room apa adanya).
-     */
-    fun setLeader(
-        roomId: String,
-        newLeaderSlotId: String,
-        actor: String = RelayRoom.SENDER_ADMIN,
-        now: Long = System.currentTimeMillis(),
-    ): RelayRoom.Room? {
-        val room = store.getRoom(roomId) ?: return null
-        require(room.members.any { it.slotId == newLeaderSlotId }) {
-            "Leader $newLeaderSlotId bukan anggota room."
-        }
-        val oldLeader = room.effectiveLeaderId()
-        if (oldLeader == newLeaderSlotId && room.leaderId == newLeaderSlotId) return room
-        val updated = room.copy(leaderId = newLeaderSlotId, updatedAt = now)
-        check(store.saveRoom(updated)) { "Gagal menyimpan pergantian leader." }
-        memoryStore?.appendAudit(
-            roomId,
-            RoomMemory.AuditEntry(
-                id = RoomMemory.newAuditId(),
-                roomId = roomId,
-                memoryId = null,
-                timestamp = now,
-                action = RoomMemory.AuditAction.LEADER_CHANGED,
-                actor = actor,
-                detail = "Leader diganti dari $oldLeader ke $newLeaderSlotId. " +
-                    "Memori room dipertahankan.",
-            ),
-        )
-        return updated
-    }
-
-    // ------------------------------------------------------------------
-    // Memori room (R1b) — fakta, keputusan, retract, pin, audit
-    // ------------------------------------------------------------------
-
-    /** Store memori wajib ada untuk operasi memori (lihat konstruktor). */
-    private fun requireMemoryStore(): RoomMemoryStore =
-        memoryStore ?: throw IllegalStateException(
-            "RoomMemoryStore belum dipasang pada RelayRoomManager ini " +
-                "(produksi memakai forContext).",
-        )
-
-    /** Fakta memori aktif satu room (tanpa yang di-retract, kecuali [includeRetracted]). */
-    fun listMemories(
-        roomId: String,
-        includeRetracted: Boolean = false,
-    ): List<RoomMemory.Fact> =
-        requireMemoryStore().listMemories(roomId, includeRetracted)
-
-    /** Satu fakta memori by id, atau null bila tidak ada. */
-    fun getMemory(roomId: String, memoryId: String): RoomMemory.Fact? =
-        requireMemoryStore().getMemory(roomId, memoryId)
-
-    /** Audit log memori satu room, urut waktu menaik (tertua dulu). */
-    fun listMemoryAudit(roomId: String): List<RoomMemory.AuditEntry> =
-        requireMemoryStore().listAudit(roomId)
-
-    /**
-     * Catat satu fakta ke memori room. [source] = asal pencatatan
-     * ("usulan leader" / "pesan ditandai keputusan" / "KEPUTUSAN:
-     * dari balasan leader"); [createdBy] = slotId leader yang
-     * mencatat, atau "admin" bila user yang mencatat langsung.
-     * [tags] = tag scoping ("keputusan", "peran:<peran>",
-     * "topik:<topik>"); tanpa tag = fakta umum.
-     * [reviewAfterDays] = jarak tanggal tinjau dari sekarang
-     * (bawaan 30 hari, ala Ingatan).
-     *
-     * Return fakta baru, atau null bila room tidak ada.
-     * Gagal = [IllegalArgumentException]: teks kosong, alasan
-     * tombstone — teks yang sama persis (normalisasi) + kategori yang
-     * sama pernah dicatat lalu DI-RETRACT di room ini: penulisan
-     * ditolak dan pesannya menyebut kapan + kenapa ditarik
-     * (ala Ingatan RETRACTION.md; pencocokan sengaja EKSAK supaya
-     * koreksi nilai tetap bisa dicatat).
-     */
-    fun recordMemory(
-        roomId: String,
-        text: String,
-        category: RoomMemory.MemoryCategory = RoomMemory.MemoryCategory.FACT,
-        source: String = "",
-        createdBy: String = "",
-        tags: List<String> = emptyList(),
-        reviewAfterDays: Long = RoomMemory.DEFAULT_REVIEW_AFTER_DAYS,
-        now: Long = System.currentTimeMillis(),
-    ): RoomMemory.Fact? {
-        val cleanText = text.trim()
-        require(cleanText.isNotBlank()) { "Teks memori tidak boleh kosong." }
-        store.getRoom(roomId) ?: return null
-        val storeMem = requireMemoryStore()
-        val tombstone = storeMem.findRetracted(
-            roomId,
-            RoomMemory.normalizeText(cleanText),
-            category,
-        )
-        if (tombstone != null) {
-            val date = formatDate(tombstone.retractedAt ?: tombstone.createdAt)
-            throw IllegalArgumentException(
-                "Tidak dicatat: pernyataan ini pernah dicatat lalu ditarik " +
-                    "pada $date: \"${tombstone.retractReason ?: "-"}\". " +
-                    "Bila ternyata benar, catat dengan rumusan berbeda.",
-            )
-        }
-        val fact = RoomMemory.Fact(
-            id = RoomMemory.newFactId(),
-            text = cleanText,
-            category = category,
-            createdAt = now,
-            reviewDate = RoomMemory.defaultReviewDate(now, reviewAfterDays),
-            source = source,
-            createdBy = createdBy,
-            tags = tags.map { it.trim() }.filter { it.isNotBlank() },
-        )
-        val saved = storeMem.saveMemory(
-            roomId,
-            fact,
-            RoomMemory.AuditEntry(
-                id = RoomMemory.newAuditId(),
-                roomId = roomId,
-                memoryId = fact.id,
-                timestamp = now,
-                action = RoomMemory.AuditAction.CREATED,
-                actor = createdBy.ifBlank { RelayRoom.SENDER_ADMIN },
-                detail = "Fakta ${category.name} dicatat" +
-                    (if (source.isNotBlank()) " (sumber: $source)" else "") + ".",
-            ),
-        )
-        check(saved) { "Gagal menyimpan memori room." }
-        return fact
-    }
-
-    /**
-     * Catat satu KEPUTUSAN ke memori room — jalan pintas
-     * [recordMemory] dengan kategori FACT + tag "keputusan"
-     * (keputusan terlihat SEMUA anggota di brief mereka).
-     * [source] bawaan "pesan ditandai keputusan": dipanggil saat user
-     * / leader menandai sebuah pesan sebagai keputusan, atau dari
-     * hook engine saat balasan leader mengandung "KEPUTUSAN: ...".
-     */
-    fun recordDecision(
-        roomId: String,
-        text: String,
-        source: String = "pesan ditandai keputusan",
-        createdBy: String = "",
-        now: Long = System.currentTimeMillis(),
-    ): RoomMemory.Fact? = recordMemory(
-        roomId = roomId,
-        text = text,
-        category = RoomMemory.MemoryCategory.FACT,
-        source = source,
-        createdBy = createdBy,
-        tags = listOf(RoomMemory.DECISION_TAG),
-        now = now,
-    )
-
-    /**
-     * Tarik (retract) satu fakta: fakta ditutup + disimpan sebagai
-     * TOMBSTONE (`retractedAt` + [reason]) — tetap tersimpan, tidak
-     * ikut recall. [reason] wajib tidak kosong. Fakta yang sudah
-     * di-retract tidak bisa ditarik lagi ([IllegalArgumentException]);
-     * room / fakta tidak ada = null. Alasan tercatat di audit log.
-     */
-    fun retractMemory(
-        roomId: String,
-        memoryId: String,
-        reason: String,
-        actor: String = RelayRoom.SENDER_ADMIN,
-        now: Long = System.currentTimeMillis(),
-    ): RoomMemory.Fact? {
-        val cleanReason = reason.trim()
-        require(cleanReason.isNotBlank()) { "Alasan retract tidak boleh kosong." }
-        val storeMem = requireMemoryStore()
-        val fact = storeMem.getMemory(roomId, memoryId) ?: return null
-        require(!fact.isRetracted) { "Fakta sudah di-retract sebelumnya." }
-        val retracted = fact.copy(retractedAt = now, retractReason = cleanReason)
-        val saved = storeMem.saveMemory(
-            roomId,
-            retracted,
-            RoomMemory.AuditEntry(
-                id = RoomMemory.newAuditId(),
-                roomId = roomId,
-                memoryId = memoryId,
-                timestamp = now,
-                action = RoomMemory.AuditAction.RETRACTED,
-                actor = actor,
-                detail = "Fakta ditarik (tidak pernah benar): $cleanReason",
-            ),
-        )
-        check(saved) { "Gagal menyimpan retract memori." }
-        return retracted
-    }
-
-    /**
-     * Sematkan / lepas sematan satu fakta (pin tampil paling dulu di
-     * recall dan terlihat semua anggota). Room / fakta tidak ada =
-     * null; nilai sama = no-op (return fakta apa adanya, tanpa audit).
-     */
-    fun setMemoryPinned(
-        roomId: String,
-        memoryId: String,
-        pinned: Boolean,
-        actor: String = RelayRoom.SENDER_ADMIN,
-        now: Long = System.currentTimeMillis(),
-    ): RoomMemory.Fact? {
-        val storeMem = requireMemoryStore()
-        val fact = storeMem.getMemory(roomId, memoryId) ?: return null
-        if (fact.pinned == pinned) return fact
-        val updated = fact.copy(pinned = pinned)
-        val saved = storeMem.saveMemory(
-            roomId,
-            updated,
-            RoomMemory.AuditEntry(
-                id = RoomMemory.newAuditId(),
-                roomId = roomId,
-                memoryId = memoryId,
-                timestamp = now,
-                action = if (pinned) {
-                    RoomMemory.AuditAction.PINNED
-                } else {
-                    RoomMemory.AuditAction.UNPINNED
-                },
-                actor = actor,
-                detail = if (pinned) "Fakta disematkan (pin)." else "Pin fakta dilepas.",
-            ),
-        )
-        check(saved) { "Gagal menyimpan pin memori." }
-        return updated
-    }
-
-    // ------------------------------------------------------------------
-    // Recall: brief leader (lengkap) vs anggota (terbatas peran)
-    // ------------------------------------------------------------------
-
-    /** Format tanggal tinjau (yyyy-MM-dd) untuk tampil di recall. */
-    private fun formatDate(epochMs: Long): String =
-        SimpleDateFormat("yyyy-MM-dd", Locale.US).format(Date(epochMs))
-
-    /**
-     * Satu baris fakta di recall: pin dulu, kategori, tanggal tinjau,
-     * tanda "PERLU DITINJAU" bila lewat tanggal tinjau, sumber.
-     */
-    private fun formatMemoryLine(fact: RoomMemory.Fact, now: Long): String {
-        val pin = if (fact.pinned) "[PIN] " else ""
-        val overdue = if (fact.isOverdue(now)) {
-            " [PERLU DITINJAU — lewat tanggal tinjau ${formatDate(fact.reviewDate)}]"
-        } else {
-            ""
-        }
-        val source = if (fact.source.isNotBlank()) " (sumber: ${fact.source})" else ""
-        return "- $pin${fact.text} [${fact.category.name.lowercase()}]$overdue$source"
-    }
-
-    /**
-     * Urutan recall: pin dulu (terbaru dulu), lalu keputusan terbaru,
-     * lalu fakta lain terbaru. Dipakai kedua brief supaya fakta
-     * terpenting selalu di atas.
-     */
-    private fun orderForRecall(
-        facts: List<RoomMemory.Fact>,
-    ): List<RoomMemory.Fact> = facts.sortedWith(
-        compareByDescending<RoomMemory.Fact> { it.pinned }
-            .thenByDescending { it.isDecision }
-            .thenByDescending { it.createdAt },
-    )
-
-    /**
-     * Recall LENGKAP untuk brief leader: SEMUA fakta aktif room
-     * (pin dulu, lalu keputusan terbaru, lalu sisanya terbaru).
-     * Fakta yang di-retract TIDAK ikut. Fakta lewat tanggal tinjau
-     * ditandai "[PERLU DITINJAU ...]" (ala Ingatan "check first") —
-     * tetap tampil, tidak auto-hilang.
-     */
-    fun buildLeaderRecall(
-        room: RelayRoom.Room,
-        now: Long = System.currentTimeMillis(),
-    ): String {
-        val storeMem = memoryStore ?: return ""
-        val facts = orderForRecall(storeMem.listMemories(room.id))
-        if (facts.isEmpty()) return ""
-        return facts.joinToString("\n") { formatMemoryLine(it, now) }
-    }
-
-    /**
-     * Recall TERBATAS peran untuk brief anggota [slotId]: hanya fakta
-     * yang terlihat oleh anggota itu menurut aturan scoping
-     * [RoomMemory.isVisibleToMember] (pin + keputusan + umum +
-     * peran yang cocok; peran anggota lain disembunyikan).
-     * Urutan sama seperti [buildLeaderRecall].
-     */
-    fun buildMemberRecall(
-        room: RelayRoom.Room,
-        slotId: String,
-        now: Long = System.currentTimeMillis(),
-    ): String {
-        val storeMem = memoryStore ?: return ""
-        val member = room.members.firstOrNull { it.slotId == slotId }
-            ?: throw IllegalArgumentException("Slot $slotId bukan anggota room.")
-        val facts = orderForRecall(
-            storeMem.listMemories(room.id).filter { fact ->
-                RoomMemory.isVisibleToMember(fact, member.role)
-            },
-        )
-        if (facts.isEmpty()) return ""
-        return facts.joinToString("\n") { formatMemoryLine(it, now) }
-    }
-
-    // ------------------------------------------------------------------
-    // Brief, ringkasan rollover, konteks prompt (R2)
+    // Brief, ringkasan rollover, konteks prompt (R2 + v1.0.13 paralel)
     // ------------------------------------------------------------------
 
     /**
      * Brief room — pesan PERTAMA yang dikirim ke tiap akun saat room
-     * dimulai (R2). Berisi topik (nama room), peran akun itu, dan
-     * daftar semua anggota + perannya (nama tampil LIVE dari
+     * dimulai (R2). Berisi topik (nama room), peran/domain akun itu,
+     * dan daftar semua anggota + perannya (nama tampil LIVE dari
      * [detectedNameBySlot]), plus aturan dasar: 1 room = transkrip
      * lokal + konteks-di-prompt yang sama di tiap akun (tidak ada
-     * chatId native).
+     * chatId native), dan pesan admin dikirim ke semua anggota
+     * sekaligus — tiap anggota menjawab dari domainnya, tanpa
+     * menunggu anggota lain (paralel, v1.0.13).
      */
     fun buildBriefText(
         room: RelayRoom.Room,
@@ -749,7 +457,9 @@ class RelayRoomManager(
     ): String {
         val names = RelayRoom.Display.memberNames(room, detectedNameBySlot)
         val memberLines = room.members.joinToString("\n") { m ->
-            val role = m.role.ifBlank { "anggota" }
+            val role = RelayRoom.Domain.effectiveRole(
+                m.role, detectedNameBySlot[m.slotId],
+            )
             "- ${names.getValue(m.slotId)} (${m.slotId}): $role"
         }
         return buildString {
@@ -758,29 +468,33 @@ class RelayRoomManager(
             append(memberLines)
             append("\n\nAturan: room ini hidup dari percakapan ini — ")
             append("semua giliran lanjut di sini, dengan ringkasan konteks bila terlalu panjang. ")
+            append("Pesan admin dikirim ke semua anggota sekaligus; tiap anggota menjawab ")
+            append("dari domainnya masing-masing, tanpa menunggu jawaban anggota lain. ")
             append("Peranmu mengikuti daftar di atas.")
         }
     }
 
     /**
-     * Ringkasan konteks untuk ROLLOVER (R2 + R1b): dipakai men-seed
-     * chat baru bila percakapan terlalu panjang — JANGAN pernah reset
-     * kosong. Kini = FAKTA MEMORI AKTIF (pin dulu, lalu keputusan
-     * terbaru — recall lengkap leader, karena rollover adalah seed
-     * kelanjutan room) + topik, anggota + peran (nama live), status
-     * ronde, dan posisi terakhir (entri transkrip terakhir, maks
-     * [maxEntries], teks dipotong 300 karakter per entri supaya
-     * ringkas). Fakta yang di-retract tidak ikut.
+     * Ringkasan konteks untuk ROLLOVER (R2): dipakai men-seed chat
+     * baru bila percakapan terlalu panjang — JANGAN pernah reset
+     * kosong. Kini = topik, anggota + peran/domain (nama live),
+     * status ronde, dan posisi terakhir (entri transkrip terakhir,
+     * maks [maxEntries], teks dipotong 300 karakter per entri supaya
+     * ringkas).
+     *
+     * v1.0.13: bagian memori room + baris leader DIHAPUS — tidak ada
+     * lagi recall memori / leader di ringkasan.
      */
     fun buildRolloverSummary(
         room: RelayRoom.Room,
         detectedNameBySlot: Map<String, String> = emptyMap(),
         maxEntries: Int = 20,
-        now: Long = System.currentTimeMillis(),
     ): String {
         val names = RelayRoom.Display.memberNames(room, detectedNameBySlot)
         val memberLines = room.members.joinToString(", ") { m ->
-            val role = m.role.ifBlank { "anggota" }
+            val role = RelayRoom.Domain.effectiveRole(
+                m.role, detectedNameBySlot[m.slotId],
+            )
             "${names.getValue(m.slotId)} ($role)"
         }
         val tail = room.transcript.takeLast(maxEntries.coerceAtLeast(1))
@@ -789,18 +503,10 @@ class RelayRoomManager(
             val roundTag = e.round?.let { " [ronde $it]" } ?: ""
             "- $who$roundTag: ${e.text.take(300)}"
         }
-        val memoryRecall = buildLeaderRecall(room, now = now)
-        val leaderName = names[room.effectiveLeaderId()] ?: room.effectiveLeaderId()
         return buildString {
             append("Ringkasan room \"${room.name}\" (lanjutan, bukan awal baru).\n")
             append("Anggota: $memberLines.\n")
-            append("Leader: $leaderName.\n")
             append("Status ronde: ${room.roundStatus}.\n")
-            if (memoryRecall.isNotBlank()) {
-                append("Memori room (fakta aktif — pin dulu, lalu keputusan terbaru):\n")
-                append(memoryRecall)
-                append("\n")
-            }
             if (lines.isNotBlank()) {
                 append("Percakapan terakhir:\n")
                 append(lines)
@@ -813,32 +519,34 @@ class RelayRoomManager(
     /**
      * Konteks prompt per akun untuk R2 (koreksi R2): karena tidak ada
      * chatId native, tiap giliran relay HARUS menyisipkan konteks ini
-     * ke prompt yang dikirim ke akun [slotId] — brief/peran akun itu,
-     * daftar anggota + peran (nama live), dan riwayat pesan lokal
+     * ke prompt yang dikirim ke akun [slotId] — brief/domain akun itu,
+     * daftar anggota + domain (nama live), dan riwayat pesan lokal
      * terakhir (maks [maxHistoryEntries] entri). Inilah "chat room"
      * yang dilihat agen itu; tanpa ini tiap giliran akan kehilangan
      * konteks room.
      *
-     * R1b — RECALL MEMORI (integrasi): slot LEADER mendapat recall
-     * LENGKAP ([buildLeaderRecall] — semua fakta aktif), anggota lain
-     * mendapat recall TERBATAS peran ([buildMemberRecall] — pin +
-     * keputusan + umum + peran yang cocok). Bila belum ada memori,
-     * bagian ini dilewati (kompatibel dengan room lama / manager
-     * tanpa memoryStore).
+     * v1.0.13 — PARALEL + TANPA MEMORI: tidak ada lagi recall memori
+     * (lengkap untuk leader / terbatas untuk anggota) dan tidak ada
+     * instruksi "KEPUTUSAN:". Sebagai gantinya prompt menegaskan
+     * domain agen itu dan bahwa ia menjawab barengan dengan anggota
+     * lain — jangan menunggu mereka, jawab dari domainmu.
      */
     fun memberPromptContext(
         room: RelayRoom.Room,
         slotId: String,
         detectedNameBySlot: Map<String, String> = emptyMap(),
         maxHistoryEntries: Int = 30,
-        now: Long = System.currentTimeMillis(),
     ): String {
         val member = room.members.firstOrNull { it.slotId == slotId }
             ?: throw IllegalArgumentException("Slot $slotId bukan anggota room.")
         val names = RelayRoom.Display.memberNames(room, detectedNameBySlot)
-        val myRole = member.role.ifBlank { "anggota" }
+        val myRole = RelayRoom.Domain.effectiveRole(
+            member.role, detectedNameBySlot[slotId],
+        )
         val others = room.members.filter { it.slotId != slotId }.joinToString(", ") { m ->
-            val role = m.role.ifBlank { "anggota" }
+            val role = RelayRoom.Domain.effectiveRole(
+                m.role, detectedNameBySlot[m.slotId],
+            )
             "${names.getValue(m.slotId)} ($role)"
         }
         val tail = room.transcript.takeLast(maxHistoryEntries.coerceAtLeast(1))
@@ -846,28 +554,12 @@ class RelayRoomManager(
             val who = if (e.isAdmin) "Admin" else names[e.sender] ?: e.sender
             "- $who: ${e.text.take(300)}"
         }
-        val isLeader = room.isLeader(slotId)
-        val recall = if (isLeader) {
-            buildLeaderRecall(room, now = now)
-        } else {
-            buildMemberRecall(room, slotId, now = now)
-        }
         return buildString {
             append("Kamu berada di room relay \"${room.name}\".\n")
-            append("Peranmu: $myRole.\n")
-            if (isLeader) {
-                append("Kamu adalah LEADER room ini: kamu yang merangkum dan memutuskan mana yang jadi fakta/keputusan room. Bila kamu memutuskan sesuatu, tulis baris \"KEPUTUSAN: <keputusan>\" supaya dicatat ke memori room.\n")
-            }
+            append("Domainmu: $myRole. Kerjakan dari domainmu — ")
+            append("jawabanmu dibaca bersama jawaban anggota lain yang bekerja ")
+            append("paralel di domainnya masing-masing; jangan menunggu mereka.\n")
             append("Anggota lain: $others.\n")
-            if (recall.isNotBlank()) {
-                if (isLeader) {
-                    append("Memori room (brief lengkap — semua fakta aktif):\n")
-                } else {
-                    append("Memori room (brief sesuai peranmu):\n")
-                }
-                append(recall)
-                append("\n")
-            }
             if (history.isNotBlank()) {
                 append("Riwayat room sejauh ini:\n")
                 append(history)

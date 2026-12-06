@@ -18,14 +18,12 @@ import androidx.compose.material.icons.filled.Warning
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
-import androidx.compose.material3.Checkbox
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
-import androidx.compose.material3.RadioButton
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBar
@@ -53,17 +51,23 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
 /**
- * Layar buat room relay (R3 — v1.0.9).
+ * Layar buat room relay (R3 — v1.0.9; revisi v1.0.13, 6 Des 2026).
  *
  * DUA LANGKAH, tidak bisa dilompati (temuan R4b):
- * 1. FORM: nama room (wajib) + pilih minimal 2 anggota dari akun
- *    yang sedang LOGIN + peran tiap anggota (teks bebas, boleh kosong).
- * 2. VERIFIKASI IDENTITAS: [RelayRoomManager.previewMembers]
+ * 1. FORM: nama room (wajib) + daftar anggota OTOMATIS — semua akun
+ *    yang sedang LOGIN langsung jadi anggota (tanpa checklist, tanpa
+ *    pilih leader). Peran tiap anggota = domainnya
+ *    ([RelayRoom.Domain] dari nama terdeteksi).
+ * 2. VERIFIKASI IDENTITAS: [RelayRoomManager.previewAutoMembers]
  *    menampilkan nama terdeteksi LIVE per slot (+ peringatan bila
  *    belum terdeteksi). User HARUS mengonfirmasi pemetaan slot ->
  *    akun sudah benar — baru [RelayRoomManager.createRoom] dipanggil
  *    dengan `identityConfirmed = true`. Tanpa konfirmasi, room
  *    ditolak manager (IllegalStateException).
+ *
+ * v1.0.13 menghapus checklist anggota + pemilih leader dari form ini
+ * — sekaligus menghilangkan kelas bug crash v1.0.10/11 (key LazyColumn
+ * ganda antara dua seksi akun). Form kini hanya punya SATU seksi akun.
  *
  * Nama tampil di sini selalu nama terdeteksi live — JANGAN pakai nama
  * manual / nama default slot (slot bisa bergeser, R4b).
@@ -83,14 +87,6 @@ fun CreateRoomScreen(
     var roomName by remember { mutableStateOf("") }
     var eligible by remember { mutableStateOf<List<EligibleAccount>>(emptyList()) }
     var loading by remember { mutableStateOf(true) }
-    var selected by remember { mutableStateOf(setOf<String>()) }
-    var roles by remember { mutableStateOf(mapOf<String, String>()) }
-    // Leader room (keputusan user 6 Des 00:25 WIB + generisitas
-    // 6 Des 00:42 WIB): dipilih EKSPLISIT di antara anggota yang
-    // dicentang — TIDAK ADA default / pre-select. Dikirim ke
-    // createRoom(leaderSlotId = …) — API memori R1b (leader tersimpan
-    // di model Room, source of truth = store aplikasi).
-    var leader by remember { mutableStateOf<String?>(null) }
     var preview by remember {
         mutableStateOf<List<RelayRoomManager.MemberPreview>>(emptyList())
     }
@@ -133,27 +129,6 @@ fun CreateRoomScreen(
         loading = false
     }
 
-    fun inputs(): List<RelayRoomManager.MemberInput> =
-        selected.sorted().map { slotId ->
-            RelayRoomManager.MemberInput(slotId, roles[slotId].orEmpty())
-        }
-
-    /**
-     * Leader = pilihan EKSPLISIT user (keputusan generisitas 6 Des
-     * 00:42 WIB): TIDAK ADA leader default / pre-select. `null` =
-     * user belum memilih — tombol lanjut/buat tetap nonaktif sampai
-     * user mengetuk memilih satu anggota sebagai leader. Leader
-     * dipilih dari akun-akun yang login di aplikasi itu; tidak ada
-     * akun default (nama akun apa pun bisa jadi leader).
-     */
-    fun chosenLeader(): String? =
-        leader?.takeIf { RoomDisplay.leaderIsValid(it, selected) }
-
-    /** Nama tampil live satu slot (untuk pemilih leader + preview). */
-    fun displayNameOf(slotId: String): String =
-        eligible.firstOrNull { it.slotId == slotId }?.displayName
-            ?: manager.displayNameFor(slotId)
-
     Scaffold(
         modifier = modifier,
         topBar = {
@@ -190,32 +165,18 @@ fun CreateRoomScreen(
                 roomName = roomName,
                 onRoomNameChange = { roomName = it },
                 eligible = eligible,
-                selected = selected,
-                onToggleMember = { slotId ->
-                    val next = if (slotId in selected) selected - slotId else selected + slotId
-                    selected = next
-                    // Leader yang tidak lagi dicentang = tidak ada
-                    // leader (TIDAK diganti otomatis ke anggota lain —
-                    // pilihan leader eksplisit, tanpa default).
-                    if (leader != null && leader !in next) leader = null
-                },
-                roles = roles,
-                onRoleChange = { slotId, role -> roles = roles + (slotId to role) },
-                leaderSlotId = chosenLeader(),
-                onLeaderChange = { leader = it },
                 slotLabels = slotLabels,
                 error = error,
                 onNext = {
                     error = null
                     when {
                         roomName.isBlank() -> error = "Nama room tidak boleh kosong."
-                        selected.size < RelayRoomManager.MIN_MEMBERS ->
-                            error = "Pilih minimal ${RelayRoomManager.MIN_MEMBERS} anggota."
-                        chosenLeader() == null ->
-                            error = "Pilih leader room dulu — ketuk satu anggota di bawah."
+                        eligible.size < RelayRoomManager.MIN_MEMBERS ->
+                            error = "Butuh minimal ${RelayRoomManager.MIN_MEMBERS} akun yang " +
+                                "sedang login — saat ini ${eligible.size} akun."
                         else -> scope.launch {
                             val result = runCatching {
-                                withContext(Dispatchers.IO) { manager.previewMembers(inputs()) }
+                                withContext(Dispatchers.IO) { manager.previewAutoMembers() }
                             }
                             result.onSuccess {
                                 preview = it
@@ -231,31 +192,17 @@ fun CreateRoomScreen(
 
             else -> CreateRoomPreview(
                 roomName = roomName,
-                leaderName = chosenLeader()?.let { displayNameOf(it) },
-                leaderChosen = chosenLeader() != null,
                 slotLabels = slotLabels,
                 preview = preview,
                 error = error,
                 creating = creating,
                 onConfirm = {
-                    // Guard ganda: tombol buat sudah nonaktif tanpa
-                    // leader, tapi jangan pernah memanggil createRoom
-                    // tanpa leaderSlotId eksplisit (API generisitas
-                    // akan MEWAJIBKANNYA — tanpa leader ditolak).
-                    val chosen = chosenLeader()
-                    if (chosen == null) {
-                        error = "Pilih leader room dulu."
-                        return@CreateRoomPreview
-                    }
                     error = null
                     creating = true
                     scope.launch {
                         val result = runCatching {
                             withContext(Dispatchers.IO) {
-                                manager.createRoom(
-                                    roomName, inputs(), identityConfirmed = true,
-                                    leaderSlotId = chosen,
-                                )
+                                manager.createRoom(roomName, identityConfirmed = true)
                             }
                         }
                         creating = false
@@ -273,7 +220,7 @@ fun CreateRoomScreen(
 
 private enum class CreateStep { FORM, PREVIEW }
 
-/** Satu akun yang bisa dipilih jadi anggota (sedang login). */
+/** Satu akun yang sedang login (otomatis jadi anggota room baru). */
 data class EligibleAccount(
     val slotId: String,
     /** Nama terdeteksi live dari sesi ("Mendeteksi…" bila belum terdeteksi). */
@@ -285,12 +232,6 @@ private fun CreateRoomForm(
     roomName: String,
     onRoomNameChange: (String) -> Unit,
     eligible: List<EligibleAccount>,
-    selected: Set<String>,
-    onToggleMember: (String) -> Unit,
-    roles: Map<String, String>,
-    onRoleChange: (String, String) -> Unit,
-    leaderSlotId: String?,
-    onLeaderChange: (String) -> Unit,
     slotLabels: Map<String, String>,
     error: String?,
     onNext: () -> Unit,
@@ -314,9 +255,21 @@ private fun CreateRoomForm(
         }
         item {
             Text(
-                text = "Anggota (minimal ${RelayRoomManager.MIN_MEMBERS}, hanya akun yang login)",
+                text = "Anggota otomatis (semua akun yang login)",
                 style = MaterialTheme.typography.titleSmall,
                 fontWeight = FontWeight.Bold,
+            )
+        }
+        item {
+            Text(
+                text = "Semua akun yang sedang login otomatis jadi anggota — " +
+                    "tanpa pilih-pilih. Tiap anggota mengerjakan domainnya " +
+                    "sendiri (Dhy: YouTube + FP PodClips, Myong: Shopee " +
+                    "affiliate + Neo Fix, Elio: AI UGC + Shutterstock). " +
+                    "Akun baru bisa ditambahkan ke room belakangan dari " +
+                    "detail room.",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
         }
         if (eligible.isEmpty()) {
@@ -329,53 +282,27 @@ private fun CreateRoomForm(
                 )
             }
         }
-        // Key per seksi (regresi crash v1.0.10): LazyColumn ini juga
-        // memuat pemilih leader di bawah dengan akun yang sama — key
-        // mentah slotId akan ganda. Lihat RelayRoom.memberItemKey.
+        // SATU seksi akun saja (v1.0.13 — pemilih leader dihapus):
+        // tidak ada lagi dua items() berisi akun yang sama, jadi kelas
+        // bug key ganda crash v1.0.10 tidak bisa terjadi di form ini.
+        // Key tetap ber-namespace (lihat RelayRoom.memberItemKey).
         items(eligible, key = { RelayRoom.memberItemKey(it.slotId) }) { account ->
-            val checked = account.slotId in selected
             Card(
-                // BUG LIVE v1.0.9 (6 Des 2026 05:40 WIB): ketuk nama /
-                // baris akun TIDAK memilih apa-apa — satu-satunya toggle
-                // adalah Checkbox. Seluruh baris kini memilih (ketuk
-                // nama/baris = toggle, sama seperti checkbox). Ketuk
-                // LANGSUNG pada Checkbox hanya memicu Checkbox-nya
-                // (inner clickable menang di Compose) — tidak ada
-                // double-toggle. Ketuk pada kolom peran (TextField)
-                // fokus mengetik, tidak ikut toggle. Baris ini TIDAK
-                // PERNAH membuka ChatActivity/WebView.
-                onClick = { onToggleMember(account.slotId) },
                 colors = CardDefaults.cardColors(
                     containerColor = MaterialTheme.colorScheme.surface,
                 ),
             ) {
                 Column(modifier = Modifier.padding(12.dp)) {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Checkbox(checked = checked, onCheckedChange = { onToggleMember(account.slotId) })
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text(
-                                text = account.displayName,
-                                style = MaterialTheme.typography.titleMedium,
-                                fontWeight = FontWeight.Bold,
-                            )
-                            Text(
-                                text = RoomDisplay.slotLabel(account.slotId, slotLabels),
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            )
-                        }
-                    }
-                    if (checked) {
-                        Spacer(modifier = Modifier.height(4.dp))
-                        OutlinedTextField(
-                            value = roles[account.slotId].orEmpty(),
-                            onValueChange = { onRoleChange(account.slotId, it) },
-                            label = { Text("Peran di room ini (boleh kosong)") },
-                            placeholder = { Text("mis. penulis naskah") },
-                            singleLine = true,
-                            modifier = Modifier.fillMaxWidth(),
-                        )
-                    }
+                    Text(
+                        text = account.displayName,
+                        style = MaterialTheme.typography.titleMedium,
+                        fontWeight = FontWeight.Bold,
+                    )
+                    Text(
+                        text = RoomDisplay.slotLabel(account.slotId, slotLabels),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
                 }
             }
         }
@@ -388,72 +315,10 @@ private fun CreateRoomForm(
                 )
             }
         }
-        if (selected.isNotEmpty()) {
-            item {
-                Text(
-                    text = "Leader room (wajib dipilih)",
-                    style = MaterialTheme.typography.titleSmall,
-                    fontWeight = FontWeight.Bold,
-                )
-            }
-            item {
-                Text(
-                    text = "Leader = akun yang memegang memori room. Ketuk satu " +
-                        "anggota di bawah — tidak ada leader otomatis, dan room " +
-                        "tidak bisa dibuat sebelum leader dipilih. Leader bisa " +
-                        "diganti kapan saja dari detail room tanpa kehilangan memori.",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-            }
-            items(
-                eligible.filter { it.slotId in selected }.sortedBy { it.slotId },
-                // Key per seksi (regresi crash v1.0.10): akun yang sama
-                // sudah muncul di daftar anggota di atas — key mentah
-                // slotId akan ganda dalam satu LazyColumn.
-                key = { RelayRoom.leaderItemKey(it.slotId) },
-            ) { account ->
-                Card(
-                    // Sama seperti kartu anggota di atas (BUG LIVE
-                    // v1.0.9): seluruh baris memilih leader — ketuk
-                    // nama/baris = pilih, sama seperti RadioButton.
-                    // Ketuk langsung pada RadioButton hanya memicu
-                    // RadioButton-nya (inner clickable menang).
-                    onClick = { onLeaderChange(account.slotId) },
-                    colors = CardDefaults.cardColors(
-                        containerColor = MaterialTheme.colorScheme.surface,
-                    ),
-                ) {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        modifier = Modifier.padding(12.dp),
-                    ) {
-                        RadioButton(
-                            selected = account.slotId == leaderSlotId,
-                            onClick = { onLeaderChange(account.slotId) },
-                        )
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text(
-                                text = account.displayName,
-                                style = MaterialTheme.typography.titleMedium,
-                                fontWeight = FontWeight.Bold,
-                            )
-                            Text(
-                                text = RoomDisplay.slotLabel(account.slotId, slotLabels),
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            )
-                        }
-                    }
-                }
-            }
-        }
         item {
             Button(
                 onClick = onNext,
-                // Tombol lanjut nonaktif sampai leader dipilih secara
-                // eksplisit (tanpa leader default).
-                enabled = eligible.isNotEmpty() && leaderSlotId != null,
+                enabled = eligible.isNotEmpty(),
                 modifier = Modifier.fillMaxWidth(),
             ) { Text("Lanjut — verifikasi identitas") }
             Spacer(modifier = Modifier.height(8.dp))
@@ -470,8 +335,6 @@ private fun CreateRoomForm(
 @Composable
 private fun CreateRoomPreview(
     roomName: String,
-    leaderName: String?,
-    leaderChosen: Boolean,
     slotLabels: Map<String, String>,
     preview: List<RelayRoomManager.MemberPreview>,
     error: String?,
@@ -492,15 +355,6 @@ private fun CreateRoomPreview(
                     "di tiap slot — slot bisa bergeser, jadi jangan asal konfirmasi.",
                 style = MaterialTheme.typography.bodyMedium,
             )
-        }
-        if (leaderName != null) {
-            item {
-                Text(
-                    text = "Leader room: $leaderName",
-                    style = MaterialTheme.typography.bodyMedium,
-                    fontWeight = FontWeight.Bold,
-                )
-            }
         }
         items(preview, key = { it.slotId }) { member ->
             Card(
@@ -551,9 +405,7 @@ private fun CreateRoomPreview(
         item {
             Button(
                 onClick = onConfirm,
-                // Tombol buat nonaktif sampai leader dipilih secara
-                // eksplisit (tanpa leader default).
-                enabled = !creating && leaderChosen,
+                enabled = !creating,
                 modifier = Modifier.fillMaxWidth(),
             ) {
                 if (creating) {

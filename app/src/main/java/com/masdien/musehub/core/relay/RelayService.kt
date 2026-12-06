@@ -41,6 +41,13 @@ import kotlin.concurrent.thread
  * - [stopRound] (dari UI / aksi notifikasi) menghentikan round pada
  *   batas giliran berikutnya: giliran yang sedang streaming
  *   diselesaikan dulu (balasannya tetap dicatat), lalu round berhenti.
+ * - v1.0.13 — round PARALEL: semua anggota streaming barengan, jadi
+ *   callback listener engine ([RelayRoundListener]) bisa datang dari
+ *   beberapa thread giliran sekaligus — [LiveTurnStateHolder] sudah
+ *   multi-slot (satu kartu live per anggota) dan update-nya atomik
+ *   per slot, jadi callback konkuren aman diteruskan apa adanya.
+ *   Notifikasi menyebut anggota yang terakhir mulai/selesai; daftar
+ *   lengkap yang sedang menulis ada di spanduk layar room.
  *
  * Service berhenti sendiri ([stopSelf]) begitu round selesai /
  * dihentikan; bila sistem membunuh service di tengah round, status
