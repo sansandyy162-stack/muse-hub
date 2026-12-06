@@ -6,7 +6,7 @@ import android.net.Uri
 import android.os.Build
 import android.provider.Settings
 import androidx.core.content.FileProvider
-import com.masdien.musehub.core.FileRepository.Companion.APK_MIME_TYPE
+import com.masdien.musehub.core.RealFileRepository.Companion.APK_MIME_TYPE
 import java.io.File
 import java.io.FileOutputStream
 import java.net.HttpURLConnection
