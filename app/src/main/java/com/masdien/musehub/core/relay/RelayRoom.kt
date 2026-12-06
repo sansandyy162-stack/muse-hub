@@ -328,6 +328,27 @@ object RelayRoom {
     fun newEntryId(): String = "msg_" + UUID.randomUUID().toString()
 
     /**
+     * Key item LazyColumn form buat room (regresi crash v1.0.10,
+     * 6 Des 2026 06:10:25: `IllegalArgumentException: Key "acc_dhy"
+     * was already used`).
+     *
+     * Satu LazyColumn form berisi DUA items() — daftar anggota dan
+     * pemilih leader — yang sama-sama memakai key slotId mentah.
+     * Begitu satu akun dicentang, slotId-nya muncul dua kali dalam
+     * satu LazyColumn dan Compose meledak saat item duplikat terukur
+     * (scroll/fling). DATANYA tidak ganda (accounts() unik karena
+     * registry slot tetap + Map; validateMembers menolak duplikat;
+     * selected = Set) — yang bentrok adalah namespace key-nya.
+     * Maka key dibedakan per seksi: "member:<slotId>" vs
+     * "leader:<slotId>". Jangan pernah memakai slotId mentah sebagai
+     * key bila satu LazyColumn memuat akun yang sama di dua seksi.
+     */
+    fun memberItemKey(slotId: String): String = "member:$slotId"
+
+    /** Key item pemilih leader di form buat room (lihat [memberItemKey]). */
+    fun leaderItemKey(slotId: String): String = "leader:$slotId"
+
+    /**
      * Penanda lokal thread room (R2): "local:<roomId>".
      * BUKAN chatId — tidak ada chatId native (lihat dok [Room]).
      */

@@ -112,6 +112,10 @@ fun CreateRoomScreen(
             withContext(Dispatchers.IO) {
                 val store = AccountStore(context)
                 store.accounts()
+                    // Sabuk pengaman (crash v1.0.10): daftar eligible
+                    // tidak boleh mengandung slotId ganda apa pun yang
+                    // terjadi di store — dedupe di sumber.
+                    .distinctBy { it.slotId }
                     .filter { DashboardStore.getStats(context, it.slotId).loggedIn }
                     .map { entry ->
                         EligibleAccount(
@@ -325,7 +329,10 @@ private fun CreateRoomForm(
                 )
             }
         }
-        items(eligible, key = { it.slotId }) { account ->
+        // Key per seksi (regresi crash v1.0.10): LazyColumn ini juga
+        // memuat pemilih leader di bawah dengan akun yang sama — key
+        // mentah slotId akan ganda. Lihat RelayRoom.memberItemKey.
+        items(eligible, key = { RelayRoom.memberItemKey(it.slotId) }) { account ->
             val checked = account.slotId in selected
             Card(
                 // BUG LIVE v1.0.9 (6 Des 2026 05:40 WIB): ketuk nama /
@@ -401,7 +408,10 @@ private fun CreateRoomForm(
             }
             items(
                 eligible.filter { it.slotId in selected }.sortedBy { it.slotId },
-                key = { it.slotId },
+                // Key per seksi (regresi crash v1.0.10): akun yang sama
+                // sudah muncul di daftar anggota di atas — key mentah
+                // slotId akan ganda dalam satu LazyColumn.
+                key = { RelayRoom.leaderItemKey(it.slotId) },
             ) { account ->
                 Card(
                     // Sama seperti kartu anggota di atas (BUG LIVE
