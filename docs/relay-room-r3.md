@@ -47,8 +47,10 @@ baru). Versi TIDAK di-bump (tetap 1.0.8).
    `createRoom(identityConfirmed = true)` tidak pernah dipanggil
    (manager menolak). Sesudah dibuat, langsung masuk layar chat room itu.
 3. **Kirim pesan** → ketik pesan (boleh `@NamaAnggota` untuk
-   mengarahkan giliran ke satu anggota, R2) → kirim → round dimulai
-   (`RelayService.startRound`, maxTurns = 10); balasan + entri
+   mengarahkan giliran ke satu anggota, R2) → kirim → pesan langsung
+   tampil di transkrip + masuk antrean, lalu penguras menjalankan
+   round-nya (`RelayRoomManager.sendAdminMessage` +
+   `RelayService.drainQueue`, maxTurns = 10, v1.0.19); balasan + entri
    `[Sistem]` muncul di layar karena transkrip dibaca ulang dari
    store tiap 2 detik.
 4. **Berhenti round** → tombol "Berhenti" di spanduk status (atau

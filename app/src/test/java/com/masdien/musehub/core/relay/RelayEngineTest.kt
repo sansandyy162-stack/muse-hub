@@ -135,6 +135,135 @@ class RelayEngineTest {
     }
 
     // ------------------------------------------------------------------
+    // v1.0.19 — pesan admin yang sudah dicatat (jalan antrean)
+    // ------------------------------------------------------------------
+
+    @Test
+    fun `startRound_recordAdminMessageFalse_tidakMencatatPesanDuaKali`() {
+        val room = makeRoom()
+        // Jalan antrean: pesan dicatat saat dikirim (sendAdminMessage),
+        // round-nya jalan belakangan dengan recordAdminMessage=false.
+        manager.sendAdminMessage(room.id, "Lanjut diskusi.")
+        val sender = FakeSender()
+        val engine = RelayEngine(manager, sender)
+        val result = engine.startRound(
+            room.id, "Lanjut diskusi.", maxTurns = 3, recordAdminMessage = false,
+        )
+
+        assertEquals(RelayRoundOutcome.COMPLETED, result.outcome)
+        val after = manager.getRoom(room.id)!!
+        // Pesan admin tepat SATU kali (bukan dua): dicatat saat kirim,
+        // tidak dicatat lagi saat round jalan.
+        assertEquals(1, after.transcript.count { it.isAdmin && it.text == "Lanjut diskusi." })
+        assertEquals(3, result.turnsCompleted)
+    }
+
+    @Test
+    fun `startRound_recordAdminMessageDefault_mencatatPesanSekali`() {
+        val room = makeRoom()
+        val sender = FakeSender()
+        val engine = RelayEngine(manager, sender)
+        val result = engine.startRound(room.id, "Mulai diskusi.", maxTurns = 1)
+
+        assertEquals(RelayRoundOutcome.COMPLETED, result.outcome)
+        val after = manager.getRoom(room.id)!!
+        // Jalan lama (default true): engine yang mencatat pesan admin.
+        assertEquals(1, after.transcript.count { it.isAdmin && it.text == "Mulai diskusi." })
+    }
+
+    // ------------------------------------------------------------------
+    // v1.0.19 — file hasil giliran (tautan di balasan + snapshot folder)
+    // ------------------------------------------------------------------
+
+    @Test
+    fun `balasanDenganTautanFile_kartuTerlampirDiEntriGiliran`() {
+        val room = makeRoom()
+        val sender = FakeSender(
+            replies = mapOf(
+                "acc_dhy" to RelayTurnResult.Replied(
+                    "Selesai. File-nya: [Laporan.pdf](https://files.contoh.id/laporan.pdf)",
+                ),
+            ),
+        )
+        val engine = RelayEngine(manager, sender)
+        val result = engine.startRound(room.id, "Buatkan laporan.", maxTurns = 1)
+
+        assertEquals(RelayRoundOutcome.COMPLETED, result.outcome)
+        val after = manager.getRoom(room.id)!!
+        val entry = after.transcript.first { it.sender == "acc_dhy" }
+        assertEquals(1, entry.files.size)
+        assertEquals("Laporan.pdf", entry.files[0].name)
+        assertEquals("https://files.contoh.id/laporan.pdf", entry.files[0].downloadUrl)
+        assertTrue(entry.files[0].isRemote)
+    }
+
+    @Test
+    fun `balasanTanpaFile_tidakAdaKartu_tidakAdaPerubahan`() {
+        val room = makeRoom()
+        val sender = FakeSender()
+        val engine = RelayEngine(manager, sender)
+        val result = engine.startRound(room.id, "Halo semua.", maxTurns = 3)
+
+        assertEquals(RelayRoundOutcome.COMPLETED, result.outcome)
+        val after = manager.getRoom(room.id)!!
+        assertTrue(after.transcript.filter { !it.isAdmin }.all { it.files.isEmpty() })
+    }
+
+    @Test
+    fun `giliranGagal_tidakAdaKartuFile`() {
+        val room = makeRoom()
+        val sender = FakeSender(
+            replies = mapOf(
+                "acc_dhy" to RelayTurnResult.Failed("Koneksi WebSocket Noise gagal"),
+            ),
+        )
+        val engine = RelayEngine(manager, sender)
+        val result = engine.startRound(room.id, "Buatkan laporan.", maxTurns = 1)
+
+        assertEquals(RelayRoundOutcome.COMPLETED, result.outcome)
+        val after = manager.getRoom(room.id)!!
+        // Entri sistem kegagalan tidak membawa kartu file.
+        assertTrue(after.transcript.all { it.files.isEmpty() })
+    }
+
+    @Test
+    fun `fileBaruDiFolderUnduhanSelamaGiliran_terlampirSebagaiLokal`() {
+        val room = makeRoom()
+        val downloadsDir = File.createTempFile("muse-hub-downloads", "").apply {
+            delete()
+            mkdirs()
+        }
+        try {
+            val sender = FakeSender(
+                replies = mapOf(
+                    "acc_dhy" to RelayTurnResult.Replied("Selesai, file sudah jadi."),
+                ),
+            ).also { fake ->
+                // Simulasi file yang "muncul" di folder unduhan selama
+                // giliran berjalan (di tengah sendTurn).
+                val originalHook = fake.stopHook
+                fake.stopHook = {
+                    originalHook()
+                    File(downloadsDir, "hasil-agen.pdf").writeBytes(ByteArray(99) { 3 })
+                }
+            }
+            val engine = RelayEngine(manager, sender, downloadsDir = downloadsDir)
+            val result = engine.startRound(room.id, "Buatkan laporan.", maxTurns = 1)
+
+            assertEquals(RelayRoundOutcome.COMPLETED, result.outcome)
+            val after = manager.getRoom(room.id)!!
+            val entry = after.transcript.first { it.sender == "acc_dhy" }
+            assertEquals(1, entry.files.size)
+            assertEquals("hasil-agen.pdf", entry.files[0].name)
+            assertEquals(99L, entry.files[0].sizeBytes)
+            assertTrue(entry.files[0].isLocal)
+        } finally {
+            downloadsDir.listFiles()?.forEach { it.delete() }
+            downloadsDir.delete()
+        }
+    }
+
+    // ------------------------------------------------------------------
     // Round paralel ke semua anggota
     // ------------------------------------------------------------------
 

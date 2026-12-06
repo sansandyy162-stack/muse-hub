@@ -159,6 +159,98 @@ class RoomStore(private val storeFile: File) {
     }
 
     // ------------------------------------------------------------------
+    // Antrean pesan (v1.0.19) — SATU baca-modifikasi-tulis per operasi,
+    // di bawah kunci yang sama dengan operasi lain di store ini.
+    // ------------------------------------------------------------------
+
+    /**
+     * Tambah satu entri transkrip DAN satu pesan antrean sekaligus,
+     * dalam SATU tulis (dipakai [RelayRoomManager.sendAdminMessage]):
+     * pesan admin langsung tampil di transkrip dan langsung masuk
+     * antrean — tidak ada jendela di tengah jalan di mana pesan
+     * sudah tampil tapi belum terantre (atau sebaliknya).
+     * Return room terbaru, atau null bila room tidak ada / tulis gagal.
+     */
+    @Synchronized
+    fun appendAndEnqueue(
+        roomId: String,
+        entry: RelayRoom.TranscriptEntry,
+        pending: RelayRoom.PendingMessage,
+        now: Long = System.currentTimeMillis(),
+    ): RelayRoom.Room? {
+        val room = readAll().firstOrNull { it.id == roomId } ?: return null
+        val updated = room.copy(
+            transcript = room.transcript + entry,
+            pendingMessages = room.pendingMessages + pending,
+            updatedAt = now,
+        )
+        return if (saveRoomInternal(updated)) updated else null
+    }
+
+    /**
+     * Ambil + HAPUS pesan antrean TERTUA di SEMUA room (FIFO global:
+     * [RelayRoom.PendingMessage.queuedAt] terkecil dulu; seri =
+     * room yang dibuat lebih dulu). Dipakai penguras antrean
+     * ([MessageQueueDrainer]) — satu pesan diambil sekali saja,
+     * tidak bisa dijawab dua kali. Return pasangan (roomId, pesan),
+     * atau null bila tidak ada antrean di mana pun.
+     */
+    @Synchronized
+    fun takeOldestPending(): Pair<String, RelayRoom.PendingMessage>? {
+        val all = readAll()
+        var bestRoom: RelayRoom.Room? = null
+        var best: RelayRoom.PendingMessage? = null
+        for (room in all) {
+            val head = room.pendingMessages.firstOrNull() ?: continue
+            if (best == null ||
+                head.queuedAt < best.queuedAt ||
+                (head.queuedAt == best.queuedAt && room.createdAt < bestRoom!!.createdAt)
+            ) {
+                bestRoom = room
+                best = head
+            }
+        }
+        if (bestRoom == null || best == null) return null
+        val updated = bestRoom.copy(
+            pendingMessages = bestRoom.pendingMessages.drop(1),
+            updatedAt = System.currentTimeMillis(),
+        )
+        return if (saveRoomInternal(updated)) bestRoom.id to best else null
+    }
+
+    /**
+     * Kembalikan satu pesan antrean ke DEPAN antrean room-nya
+     * (dipakai penguras bila round tidak jadi jalan karena round
+     * lain ternyata sedang berjalan — pesan itu tetap yang pertama
+     * dijawab berikutnya, bukan pindah ke belakang).
+     * Return true bila room ada dan pesan dimasukkan kembali.
+     */
+    @Synchronized
+    fun requeueFront(
+        roomId: String,
+        pending: RelayRoom.PendingMessage,
+    ): Boolean {
+        val room = readAll().firstOrNull { it.id == roomId } ?: return false
+        if (room.pendingMessages.any { it.id == pending.id }) return true
+        val updated = room.copy(
+            pendingMessages = listOf(pending) + room.pendingMessages,
+            updatedAt = System.currentTimeMillis(),
+        )
+        return saveRoomInternal(updated)
+    }
+
+    /** True bila room ini punya pesan antrean yang belum dijawab. */
+    @Synchronized
+    fun hasPending(roomId: String): Boolean =
+        readAll().firstOrNull { it.id == roomId }
+            ?.pendingMessages?.isNotEmpty() == true
+
+    /** True bila ADA room mana pun yang punya pesan antrean. */
+    @Synchronized
+    fun hasAnyPending(): Boolean =
+        readAll().any { it.pendingMessages.isNotEmpty() }
+
+    // ------------------------------------------------------------------
     // Internal
     // ------------------------------------------------------------------
 

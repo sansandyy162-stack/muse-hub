@@ -37,6 +37,31 @@ class RoomDisplayTest {
             round = round,
         )
 
+    @Test
+    fun mapTranscript_kartuFileGiliran_dibawaKeMemberMessage() {
+        val files = listOf(
+            RelayRoom.AttachedFile(
+                name = "Laporan.pdf",
+                downloadUrl = "https://files.contoh.id/laporan.pdf",
+            ),
+        )
+        val r = room(
+            transcript = listOf(
+                entry("acc_dhy", "Selesai.", round = 1).copy(files = files),
+                entry("acc_elio", "Halo.", round = 1),
+            ),
+        )
+        val items = RoomDisplay.mapTranscript(
+            r,
+            mapOf("acc_dhy" to "Dhy Asli", "acc_elio" to "Elio Asli"),
+        )
+        val withFile = items[0] as RoomDisplay.RoomMessageItem.MemberMessage
+        assertEquals(files, withFile.files)
+        // Giliran tanpa file = kartu kosong (bukan null).
+        val withoutFile = items[1] as RoomDisplay.RoomMessageItem.MemberMessage
+        assertEquals(emptyList<RelayRoom.AttachedFile>(), withoutFile.files)
+    }
+
     // ------------------------------------------------------------------
     // Header
     // ------------------------------------------------------------------
@@ -135,43 +160,26 @@ class RoomDisplayTest {
     // ------------------------------------------------------------------
 
     @Test
-    fun sendState_prioritasStatusRound() {
-        val idle = room()
+    fun sendState_hanyaSoalIsiPesan_statusRoundTidakPernahMemblokir() {
+        // v1.0.19: TIDAK ADA LAGI pembatasan kirim — status round
+        // (room ini RUNNING, room lain RUNNING, service mati) tidak
+        // pernah mengubah keputusan kirim. Hanya pesan kosong yang
+        // tidak bisa dikirim.
         assertEquals(
             RoomDisplay.SendState.Ready,
-            RoomDisplay.sendState(idle, null, "Lanjut."),
+            RoomDisplay.sendState("Lanjut."),
         )
         assertEquals(
             RoomDisplay.SendState.EmptyMessage,
-            RoomDisplay.sendState(idle, null, "   "),
+            RoomDisplay.sendState("   "),
         )
+        // Status room tidak lagi jadi argumen sendState sama sekali —
+        // keputusan hanya dari teks (bukti API: sendState hanya
+        // menerima message).
         assertEquals(
-            RoomDisplay.SendState.OtherRoundRunning("Room Lain"),
-            RoomDisplay.sendState(idle, "Room Lain", "Lanjut."),
+            RoomDisplay.SendState.Ready,
+            RoomDisplay.sendState("Pesan kedua saat round berjalan."),
         )
-        // Round sendiri berjalan menang atas round lain / pesan kosong.
-        val running = room(status = RelayRoom.RoundStatus.RUNNING)
-        assertEquals(
-            RoomDisplay.SendState.OwnRoundRunning,
-            RoomDisplay.sendState(running, "Room Lain", ""),
-        )
-        val explanation = RoomDisplay.blockedExplanation(
-            RoomDisplay.SendState.OtherRoundRunning("Room Lain"),
-        )
-        assertTrue(explanation!!.contains("Room Lain"))
-        // v1.0.16: penjelasan penundaan kirim TIDAK BOLEH menyebut
-        // "round" (status round tidak lagi ditampilkan di mana pun).
-        assertFalse(explanation.contains("Round"))
-        assertTrue(explanation.contains("tunggu sebentar"))
-        assertTrue(
-            RoomDisplay.blockedExplanation(RoomDisplay.SendState.OwnRoundRunning)!!
-                .contains("Balasan anggota masih berjalan"),
-        )
-        assertFalse(
-            RoomDisplay.blockedExplanation(RoomDisplay.SendState.OwnRoundRunning)!!
-                .contains("Round"),
-        )
-        assertEquals(null, RoomDisplay.blockedExplanation(RoomDisplay.SendState.Ready))
     }
 
     @Test

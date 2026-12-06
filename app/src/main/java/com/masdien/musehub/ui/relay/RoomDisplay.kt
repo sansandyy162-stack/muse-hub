@@ -16,9 +16,12 @@ import java.util.Locale
  *   Nama kartu SELALU dari [displayNameBySlot] yang di-resolve live
  *   oleh pemanggil (`RelayRoomManager.displayNameFor`) — JANGAN
  *   pernah menebak nama dari slotId (temuan R4b).
- * - Satu round dalam satu waktu (global, R2): bila ada round lain
- *   yang berjalan, tombol kirim ditunda dengan pemberitahuan singkat
- *   (transien) — tanpa spanduk status round (v1.0.16).
+ * - v1.0.19 — TIDAK ADA LAGI pembatasan kirim: tombol kirim
+ *   AKTIF kapan saja selama ada teks, tidak peduli ada round yang
+ *   sedang berjalan di room ini maupun di room lain. Pesan yang
+ *   dikirim saat round berjalan langsung tampil di transkrip dan
+ *   masuk antrean (FIFO, diproses begitu ada round kosong) —
+ *   tidak ada lagi penundaan kirim "tunggu sebentar".
  * - Status RUNNING yang basi: room RUNNING tapi service relay tidak
  *   berjalan (sistem membunuh service di tengah round — tidak ada
  *   pemulihan otomatis, R2). Status di-reset OTOMATIS ke IDLE oleh
@@ -81,6 +84,8 @@ object RoomDisplay {
             val text: String,
             val clock: String,
             val round: Int?,
+            /** Kartu file hasil giliran ini (v1.0.19 — kosong bila tidak ada). */
+            val files: List<RelayRoom.AttachedFile> = emptyList(),
         ) : RoomMessageItem()
 
         /** Bubble admin/user (rata kanan, gradien ungu-biru). */
@@ -135,6 +140,7 @@ object RoomDisplay {
                         text = entry.text,
                         clock = clock,
                         round = entry.round,
+                        files = entry.files,
                     )
                 }
             }
@@ -152,26 +158,15 @@ object RoomDisplay {
 
         /** Pesan kosong. */
         object EmptyMessage : SendState()
-
-        /** Round sedang berjalan DI room ini — kirim diganti tombol Berhenti. */
-        object OwnRoundRunning : SendState()
-
-        /** Round sedang berjalan di room LAIN — satu round dalam satu waktu (R2). */
-        data class OtherRoundRunning(val roomName: String) : SendState()
     }
 
     /**
-     * Status tombol kirim untuk [room] saat ini.
-     * [otherRunningRoomName] = nama room lain yang statusnya RUNNING,
-     * atau null bila tidak ada round lain yang berjalan.
+     * Status tombol kirim — v1.0.19: HANYA soal isi pesan. Status
+     * round (di room ini / di room lain) TIDAK PERNAH memblokir
+     * kirim lagi: pesan yang dikirim saat round berjalan langsung
+     * tampil di transkrip dan masuk antrean.
      */
-    fun sendState(
-        room: RelayRoom.Room,
-        otherRunningRoomName: String?,
-        message: String,
-    ): SendState = when {
-        room.roundStatus == RelayRoom.RoundStatus.RUNNING -> SendState.OwnRoundRunning
-        otherRunningRoomName != null -> SendState.OtherRoundRunning(otherRunningRoomName)
+    fun sendState(message: String): SendState = when {
         message.isBlank() -> SendState.EmptyMessage
         else -> SendState.Ready
     }
@@ -184,24 +179,6 @@ object RoomDisplay {
      */
     fun isStaleRunning(room: RelayRoom.Room, serviceRunning: Boolean): Boolean =
         room.roundStatus == RelayRoom.RoundStatus.RUNNING && !serviceRunning
-
-    /**
-     * Penjelasan singkat untuk [SendState] yang menunda kirim —
-     * dipakai sebagai pemberitahuan singkat (transien) saat pengguna
-     * mengetuk kirim. Sengaja TIDAK menyebut "round" (v1.0.16:
-     * status round tidak lagi ditampilkan): yang pengguna perlu
-     * tahu hanya "tunggu sebentar, lalu kirim lagi".
-     */
-    fun blockedExplanation(state: SendState): String? = when (state) {
-        is SendState.OtherRoundRunning ->
-            "Ada balasan yang masih berjalan di room \"${state.roomName}\" — " +
-                "tunggu sebentar, lalu kirim lagi."
-        SendState.OwnRoundRunning ->
-            "Balasan anggota masih berjalan — tunggu sebentar, " +
-                "lalu kirim lagi."
-        SendState.EmptyMessage -> null
-        SendState.Ready -> null
-    }
 
     // ------------------------------------------------------------------
     // Label kursi netral (kesimpulan verifikasi R4, 6 Des 00:43 WIB)

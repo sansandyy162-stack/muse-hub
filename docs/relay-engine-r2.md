@@ -37,8 +37,11 @@ alur WebView / Dashboard / Chat yang sudah jalan.
 ## API kunci untuk R3 (cara pakai singkat)
 
 ```kotlin
-// Mulai round dari UI room (foreground) — jalan di background:
-RelayService.startRound(context, roomId, adminMessage, maxTurns = 10)
+// Kirim pesan dari UI room (foreground) — langsung tampil di
+// transkrip + masuk antrean, lalu penguras menjalankan round-nya:
+// (v1.0.19 — RelayService.startRound SUDAH TIDAK ADA.)
+RelayRoomManager.forContext(context).sendAdminMessage(roomId, adminMessage)
+RelayService.drainQueue(context) // maxTurns = 10, FIFO, satu round dalam satu waktu
 // Hentikan round yang berjalan (UI / aksi notifikasi):
 RelayService.stopRound(context, roomId)
 
@@ -106,8 +109,8 @@ val result = engine.startRound(roomId, "Lanjutkan rencananya.", maxTurns = 10)
 
 ## Yang siap dipakai R3 (UI)
 
-- `RelayService.startRound/stopRound(context, …)` — satu-satunya
-  jalan masuk yang dibutuhkan UI.
+- `RelayRoomManager.sendAdminMessage(roomId, …)` + `RelayService.drainQueue(context)` — satu-satunya
+  jalan masuk yang dibutuhkan UI (v1.0.19 — `RelayService.startRound` sudah tidak ada).
 - `RelayRoomManager.getRoom(roomId)?.roundStatus` — status round
   (RUNNING/IDLE) untuk indikator di header room; transkrip dibaca
   ulang dari store tiap giliran selesai (tiap balasan + entri

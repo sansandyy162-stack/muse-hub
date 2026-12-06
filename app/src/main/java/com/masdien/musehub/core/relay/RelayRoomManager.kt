@@ -91,6 +91,15 @@ import com.masdien.musehub.core.store.DashboardStore
  * menjawab generik dari konteks percakapan + topik room.
  * Room lama (tanpa penanda `rolesAdminSet`) berperang kosong
  * sampai admin mengisinya — lihat [RelayRoom.Room].
+ *
+ * REVISI v1.0.19 (perintah user 6 Des 2026 16:58 WIB — HAPUS
+ * pembatasan kirim + antrean pesan): admin boleh kirim kapan saja,
+ * termasuk saat round sedang berjalan — TIDAK ADA lagi penundaan
+ * kirim ("tunggu sebentar"). [sendAdminMessage] mencatat pesan ke
+ * transkrip SEKALIGUS mengantrekannya; [MessageQueueDrainer]
+ * menguras antrean (FIFO, tertua dulu, lintas room) begitu ada
+ * round kosong. Antrean persisten di rooms.json (lihat
+ * [RelayRoom.PendingMessage]).
  */
 class RelayRoomManager(
     private val store: RoomStore,
@@ -470,15 +479,17 @@ class RelayRoomManager(
 
     /**
      * Tambah satu pesan ke transkrip room. [sender] = "admin" atau
-     * slotId anggota. Return room terbaru, atau null bila room tidak
-     * ada. Teks kosong / pengirim bukan anggota ditolak
-     * ([IllegalArgumentException]).
+     * slotId anggota. [files] = kartu file hasil giliran ini
+     * (v1.0.19 — kosong bila tidak ada). Return room terbaru, atau
+     * null bila room tidak ada. Teks kosong / pengirim bukan anggota
+     * ditolak ([IllegalArgumentException]).
      */
     fun appendMessage(
         roomId: String,
         sender: String,
         text: String,
         round: Int? = null,
+        files: List<RelayRoom.AttachedFile> = emptyList(),
         now: Long = System.currentTimeMillis(),
     ): RelayRoom.Room? {
         val cleanText = text.trim()
@@ -496,6 +507,7 @@ class RelayRoomManager(
                 text = cleanText,
                 timestamp = now,
                 round = round,
+                files = files,
             ),
             now = now,
         )
@@ -525,6 +537,64 @@ class RelayRoomManager(
     /** Ubah status ronde room (idle/berjalan). */
     fun setRoundStatus(roomId: String, status: RelayRoom.RoundStatus): RelayRoom.Room? =
         store.setRoundStatus(roomId, status)
+
+    // ------------------------------------------------------------------
+    // Kirim pesan admin + antrean (v1.0.19)
+    // ------------------------------------------------------------------
+
+    /**
+     * Kirim pesan admin (v1.0.19 — SATU-SATUNYA jalan kirim dari UI):
+     * pesan langsung dicatat ke transkrip (langsung tampil sebagai
+     * bubble admin) DAN langsung masuk antrean dalam SATU tulis
+     * ([RoomStore.appendAndEnqueue]) — tidak ada lagi keputusan
+     * "tunggu round selesai dulu" di mana pun. Round berikutnya
+     * (langsung, atau begitu round yang berjalan selesai, lewat
+     * [MessageQueueDrainer]) mengambil pesan ini dari antrean.
+     * Teks kosong ditolak ([IllegalArgumentException]); room tidak
+     * ada = null.
+     */
+    fun sendAdminMessage(
+        roomId: String,
+        text: String,
+        now: Long = System.currentTimeMillis(),
+    ): RelayRoom.Room? {
+        val cleanText = text.trim()
+        require(cleanText.isNotBlank()) { "Pesan tidak boleh kosong." }
+        val room = store.getRoom(roomId) ?: return null
+        return store.appendAndEnqueue(
+            roomId,
+            RelayRoom.TranscriptEntry(
+                id = RelayRoom.newEntryId(),
+                sender = RelayRoom.SENDER_ADMIN,
+                text = cleanText,
+                timestamp = now,
+            ),
+            RelayRoom.PendingMessage(
+                id = RelayRoom.newPendingId(),
+                text = cleanText,
+                queuedAt = now,
+            ),
+            now = now,
+        )
+    }
+
+    /**
+     * Ambil + hapus pesan antrean tertua di SEMUA room (FIFO global).
+     * Dipakai [MessageQueueDrainer]. Return (roomId, pesan), atau
+     * null bila tidak ada antrean di mana pun.
+     */
+    fun takeOldestPending(): Pair<String, RelayRoom.PendingMessage>? =
+        store.takeOldestPending()
+
+    /** Kembalikan pesan antrean ke depan antrean room-nya. */
+    fun requeueFront(roomId: String, pending: RelayRoom.PendingMessage): Boolean =
+        store.requeueFront(roomId, pending)
+
+    /** True bila room ini punya pesan antrean yang belum dijawab. */
+    fun hasPending(roomId: String): Boolean = store.hasPending(roomId)
+
+    /** True bila ADA room mana pun yang punya pesan antrean. */
+    fun hasAnyPending(): Boolean = store.hasAnyPending()
 
     // ------------------------------------------------------------------
     // Brief, ringkasan rollover, konteks prompt (R2 + v1.0.13 paralel)

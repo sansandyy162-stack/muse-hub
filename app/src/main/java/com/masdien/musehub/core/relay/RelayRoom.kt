@@ -146,11 +146,71 @@ object RelayRoom {
     }
 
     /**
+     * Satu file hasil giliran agen (v1.0.19 — "file hasil agen juga
+     * dikirim di room"): kartu file yang terikat ke satu entri
+     * transkrip giliran ([TranscriptEntry.files]).
+     *
+     * Dua macam lokasi (salah satu WAJIB terisi):
+     * - [localPath] = file SUDAH ADA di disk (jalur absolut) — hasil
+     *   deteksi snapshot folder unduhan "Muse Hub" selama giliran;
+     *   dibuka langsung via [RealFileRepository.openFile].
+     * - [downloadUrl] = tautan unduh http(s) yang muncul di teks
+     *   balasan agen — BELUM diunduh; ketuk kartu → unduh dulu ke
+     *   folder "Muse Hub" (jadi ikut masuk menu File Download),
+     *   lalu dibuka via openFile.
+     * [sizeBytes] null = ukuran tidak diketahui (tautan jarak jauh
+     * yang belum diunduh). JANGAN PERNAH mengarang file: hanya
+     * lampirkan file yang terverifikasi ada di disk atau URL unduh
+     * valid dari balasan — bila tidak ada, tidak ada kartu.
+     */
+    data class AttachedFile(
+        val name: String,
+        val sizeBytes: Long? = null,
+        val localPath: String? = null,
+        val downloadUrl: String? = null,
+    ) {
+        /** True bila file sudah ada di disk (buka langsung). */
+        val isLocal: Boolean get() = !localPath.isNullOrBlank()
+
+        /** True bila ini tautan unduh (unduh dulu, baru buka). */
+        val isRemote: Boolean get() = !isLocal && !downloadUrl.isNullOrBlank()
+
+        fun toJson(): JSONObject = JSONObject().apply {
+            put("name", name)
+            if (sizeBytes != null) put("sizeBytes", sizeBytes)
+            if (localPath != null) put("localPath", localPath)
+            if (downloadUrl != null) put("downloadUrl", downloadUrl)
+        }
+
+        companion object {
+            fun fromJson(obj: JSONObject): AttachedFile? = try {
+                val name = obj.optString("name", "")
+                val localPath = obj.optString("localPath", "").ifBlank { null }
+                val downloadUrl = obj.optString("downloadUrl", "").ifBlank { null }
+                if (name.isBlank() || (localPath == null && downloadUrl == null)) {
+                    null
+                } else {
+                    AttachedFile(
+                        name = name,
+                        sizeBytes = if (obj.has("sizeBytes")) obj.optLong("sizeBytes") else null,
+                        localPath = localPath,
+                        downloadUrl = downloadUrl,
+                    )
+                }
+            } catch (e: Exception) {
+                null
+            }
+        }
+    }
+
+    /**
      * Satu entri transkrip room.
      *
      * [sender] = [SENDER_ADMIN] untuk pesan admin/user, atau slotId
      * anggota untuk satu giliran relay. [round] = nomor ronde (null
      * bila di luar ronde, mis. brief awal / pesan admin bebas).
+     * [files] = kartu file hasil giliran ini (v1.0.19 — kosong bila
+     * giliran tidak menghasilkan file; tidak pernah dikarang).
      */
     data class TranscriptEntry(
         val id: String,
@@ -158,6 +218,7 @@ object RelayRoom {
         val text: String,
         val timestamp: Long,
         val round: Int? = null,
+        val files: List<AttachedFile> = emptyList(),
     ) {
         /** True bila entri ini pesan admin/user (bukan giliran agen). */
         val isAdmin: Boolean get() = sender == SENDER_ADMIN
@@ -168,6 +229,9 @@ object RelayRoom {
             put("text", text)
             put("timestamp", timestamp)
             if (round != null) put("round", round)
+            if (files.isNotEmpty()) {
+                put("files", JSONArray().apply { files.forEach { put(it.toJson()) } })
+            }
         }
 
         companion object {
@@ -180,6 +244,14 @@ object RelayRoom {
                     text = text,
                     timestamp = obj.optLong("timestamp", 0L),
                     round = if (obj.has("round")) obj.optInt("round") else null,
+                    files = obj.optJSONArray("files")?.let { arr ->
+                        buildList {
+                            for (i in 0 until arr.length()) {
+                                arr.optJSONObject(i)?.let { AttachedFile.fromJson(it) }
+                                    ?.let { add(it) }
+                            }
+                        }
+                    } ?: emptyList(),
                 )
             } catch (e: Exception) {
                 null
@@ -197,6 +269,43 @@ object RelayRoom {
 
     /** True bila anggota ini punya peran yang ditentukan admin. */
     fun hasRole(storedRole: String): Boolean = storedRole.trim().isNotBlank()
+
+    /**
+     * Satu pesan admin yang MENUNGGU giliran dijawab (v1.0.19 —
+     * antrean pesan): admin boleh kirim kapan saja, termasuk saat
+     * round sedang berjalan — pesan itu langsung tampil di transkrip
+     * (dicatat [RelayRoomManager.sendAdminMessage]) dan masuk
+     * antrean ini sampai ada round kosong yang menjawabnya (FIFO,
+     * tertua dulu, lintas room). [queuedAt] = kapan pesan dikirim
+     * (dipakai urutan antrean global); [id] unik per pesan.
+     * Antrean PERSISTEN di file room yang sama (rooms.json) supaya
+     * tidak hilang bila aplikasi ditutup/dibunuh di tengah antrean.
+     */
+    data class PendingMessage(
+        val id: String,
+        val text: String,
+        val queuedAt: Long,
+    ) {
+        fun toJson(): JSONObject = JSONObject().apply {
+            put("id", id)
+            put("text", text)
+            put("queuedAt", queuedAt)
+        }
+
+        companion object {
+            fun fromJson(obj: JSONObject): PendingMessage? = try {
+                val id = obj.optString("id", "")
+                val text = obj.optString("text", "")
+                if (id.isBlank() || text.isBlank()) null else PendingMessage(
+                    id = id,
+                    text = text,
+                    queuedAt = obj.optLong("queuedAt", 0L),
+                )
+            } catch (e: Exception) {
+                null
+            }
+        }
+    }
 
     /**
      * Satu room relay.
@@ -224,6 +333,13 @@ object RelayRoom {
      * [topic] = topik/deskripsi room, teks bebas dari admin (v1.0.18,
      * opsional, boleh kosong) — konteks bersama untuk semua anggota.
      *
+     * [pendingMessages] = antrean pesan admin yang BELUM dijawab
+     * (v1.0.19 — lihat [PendingMessage]): pesan yang dikirim saat
+     * round sedang berjalan menunggu di sini (FIFO, tertua dulu)
+     * sampai ada round kosong. Kosong = tidak ada yang menunggu.
+     * Room lama (tanpa kunci ini di JSON) dibaca sebagai antrean
+     * kosong — migrasi aman tanpa crash.
+     *
      * [rolesAdminSet] = true bila peran anggota di room ini sudah
      * diputuskan admin (room v1.0.18+). Room lama (v1.0.13–v1.0.17)
      * tidak membawa kunci ini → false: peran tersimpan di file lama
@@ -247,6 +363,7 @@ object RelayRoom {
         val roundStatus: RoundStatus = RoundStatus.IDLE,
         val topic: String = "",
         val rolesAdminSet: Boolean = false,
+        val pendingMessages: List<PendingMessage> = emptyList(),
     ) {
         /** Jumlah anggota — dipakai header "N Akun Aktif" (R3). */
         val activeMemberCount: Int get() = members.size
@@ -282,6 +399,10 @@ object RelayRoom {
             put(
                 "transcript",
                 JSONArray().apply { transcript.forEach { put(it.toJson()) } },
+            )
+            put(
+                "pendingMessages",
+                JSONArray().apply { pendingMessages.forEach { put(it.toJson()) } },
             )
             put("createdAt", createdAt)
             put("updatedAt", updatedAt)
@@ -325,6 +446,15 @@ object RelayRoom {
                             ?.let { transcript += it }
                     }
                 }
+                // v1.0.19: antrean pesan yang belum dijawab. Room lama
+                // (tanpa kunci ini) dibaca sebagai antrean kosong.
+                val pending = mutableListOf<PendingMessage>()
+                obj.optJSONArray("pendingMessages")?.let { arr ->
+                    for (i in 0 until arr.length()) {
+                        arr.optJSONObject(i)?.let { PendingMessage.fromJson(it) }
+                            ?.let { pending += it }
+                    }
+                }
                 Room(
                     id = id,
                     name = name,
@@ -340,6 +470,7 @@ object RelayRoom {
                     },
                     topic = obj.optString("topic", ""),
                     rolesAdminSet = rolesAdminSet,
+                    pendingMessages = pending,
                     // v1.0.13: kunci "leaderId" dari room lama (v1.0.9–
                     // v1.0.12) sengaja TIDAK dibaca — diabaikan, bukan
                     // error. Room lama tetap terbuka, anggotanya tetap.
@@ -356,6 +487,9 @@ object RelayRoom {
 
     /** Id unik entri transkrip baru. */
     fun newEntryId(): String = "msg_" + UUID.randomUUID().toString()
+
+    /** Id unik pesan antrean baru. */
+    fun newPendingId(): String = "pend_" + UUID.randomUUID().toString()
 
     /**
      * Key item LazyColumn form buat room (regresi crash v1.0.10,

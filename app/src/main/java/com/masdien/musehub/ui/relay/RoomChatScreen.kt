@@ -1,5 +1,7 @@
 package com.masdien.musehub.ui.relay
 
+import android.content.Context
+import android.widget.Toast
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -34,6 +36,7 @@ import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -65,7 +68,12 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.input.TextFieldValue
+import androidx.compose.ui.text.style.TextOverflow
 import com.masdien.musehub.core.AccountRegistry
+import com.masdien.musehub.core.DownloadSaver
+import com.masdien.musehub.core.OpenFileResult
+import com.masdien.musehub.core.RealFileRepository
+import com.masdien.musehub.core.formatFileSize
 import com.masdien.musehub.core.relay.LiveTurnState
 import com.masdien.musehub.core.relay.LiveTurnStateHolder
 import com.masdien.musehub.core.relay.RelayEngine
@@ -96,9 +104,13 @@ import kotlinx.coroutines.withContext
  *   permukaan + teks ikut MaterialTheme, BUKAN hardcode gelap.
  *
  * Perilaku round (R2, revisi paralel v1.0.13):
- * - Kirim → [RelayService.startRound] (maxTurns = 10). Satu round
- *   dalam satu waktu (global): bila round lain berjalan, kirim
- *   ditunda dengan pemberitahuan singkat (bukan spanduk status).
+ * - Kirim → [RelayRoomManager.sendAdminMessage] (pesan langsung
+ *   tampil di transkrip + masuk antrean) lalu
+ *   [RelayService.drainQueue] (maxTurns = 10). TIDAK ADA LAGI
+ *   pembatasan kirim (v1.0.19): tombol kirim aktif selama ada teks,
+ *   tidak peduli ada round yang sedang berjalan di room ini maupun
+ *   di room lain — pesan yang dikirim saat round berjalan menunggu
+ *   di antrean (FIFO) dan dijawab begitu ada round kosong.
  * - Satu round = satu siaran paralel: pesan admin dikirim ke SEMUA
  *   anggota sekaligus, tiap anggota streaming jawabannya di
  *   koneksinya sendiri — layar ini merender satu kartu live per
@@ -137,7 +149,6 @@ fun RoomChatScreen(
 
     var room by remember { mutableStateOf<RelayRoom.Room?>(null) }
     var names by remember { mutableStateOf(mapOf<String, String>()) }
-    var otherRunningRoom by remember { mutableStateOf<String?>(null) }
     var serviceRunning by remember { mutableStateOf(true) }
     // Akun yang bisa ditambahkan ke room ini (login, belum anggota)
     // — dimuat ulang tiap refresh polling.
@@ -170,15 +181,6 @@ fun RoomChatScreen(
 
     suspend fun refresh() {
         val r = withContext(Dispatchers.IO) { manager.getRoom(roomId) }
-        val others = withContext(Dispatchers.IO) {
-            if (r != null) {
-                manager.listRooms()
-                    .firstOrNull { it.id != roomId && it.roundStatus == RelayRoom.RoundStatus.RUNNING }
-                    ?.name
-            } else {
-                null
-            }
-        }
         val svc = withContext(Dispatchers.IO) { isRelayServiceRunning(context) }
         val add = withContext(Dispatchers.IO) {
             if (r != null) manager.addablePreviews(r) else emptyList()
@@ -191,7 +193,6 @@ fun RoomChatScreen(
             }
         }
         room = r
-        otherRunningRoom = others
         serviceRunning = svc
         addable = add
         loggedInBySlot = loggedIn
@@ -225,6 +226,16 @@ fun RoomChatScreen(
         } else {
             staleObservations = 0
         }
+        // v1.0.19: antrean tertunda diproses otomatis bila tidak ada
+        // round berjalan (service mati + status IDLE) — mis. service
+        // dibunuh sistem di tengah antrean, atau aplikasi dibuka lagi
+        // dengan antrean yang belum habis. Pemicu ini aman dipanggil
+        // tiap refresh: drainQueue idempotent (tidak melakukan
+        // apa-apa bila worker penguras sudah berjalan / antrean kosong).
+        if (r != null && r.roundStatus == RelayRoom.RoundStatus.IDLE && !svc) {
+            val pending = withContext(Dispatchers.IO) { manager.hasPending(roomId) }
+            if (pending) RelayService.drainQueue(context)
+        }
     }
 
     // Poll store tiap 2 detik — transkrip ditulis R2 tiap giliran selesai.
@@ -243,11 +254,6 @@ fun RoomChatScreen(
     }
 
     val currentRoom = room
-    val sendState = if (currentRoom != null) {
-        RoomDisplay.sendState(currentRoom, otherRunningRoom, message.text)
-    } else {
-        RoomDisplay.SendState.EmptyMessage
-    }
     val stale = currentRoom != null &&
         RoomDisplay.isStaleRunning(currentRoom, serviceRunning)
 
@@ -401,27 +407,38 @@ fun RoomChatScreen(
                     InputBar(
                         message = message,
                         onMessageChange = { message = it; notice = null },
-                        // v1.0.16: tombol kirim aktif selama ada teks —
-                        // status round tidak lagi memblokir tombol
-                        // secara kasatmata. Bila round lain sedang
-                        // berjalan, kirim ditunda dengan pemberitahuan
-                        // singkat (transien) di onSend.
+                        // v1.0.19: tombol kirim aktif selama ada teks —
+                        // TIDAK ADA LAGI pembatasan kirim. Pesan
+                        // langsung tampil di transkrip + masuk antrean;
+                        // penguras menjawabnya begitu ada round kosong.
                         sendEnabled = message.text.isNotBlank(),
                         onSend = {
                             val text = message.text.trim()
                             if (text.isEmpty()) return@InputBar
-                            when (sendState) {
-                                RoomDisplay.SendState.Ready -> {
-                                    RelayService.startRound(context, roomId, text)
+                            // Round sedang berjalan (di room ini / di
+                            // room lain) hanya menentukan TEKS
+                            // pemberitahuan — bukan boleh/tidaknya kirim.
+                            val roundBusy = currentRoom?.roundStatus ==
+                                RelayRoom.RoundStatus.RUNNING || serviceRunning
+                            scope.launch {
+                                val sent = runCatching {
+                                    withContext(Dispatchers.IO) {
+                                        manager.sendAdminMessage(roomId, text)
+                                    }
+                                }.getOrNull() != null
+                                if (sent) {
+                                    RelayService.drainQueue(context)
                                     message = TextFieldValue("")
-                                    notice = "Pesan dikirim — balasan anggota muncul di sini."
-                                    scope.launch { refresh() }
+                                    notice = if (roundBusy) {
+                                        "Pesan masuk antrean — dijawab " +
+                                            "setelah balasan yang berjalan selesai."
+                                    } else {
+                                        "Pesan dikirim — balasan anggota muncul di sini."
+                                    }
+                                } else {
+                                    notice = "Gagal mengirim pesan."
                                 }
-                                RoomDisplay.SendState.OwnRoundRunning,
-                                is RoomDisplay.SendState.OtherRoundRunning -> {
-                                    notice = RoomDisplay.blockedExplanation(sendState)
-                                }
-                                RoomDisplay.SendState.EmptyMessage -> Unit
+                                runCatching { refresh() }
                             }
                         },
                         onPlusClick = { showPlusMenu = true },
@@ -833,6 +850,16 @@ private fun MemberCard(item: RoomDisplay.RoomMessageItem.MemberMessage) {
                     text = item.text,
                     style = MaterialTheme.typography.bodyMedium,
                 )
+                // v1.0.19: kartu file hasil giliran ini — nama +
+                // ukuran; ketuk → buka (lokal) / unduh dulu lalu buka
+                // (tautan jarak jauh). Tanpa file = tanpa kartu.
+                if (item.files.isNotEmpty()) {
+                    Spacer(modifier = Modifier.height(8.dp))
+                    item.files.forEach { file ->
+                        AttachedFileCard(file = file)
+                        Spacer(modifier = Modifier.height(6.dp))
+                    }
+                }
                 Text(
                     text = item.clock,
                     style = MaterialTheme.typography.bodySmall,
@@ -844,6 +871,167 @@ private fun MemberCard(item: RoomDisplay.RoomMessageItem.MemberMessage) {
                 )
             }
         }
+    }
+}
+
+/**
+ * Kartu file hasil giliran (v1.0.19) — lencana ekstensi + nama +
+ * ukuran ("Tautan unduh" bila ukuran belum diketahui). Ketuk:
+ * - file lokal → buka via RealFileRepository.openFile (pola v1.0.8:
+ *   .apk tanpa izin "Install aplikasi tak dikenal" diarahkan ke
+ *   Settings, bukan toast gagal generik);
+ * - tautan jarak jauh → unduh dulu ke folder "Muse Hub" (jadi ikut
+ *   masuk menu File Download), lalu buka. Selama mengunduh, kartu
+ *   menampilkan spinner + "Mengunduh…" dan tidak bisa diketuk lagi.
+ */
+@Composable
+private fun AttachedFileCard(file: RelayRoom.AttachedFile) {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    var downloading by remember { mutableStateOf(false) }
+    val ext = file.name.substringAfterLast('.', "")
+        .uppercase().take(4).ifBlank { "FILE" }
+    val sizeLabel = file.sizeBytes?.let { formatFileSize(it) }
+        ?: if (file.isRemote) "Tautan unduh" else "—"
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(10.dp))
+            .background(MaterialTheme.colorScheme.surfaceVariant)
+            .clickable(enabled = !downloading) {
+                scope.launch {
+                    openAttachedFile(context, file) { downloading = it }
+                }
+            }
+            .padding(horizontal = 10.dp, vertical = 8.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Box(
+            modifier = Modifier
+                .size(36.dp)
+                .clip(RoundedCornerShape(8.dp))
+                .background(relayGradient),
+            contentAlignment = Alignment.Center,
+        ) {
+            Text(
+                text = ext,
+                style = MaterialTheme.typography.labelSmall,
+                fontWeight = FontWeight.Bold,
+                color = Color.White,
+            )
+        }
+        Spacer(modifier = Modifier.width(10.dp))
+        Column(modifier = Modifier.weight(1f)) {
+            Text(
+                text = file.name,
+                style = MaterialTheme.typography.bodyMedium,
+                fontWeight = FontWeight.Bold,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+            Text(
+                text = if (downloading) "Mengunduh…" else sizeLabel,
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
+        if (downloading) {
+            CircularProgressIndicator(
+                modifier = Modifier.size(20.dp),
+                strokeWidth = 2.dp,
+            )
+        } else {
+            Text(
+                text = if (file.isRemote) "Unduh" else "Buka",
+                style = MaterialTheme.typography.labelMedium,
+                fontWeight = FontWeight.Bold,
+                color = MaterialTheme.colorScheme.primary,
+            )
+        }
+    }
+}
+
+/**
+ * Buka satu kartu file (v1.0.19) — dipanggil dari [AttachedFileCard].
+ * Lokal: openFile langsung; bila id "file:<path>" tidak cocok dengan
+ * entri hasil scan (API 29+: MediaStore memakai id "ms:<rowId>"),
+ * fallback ke entri hasil scan dengan nama yang sama.
+ * Jarak jauh: unduh dulu ke folder "Muse Hub"
+ * ([DownloadSaver.downloadUrlToDownloads], streaming, maks
+ * 200 MB), lalu openFile dengan nama hasil unduhan. [onDownloading]
+ * dipanggil true/false selama mengunduh (untuk spinner kartu).
+ * Toast hanya untuk kegagalan / izin install — sukses diam saja
+ * (aplikasi penangan langsung terbuka).
+ */
+private suspend fun openAttachedFile(
+    context: Context,
+    file: RelayRoom.AttachedFile,
+    onDownloading: (Boolean) -> Unit,
+) {
+    val repository = RealFileRepository(context)
+    if (file.isLocal) {
+        var result = repository.openFile("file:${file.localPath}")
+        if (result == OpenFileResult.Failed) {
+            // Fallback: file sudah terdaftar di MediaStore (API 29+)
+            // dengan id "ms:<rowId>" — buka lewat entri hasil scan
+            // yang namanya sama.
+            val scannedId = runCatching {
+                repository.listFiles(null)
+                    .firstOrNull { it.name == file.name }?.id
+            }.getOrNull()
+            if (scannedId != null) result = repository.openFile(scannedId)
+        }
+        handleOpenResult(context, result, file.name)
+        return
+    }
+    val url = file.downloadUrl ?: return
+    onDownloading(true)
+    val savedName = try {
+        withContext(Dispatchers.IO) {
+            DownloadSaver.downloadUrlToDownloads(context, url, file.name)
+        }
+    } finally {
+        onDownloading(false)
+    }
+    if (savedName == null) {
+        Toast.makeText(
+            context,
+            "Gagal mengunduh ${file.name} — periksa koneksi internet",
+            Toast.LENGTH_SHORT,
+        ).show()
+        return
+    }
+    // savedName = nama AKHIR yang tersimpan (bisa berbeda bila nama
+    // sudah dipakai); openFile mencocokkan nama via findEntry.
+    handleOpenResult(
+        context, repository.openFile(savedName), file.name,
+        downloaded = true,
+    )
+}
+
+/** Toast hanya untuk kegagalan / izin install — sukses diam saja. */
+private fun handleOpenResult(
+    context: Context,
+    result: OpenFileResult,
+    displayName: String,
+    downloaded: Boolean = false,
+) {
+    when (result) {
+        OpenFileResult.Opened -> Unit
+        OpenFileResult.NeedsInstallPermission -> Toast.makeText(
+            context,
+            "Izinkan 'Install aplikasi tak dikenal' untuk Muse Hub, lalu ketuk lagi",
+            Toast.LENGTH_LONG,
+        ).show()
+        OpenFileResult.Failed -> Toast.makeText(
+            context,
+            if (downloaded) {
+                "File terunduh — buka dari menu File Download"
+            } else {
+                "Tidak bisa membuka $displayName di perangkat ini"
+            },
+            Toast.LENGTH_SHORT,
+        ).show()
     }
 }
 

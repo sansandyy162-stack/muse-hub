@@ -383,6 +383,35 @@ class RoomStoreManagerTest {
         assertNull(manager.appendMessage("room_tidak_ada", "admin", "halo"))
     }
 
+    @Test
+    fun appendMessage_denganKartuFile_tersimpanDanTerbacaKembali() {
+        val room = manager.createRoom("R File", true, now = 1000L)
+        val files = listOf(
+            RelayRoom.AttachedFile(
+                name = "Laporan.pdf",
+                downloadUrl = "https://files.contoh.id/laporan.pdf",
+            ),
+            RelayRoom.AttachedFile(
+                name = "hasil-agen.pdf",
+                sizeBytes = 1234L,
+                localPath = "/storage/emulated/0/Download/Muse Hub/hasil-agen.pdf",
+            ),
+        )
+        val updated = manager.appendMessage(
+            room.id, "acc_dhy", "Selesai.", round = 1, files = files, now = 2000L,
+        )
+        assertNotNull(updated)
+        val entry = updated!!.transcript.last()
+        assertEquals(files, entry.files)
+
+        // Baca ulang dari store baru di file yang sama: kartu file
+        // bertahan (persistensi JSON), dan entri lama tanpa kunci
+        // "files" tetap terbaca sebagai tanpa kartu.
+        val fresh = RoomStore(file).getRoom(room.id)!!
+        assertEquals(files, fresh.transcript.last().files)
+        assertEquals(emptyList<RelayRoom.AttachedFile>(), fresh.transcript.first().files)
+    }
+
     // ------------------------------------------------------------------
     // Thread: penanda lokal, URL, dan penjaga node_id (R2)
     // ------------------------------------------------------------------

@@ -7,6 +7,11 @@ import android.os.Build
 import android.os.Environment
 import android.provider.MediaStore
 import java.io.File
+import java.io.OutputStream
+import java.net.HttpURLConnection
+import java.net.URL
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 
 /**
  * Menyimpan byte ke folder Downloads perangkat — dipanen dari
@@ -92,6 +97,164 @@ object DownloadSaver {
             true
         } catch (e: Exception) {
             false
+        }
+    }
+
+    /** Batas ukuran unduh tautan jarak jauh (200 MB — jangan sedot video raksasa tanpa sengaja). */
+    const val MAX_REMOTE_DOWNLOAD_BYTES = 200L * 1024L * 1024L
+
+    /**
+     * Unduh [url] ke subfolder "Muse Hub" di Downloads — STREAMING
+     * (tidak memuat seluruh file ke memori), dipakai kartu file jarak
+     * jauh di room relay (v1.0.19): tautan file di balasan agen
+     * diunduh dulu ke folder ini (jadi ikut masuk menu File Download),
+     * baru dibuka via `RealFileRepository.openFile`.
+     *
+     * Return nama file AKHIR yang tersimpan (sudah disanitasi), atau
+     * null bila gagal (HTTP bukan 200 / timeout / dibatalkan /
+     * ukuran melebihi [MAX_REMOTE_DOWNLOAD_BYTES]). File setengah
+     * jadi dihapus pada segala kegagalan. [onProgress] dipanggil
+     * di thread pemanggil (terunduh, total; total -1 bila server
+     * tidak mengirim Content-Length).
+     */
+    suspend fun downloadUrlToDownloads(
+        context: Context,
+        url: String,
+        filename: String,
+        onProgress: (downloadedBytes: Long, totalBytes: Long) -> Unit = { _, _ -> },
+    ): String? {
+        var connection: HttpURLConnection? = null
+        return try {
+            connection = (URL(url).openConnection() as HttpURLConnection).apply {
+                requestMethod = "GET"
+                instanceFollowRedirects = true
+                connectTimeout = 15_000
+                readTimeout = 30_000
+            }
+            if (connection.responseCode != HttpURLConnection.HTTP_OK) return null
+            val total = connection.contentLengthLong
+            if (total > MAX_REMOTE_DOWNLOAD_BYTES) return null
+            val mimeType = RealFileRepository.mimeTypeFor(filename) ?: "*/*"
+            val safeName = sanitizeFilename(filename, mimeType)
+            // Kedua jalur mengembalikan NAMA AKHIR yang tersimpan
+            // (bisa berbeda dari safeName bila nama sudah dipakai —
+            // File API meng-uniquify, MediaStore bisa menambah
+            // suffix) — pemanggil membuka file dengan nama ini.
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                streamToMediaStore(context, connection, safeName, mimeType, onProgress)
+            } else {
+                streamToFileApi(connection, safeName, onProgress)
+            }
+        } catch (e: Exception) {
+            null
+        } finally {
+            runCatching { connection?.disconnect() }
+        }
+    }
+
+    /** Salin isi koneksi ke MediaStore (API 29+) dengan progres. Return nama akhir yang tersimpan, atau null bila gagal. */
+    private suspend fun streamToMediaStore(
+        context: Context,
+        connection: HttpURLConnection,
+        filename: String,
+        mimeType: String,
+        onProgress: (Long, Long) -> Unit,
+    ): String? {
+        val total = connection.contentLengthLong
+        val values = ContentValues().apply {
+            put(MediaStore.MediaColumns.DISPLAY_NAME, filename)
+            put(MediaStore.MediaColumns.MIME_TYPE, mimeType)
+            put(MediaStore.MediaColumns.RELATIVE_PATH, MUSE_HUB_RELATIVE_PATH)
+            put(MediaStore.MediaColumns.IS_PENDING, 1)
+        }
+        val uri = context.contentResolver.insert(
+            MediaStore.Downloads.EXTERNAL_CONTENT_URI, values,
+        ) ?: return null
+        return try {
+            context.contentResolver.openOutputStream(uri)?.use { output ->
+                copyStream(connection, output, total, onProgress)
+            } ?: return null
+            val done = ContentValues().apply {
+                put(MediaStore.MediaColumns.IS_PENDING, 0)
+            }
+            context.contentResolver.update(uri, done, null, null)
+            // MediaStore bisa menambah suffix bila nama sudah dipakai
+            // — baca kembali DISPLAY_NAME yang sesungguhnya.
+            runCatching {
+                context.contentResolver.query(
+                    uri,
+                    arrayOf(MediaStore.MediaColumns.DISPLAY_NAME),
+                    null, null, null,
+                )?.use { cursor ->
+                    if (cursor.moveToFirst()) {
+                        cursor.getString(0)?.takeIf { it.isNotBlank() }
+                    } else {
+                        null
+                    }
+                }
+            }.getOrNull() ?: filename
+        } catch (e: Exception) {
+            runCatching { context.contentResolver.delete(uri, null, null) }
+            null
+        }
+    }
+
+    /** Salin isi koneksi ke file langsung (API < 29) dengan progres. Return nama akhir yang tersimpan, atau null bila gagal. */
+    private suspend fun streamToFileApi(
+        connection: HttpURLConnection,
+        filename: String,
+        onProgress: (Long, Long) -> Unit,
+    ): String? {
+        val total = connection.contentLengthLong
+        val dir = File(
+            Environment.getExternalStoragePublicDirectory(
+                Environment.DIRECTORY_DOWNLOADS,
+            ),
+            MUSE_HUB_SUBDIR,
+        )
+        if (!dir.exists() && !dir.mkdirs()) return null
+        val target = uniqueFile(dir, filename)
+        return try {
+            target.outputStream().use { output ->
+                copyStream(connection, output, total, onProgress)
+            }
+            target.name
+        } catch (e: Exception) {
+            runCatching { target.delete() }
+            null
+        }
+    }
+
+    /** Salin byte koneksi → output dengan progres (throttle 200 ms). */
+    private suspend fun copyStream(
+        connection: HttpURLConnection,
+        output: OutputStream,
+        total: Long,
+        onProgress: (Long, Long) -> Unit,
+    ) {
+        val buffer = ByteArray(8 * 1024)
+        var downloaded = 0L
+        var lastReportAt = 0L
+        connection.inputStream.use { input ->
+            while (true) {
+                currentCoroutineContext().ensureActive()
+                val read = input.read(buffer)
+                if (read < 0) break
+                output.write(buffer, 0, read)
+                downloaded += read
+                if (total > 0 && downloaded > total) {
+                    throw IllegalStateException("Unduhan melebihi ukuran yang dijanjikan.")
+                }
+                val now = System.currentTimeMillis()
+                if (now - lastReportAt >= 200L) {
+                    lastReportAt = now
+                    onProgress(downloaded, total)
+                }
+            }
+        }
+        onProgress(downloaded, total)
+        if (total > 0 && downloaded != total) {
+            throw IllegalStateException("Unduhan tidak lengkap.")
         }
     }
 

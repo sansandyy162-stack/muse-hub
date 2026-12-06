@@ -52,6 +52,7 @@ import com.masdien.musehub.core.ServerActionTokenProvider
 import com.masdien.musehub.core.CrashLog
 import com.masdien.musehub.core.UpdateChecker
 import com.masdien.musehub.core.relay.RelayRoomManager
+import com.masdien.musehub.core.relay.RelayService
 import com.masdien.musehub.core.store.DashboardStore
 import com.masdien.musehub.model.Account
 import com.masdien.musehub.ui.chat.ChatActivity
@@ -107,6 +108,19 @@ class MainActivity : ComponentActivity() {
             autoSleepScheduler = AutoSleep.Scheduler(applicationContext, foregroundSlotId = null)
         }
         autoSleepScheduler?.start()
+        // v1.0.19: antrean pesan relay yang tertunda (mis. aplikasi
+        // ditutup saat round berjalan) diproses saat aplikasi dibuka
+        // lagi. Pengecekan dulu (hasAnyPending) supaya tidak ada
+        // service foreground yang dinyalakan tanpa alasan bila
+        // antrean kosong; drainQueue sendiri idempotent.
+        kotlin.concurrent.thread(name = "relay-drain-check", start = true) {
+            runCatching {
+                val manager = RelayRoomManager.forContext(applicationContext)
+                if (manager.hasAnyPending()) {
+                    RelayService.drainQueue(applicationContext)
+                }
+            }
+        }
     }
 
     override fun onPause() {

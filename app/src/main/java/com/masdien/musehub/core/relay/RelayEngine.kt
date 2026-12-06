@@ -1,6 +1,9 @@
 package com.masdien.musehub.core.relay
 
 import android.content.Context
+import android.os.Environment
+import com.masdien.musehub.core.DownloadSaver
+import java.io.File
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 
@@ -46,6 +49,13 @@ import java.util.concurrent.atomic.AtomicInteger
 class RelayEngine(
     private val manager: RelayRoomManager,
     private val sender: RelayMemberSender,
+    /**
+     * Folder unduhan "Muse Hub" untuk deteksi file hasil giliran
+     * (v1.0.19 — [TurnFileDetector]). null = tidak ada deteksi
+     * snapshot (hanya tautan di teks balasan); disuntik supaya
+     * unit test JVM bisa memakai folder temp.
+     */
+    private val downloadsDir: File? = null,
 ) {
 
     companion object {
@@ -67,9 +77,16 @@ class RelayEngine(
         /** Jalan masuk produksi (manager + pengirim native asli). */
         fun forContext(context: Context): RelayEngine {
             val appContext = context.applicationContext
+            val downloadsDir = File(
+                Environment.getExternalStoragePublicDirectory(
+                    Environment.DIRECTORY_DOWNLOADS,
+                ),
+                DownloadSaver.MUSE_HUB_SUBDIR,
+            )
             return RelayEngine(
                 RelayRoomManager.forContext(appContext),
                 NativeRelayMemberSender(appContext),
+                downloadsDir = downloadsDir,
             )
         }
 
@@ -236,12 +253,20 @@ class RelayEngine(
      * (klien native tidak menyediakan pembatalan streaming) — stop
      * di tengah siaran paralel praktis hanya mencegah giliran yang
      * belum sempat dimulai.
+     *
+     * [recordAdminMessage] = true (default): pesan admin dicatat ke
+     * transkrip di awal round (jalan lama — pesan dikirim saat tidak
+     * ada round berjalan). false: pesan SUDAH dicatat pemanggil
+     * ([RelayRoomManager.sendAdminMessage] — jalan antrean v1.0.19:
+     * pesan tampil di transkrip sejak dikirim, jauh sebelum round-nya
+     * jalan) — JANGAN dicatat dua kali.
      */
     fun startRound(
         roomId: String,
         adminMessage: String,
         maxTurns: Int = DEFAULT_MAX_TURNS,
         listener: RelayRoundListener? = null,
+        recordAdminMessage: Boolean = true,
     ): RelayRoundResult {
         require(adminMessage.isNotBlank()) { "Pesan admin tidak boleh kosong." }
         require(maxTurns >= 1) { "maxTurns minimal 1." }
@@ -267,10 +292,14 @@ class RelayEngine(
         manager.setRoundStatus(roomId, RelayRoom.RoundStatus.RUNNING)
         // Pesan admin dicatat SEKALI di transkrip (bukan per anggota),
         // supaya rekaman round lengkap dan prompt tiap anggota sudah
-        // membawa pesan ini lewat riwayat.
-        manager.appendMessage(
-            roomId, RelayRoom.SENDER_ADMIN, adminMessage, round = roundNumber,
-        )
+        // membawa pesan ini lewat riwayat — KECUALI pemanggil sudah
+        // mencatatnya (jalan antrean v1.0.19: pesan tampil di
+        // transkrip sejak dikirim, sebelum round-nya jalan).
+        if (recordAdminMessage) {
+            manager.appendMessage(
+                roomId, RelayRoom.SENDER_ADMIN, adminMessage, round = roundNumber,
+            )
+        }
         // Sasaran = semua anggota (broadcast) atau hanya yang
         // di-@mention; dibatasi [maxTurns] anggota per round.
         val targets = parseMentionTargets(
@@ -279,6 +308,10 @@ class RelayEngine(
         val turnsDone = AtomicInteger(0)
         val roomGone = AtomicBoolean(false)
         var stopped = false
+        // v1.0.19: SATU detektor file untuk round ini (dipakai bersama
+        // semua giliran paralel) — satu file lokal hanya diklaim satu
+        // giliran, tidak muncul di dua kartu sekaligus.
+        val fileDetector = TurnFileDetector(downloadsDir)
         try {
             if (stopRequested.get()) {
                 stopped = true
@@ -300,6 +333,7 @@ class RelayEngine(
                             listener = listener,
                             turnsDone = turnsDone,
                             roomGone = roomGone,
+                            fileDetector = fileDetector,
                         )
                     }.apply { name = "relay-turn-$roomId-${member.slotId}" }
                 }
@@ -361,6 +395,7 @@ class RelayEngine(
         listener: RelayRoundListener?,
         turnsDone: AtomicInteger,
         roomGone: AtomicBoolean,
+        fileDetector: TurnFileDetector,
     ) {
         val room = manager.getRoom(roomId)
         if (room == null) {
@@ -374,6 +409,9 @@ class RelayEngine(
             room, member.slotId, adminMessage, names, roundNumber,
         )
         listener?.onTurnStarted(roomId, member.slotId, turnNumber)
+        // v1.0.19: potret folder unduhan SEBELUM giliran — file yang
+        // muncul selama giliran ini dilampirkan ke entri giliran ini.
+        val filesBefore = fileDetector.snapshot()
         val result = try {
             sender.sendTurn(member.slotId, prompt) { partial ->
                 listener?.onTurnProgress(roomId, member.slotId, partial)
@@ -383,15 +421,29 @@ class RelayEngine(
             // ubah jadi kegagalan tercatat.
             RelayTurnResult.Failed(e.message ?: e.javaClass.simpleName)
         }
+        // v1.0.19: file hasil giliran — tautan di teks balasan + file
+        // baru di folder unduhan selama giliran. Giliran gagal tidak
+        // menghasilkan file (tidak ada teks balasan untuk dipindai).
+        val attachedFiles: List<RelayRoom.AttachedFile> = when (result) {
+            is RelayTurnResult.Replied ->
+                fileDetector.detect(result.text, filesBefore)
+            is RelayTurnResult.ApprovalDenied ->
+                fileDetector.detect(result.partialText, filesBefore)
+            is RelayTurnResult.Failed -> emptyList()
+        }
         // Catat hasil ke transkrip. appendMessage mengembalikan null
         // bila room dihapus di tengah jalan — tandai, jangan crash.
         // (RoomStore.addTranscriptEntry @Synchronized, jadi penulisan
         // dari thread-thread paralel tidak saling menimpa.)
-        fun record(senderId: String, text: String): Boolean =
-            manager.appendMessage(roomId, senderId, text, round = roundNumber) != null
+        fun record(
+            senderId: String,
+            text: String,
+            files: List<RelayRoom.AttachedFile> = emptyList(),
+        ): Boolean =
+            manager.appendMessage(roomId, senderId, text, round = roundNumber, files = files) != null
         when (result) {
             is RelayTurnResult.Replied -> {
-                if (!record(member.slotId, result.text)) {
+                if (!record(member.slotId, result.text, attachedFiles)) {
                     roomGone.set(true)
                 }
                 result.approvalDenied?.let { summary ->
@@ -405,7 +457,7 @@ class RelayEngine(
             }
             is RelayTurnResult.ApprovalDenied -> {
                 if (result.partialText.isNotBlank()) {
-                    record(member.slotId, result.partialText)
+                    record(member.slotId, result.partialText, attachedFiles)
                 }
                 record(
                     RelayRoom.SENDER_ADMIN,
