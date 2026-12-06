@@ -252,7 +252,7 @@ class MuseNoiseClient(
     override fun sendAndStreamReplyDetailed(
         getCreds: (forceRefresh: Boolean) -> NativeOutcome<MuseGatewayCreds>,
         prompt: String,
-        onProgress: ((String) -> Unit)? = null,
+        onProgress: ((String) -> Unit)?,
     ): StreamReplyResult {
         val connectStart = clock.nowMillis()
         val connect = connectNoiseDetailed(getCreds)
@@ -373,9 +373,9 @@ class MuseNoiseClient(
         getCreds: (forceRefresh: Boolean) -> NativeOutcome<MuseGatewayCreds>,
         approvalId: String,
         decision: String,
-        expectedMessageRevision: Long? = null,
-        allowAlwaysScope: String? = null,
-        onProgress: ((String) -> Unit)? = null,
+        expectedMessageRevision: Long?,
+        allowAlwaysScope: String?,
+        onProgress: ((String) -> Unit)?,
     ): StreamReplyResult {
         val cleanId = approvalId.trim()
         if (!MuseApproval.isValidApprovalId(cleanId)) {

@@ -220,6 +220,7 @@ class MuseNoiseStep5FixTest {
                 NativeOutcome.Ok(dummyCreds())
             },
             prompt = "OK",
+            onProgress = null,
         )
         serverThread.join(15_000)
         assertNull(server.error?.let { "server error: $it" }, server.error)
@@ -259,6 +260,7 @@ class MuseNoiseStep5FixTest {
                 NativeOutcome.Ok(dummyCreds())
             },
             prompt = "OK",
+            onProgress = null,
         )
         serverThread.join(15_000)
         assertNull(server.error?.let { "server error: $it" }, server.error)
@@ -305,6 +307,7 @@ class MuseNoiseStep5FixTest {
         val result = client.sendAndStreamReplyDetailed(
             { NativeOutcome.Ok(dummyCreds("https://hatch.metaaivm.com")) },
             "OK",
+            null,
         )
         assertTrue("expected Fallback, got ${result.outcome}", result.outcome is NativeOutcome.FallbackWebView)
         assertEquals(-1, result.attemptIndex)
@@ -328,6 +331,7 @@ class MuseNoiseStep5FixTest {
         val result = client.sendAndStreamReplyDetailed(
             { NativeOutcome.Ok(dummyCreds()) },
             "OK",
+            null,
         )
         assertTrue("expected Fallback, got ${result.outcome}", result.outcome is NativeOutcome.FallbackWebView)
         assertEquals(-1, result.attemptIndex)
