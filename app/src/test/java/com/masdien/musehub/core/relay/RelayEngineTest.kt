@@ -761,6 +761,114 @@ class RelayEngineTest {
     }
 
     // ------------------------------------------------------------------
+    // v1.0.20 — balasan (reply) + lampiran
+    // ------------------------------------------------------------------
+
+    @Test
+    fun `balasanKeJawabanAgen_hanyaAgenItuYangMenjawab_tanpaMention`() {
+        val room = makeRoom()
+        // Dhy (acc_dhy) sudah menjawab di round sebelumnya.
+        val firstEngine = RelayEngine(manager, FakeSender())
+        firstEngine.startRound(room.id, "Halo semua.", maxTurns = 3)
+        val dhyEntry = manager.getRoom(room.id)!!.transcript
+            .first { it.sender == "acc_dhy" }
+        // Admin membalas jawaban Dhy — tanpa @mention apa pun.
+        val sender = FakeSender()
+        val engine = RelayEngine(manager, sender)
+        val result = engine.startRound(
+            room.id, "Jelaskan lebih lanjut.",
+            maxTurns = 3,
+            replyToSlotId = "acc_dhy",
+            replyToText = dhyEntry.text.take(200),
+        )
+        assertEquals(RelayRoundOutcome.COMPLETED, result.outcome)
+        assertEquals(1, result.turnsCompleted)
+        assertEquals(listOf("acc_dhy"), sender.calls)
+        // Prompt membawa kutipan + penegasan satu-satunya yang dituju.
+        val prompt = sender.prompts.getValue("acc_dhy")
+        assertTrue(prompt.contains("Konteks balasan"))
+        assertTrue(prompt.contains("Dhy Asli"))
+        assertTrue(prompt.contains(dhyEntry.text.take(200)))
+        assertTrue(prompt.contains("satu-satunya anggota yang dituju"))
+    }
+
+    @Test
+    fun `balasanKePesanAdmin_broadcastSepertiPesanBiasa`() {
+        val room = makeRoom()
+        val sender = FakeSender()
+        val engine = RelayEngine(manager, sender)
+        // replyToSlotId null (balasan ke pesan admin) + tanpa mention
+        // → broadcast ke semua anggota.
+        val result = engine.startRound(
+            room.id, "Lanjutkan.",
+            maxTurns = 3,
+            replyToSlotId = null,
+            replyToText = "Halo semua.",
+        )
+        assertEquals(RelayRoundOutcome.COMPLETED, result.outcome)
+        assertEquals(3, result.turnsCompleted)
+        assertEquals(
+            setOf("acc_dhy", "acc_elio", "acc_myon"),
+            sender.calls.toSet(),
+        )
+    }
+
+    @Test
+    fun `balasanKeSlotBukanAnggota_jatuhKeAturanMention`() {
+        val room = makeRoom()
+        val sender = FakeSender()
+        val engine = RelayEngine(manager, sender)
+        val result = engine.startRound(
+            room.id, "@Elio tolong cek.",
+            maxTurns = 3,
+            replyToSlotId = "acc_99",
+            replyToText = "kutipan",
+        )
+        assertEquals(RelayRoundOutcome.COMPLETED, result.outcome)
+        assertEquals(listOf("acc_elio"), sender.calls)
+    }
+
+    @Test
+    fun `lampiranMasukKonteksPrompt_denganBatasJujur`() {
+        val room = makeRoom()
+        val sender = FakeSender()
+        val engine = RelayEngine(manager, sender)
+        val result = engine.startRound(
+            room.id, "Lihat file ini.",
+            maxTurns = 1,
+            attachmentNote = "Lampiran: foto.jpg (gambar, 1,2 MB)",
+        )
+        assertEquals(RelayRoundOutcome.COMPLETED, result.outcome)
+        val prompt = sender.prompts.getValue("acc_dhy")
+        assertTrue(prompt.contains("Lampiran: foto.jpg (gambar, 1,2 MB)"))
+        // Batas jujur: jalur native tidak punya input gambar/file.
+        assertTrue(prompt.contains("TIDAK menerima isi file/gambarnya langsung"))
+    }
+
+    @Test
+    fun `lampiranTanpaCaption_catatanTidakDiduplikasiDiPrompt`() {
+        val room = makeRoom()
+        val sender = FakeSender()
+        val engine = RelayEngine(manager, sender)
+        // Caption kosong → teks antrean = catatan lampiran; blok
+        // lampiran dilewati supaya info tidak muncul sebagai blok
+        // "Lampiran admin:" terpisah dari pesan admin itu sendiri.
+        // (Catatan BOLEH muncul 2x secara sah: di "Pesan Admin" dan di
+        // ringkasan rollover percakapan terakhir — itu bukan duplikasi
+        // blok lampiran.)
+        val note = "Lampiran: doc.pdf (file, 300 KB)"
+        val result = engine.startRound(
+            room.id, note,
+            maxTurns = 1,
+            attachmentNote = note,
+        )
+        assertEquals(RelayRoundOutcome.COMPLETED, result.outcome)
+        val prompt = sender.prompts.getValue("acc_dhy")
+        assertFalse(prompt.contains("Lampiran admin:"))
+        assertFalse(prompt.contains("TIDAK menerima isi file"))
+    }
+
+    // ------------------------------------------------------------------
     // Isolasi kegagalan paralel v1.0.15 (kasus live Elio, 6 Des 13:41)
     // ------------------------------------------------------------------
 

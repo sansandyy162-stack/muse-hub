@@ -338,4 +338,53 @@ class MessageQueueTest {
         assertFalse(sender.calls.any { it.second == "PESAN-BERHENTI" })
         assertFalse(sender.calls.any { it.second == "PESAN-SISA" })
     }
+
+    // ------------------------------------------------------------------
+    // v1.0.20 — balasan lewat antrean (drainer meneruskan sasaran)
+    // ------------------------------------------------------------------
+
+    @Test
+    fun `drainer_balasanHanyaDijawabAgenYangDibalas`() {
+        val room = makeRoom()
+        // Dhy (acc_dhy) menjawab dulu (round langsung).
+        val firstEngine = RelayEngine(manager, FakeSender())
+        firstEngine.startRound(room.id, "Halo semua.", maxTurns = 3)
+        val dhyEntry = manager.getRoom(room.id)!!.transcript
+            .first { it.sender == "acc_dhy" }
+        // Admin membalas jawaban Dhy — masuk antrean, lalu dikuras.
+        manager.sendAdminMessage(
+            room.id, "Jelaskan lagi.",
+            replyToId = dhyEntry.id,
+            replyToSlotId = "acc_dhy",
+            replyToText = dhyEntry.text.take(200),
+        )
+        val drainerSender = FakeSender()
+        val drainer = MessageQueueDrainer(
+            manager, RelayEngine(manager, drainerSender),
+        )
+        assertEquals(1, drainer.drain())
+        // Hanya Dhy yang dipanggil untuk balasan itu.
+        assertEquals(listOf("acc_dhy" to "Jelaskan lagi."), drainerSender.calls)
+    }
+
+    @Test
+    fun `drainer_balasanKePesanAdmin_broadcastSepertiBiasa`() {
+        val room = makeRoom()
+        // Balasan ke pesan admin (replyToSlotId null) = broadcast.
+        manager.sendAdminMessage(
+            room.id, "Lanjutkan.",
+            replyToId = "msg_admin_lama",
+            replyToSlotId = null,
+            replyToText = "Halo semua.",
+        )
+        val drainerSender = FakeSender()
+        val drainer = MessageQueueDrainer(
+            manager, RelayEngine(manager, drainerSender),
+        )
+        assertEquals(1, drainer.drain())
+        assertEquals(
+            setOf("acc_dhy", "acc_elio", "acc_myon"),
+            drainerSender.calls.map { it.first }.toSet(),
+        )
+    }
 }

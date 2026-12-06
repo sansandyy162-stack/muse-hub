@@ -126,6 +126,12 @@ class RelayRoomManager(
         /** Jumlah anggota minimum room relay (lihat keputusan di atas). */
         const val MIN_MEMBERS = 2
 
+        /** Panjang maksimum kutipan pesan yang dibalas (v1.0.20). */
+        const val MAX_REPLY_QUOTE_LENGTH = 200
+
+        /** Panjang maksimum catatan lampiran untuk prompt (v1.0.20). */
+        const val MAX_ATTACHMENT_NOTE_LENGTH = 500
+
         /** Jalan masuk produksi (baca akun login + nama terdeteksi live). */
         fun forContext(context: Context): RelayRoomManager {
             val appContext = context.applicationContext
@@ -550,17 +556,50 @@ class RelayRoomManager(
      * "tunggu round selesai dulu" di mana pun. Round berikutnya
      * (langsung, atau begitu round yang berjalan selesai, lewat
      * [MessageQueueDrainer]) mengambil pesan ini dari antrean.
-     * Teks kosong ditolak ([IllegalArgumentException]); room tidak
-     * ada = null.
+     *
+     * v1.0.20 — balasan + lampiran:
+     * - [replyToId]/[replyToSlotId]/[replyToText]: pesan ini membalas
+     *   entri [replyToId]. Bila yang dibalas jawaban anggota,
+     *   [replyToSlotId] = slot anggota itu — round berikutnya HANYA
+     *   dijawab anggota itu (tanpa @mention). Balasan ke pesan
+     *   admin/sistem: [replyToSlotId] null → broadcast biasa.
+     *   [replyToSlotId] yang bukan anggota room diabaikan (broadcast).
+     * - [attachments]: lampiran gambar/file yang dikirim admin
+     *   (sudah tersimpan di folder "Muse Hub" oleh UI — lihat
+     *   [RelayRoom.AttachedFile]). Pesan BOLEH berteks kosong bila
+     *   ada lampiran; teks antrean ([RelayRoom.PendingMessage.text])
+     *   memakai caption, atau [attachmentNote] bila caption kosong.
+     * - [attachmentNote]: catatan lampiran untuk konteks prompt,
+     *   mis. "Lampiran: foto.jpg (gambar, 1,2 MB)".
+     * Teks kosong TANPA lampiran ditolak ([IllegalArgumentException]);
+     * room tidak ada = null.
      */
     fun sendAdminMessage(
         roomId: String,
         text: String,
+        replyToId: String? = null,
+        replyToSlotId: String? = null,
+        replyToText: String? = null,
+        attachments: List<RelayRoom.AttachedFile> = emptyList(),
+        attachmentNote: String? = null,
         now: Long = System.currentTimeMillis(),
     ): RelayRoom.Room? {
         val cleanText = text.trim()
-        require(cleanText.isNotBlank()) { "Pesan tidak boleh kosong." }
+        require(cleanText.isNotBlank() || attachments.isNotEmpty()) {
+            "Pesan tidak boleh kosong."
+        }
         val room = store.getRoom(roomId) ?: return null
+        // Balasan hanya menarget anggota room; slot asing = broadcast.
+        val cleanReplySlot = replyToSlotId
+            ?.takeIf { slot -> room.members.any { it.slotId == slot } }
+        val cleanNote = attachmentNote?.trim()?.take(MAX_ATTACHMENT_NOTE_LENGTH)
+            ?.takeIf { it.isNotBlank() }
+        // Teks antrean tidak boleh kosong (aturan parse PendingMessage)
+        // — caption kosong + lampiran memakai catatan lampiran.
+        val displayText = cleanText.ifBlank { cleanNote.orEmpty() }
+        require(displayText.isNotBlank()) { "Pesan tidak boleh kosong." }
+        val quote = replyToText?.trim()?.take(MAX_REPLY_QUOTE_LENGTH)
+            ?.takeIf { it.isNotBlank() }
         return store.appendAndEnqueue(
             roomId,
             RelayRoom.TranscriptEntry(
@@ -568,11 +607,18 @@ class RelayRoomManager(
                 sender = RelayRoom.SENDER_ADMIN,
                 text = cleanText,
                 timestamp = now,
+                files = attachments,
+                replyToId = replyToId,
+                replyToSlotId = cleanReplySlot,
+                replyToText = quote,
             ),
             RelayRoom.PendingMessage(
                 id = RelayRoom.newPendingId(),
-                text = cleanText,
+                text = displayText,
                 queuedAt = now,
+                replyToSlotId = cleanReplySlot,
+                replyToText = quote,
+                attachmentNote = cleanNote,
             ),
             now = now,
         )

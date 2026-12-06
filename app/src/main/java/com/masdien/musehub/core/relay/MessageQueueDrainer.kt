@@ -65,6 +65,13 @@ class MessageQueueDrainer(
                     // Pesan SUDAH di transkrip sejak dikirim
                     // (sendAdminMessage) — jangan dicatat dua kali.
                     recordAdminMessage = false,
+                    // v1.0.20 — balasan + lampiran diteruskan apa
+                    // adanya: balasan hanya dijawab anggota yang
+                    // pesannya dibalas (tanpa @mention); catatan
+                    // lampiran masuk konteks prompt.
+                    replyToSlotId = pending.replyToSlotId,
+                    replyToText = pending.replyToText,
+                    attachmentNote = pending.attachmentNote,
                 )
             } catch (e: Exception) {
                 // Engine tidak boleh membunuh penguras dengan

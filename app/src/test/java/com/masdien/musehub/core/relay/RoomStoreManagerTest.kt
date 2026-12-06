@@ -548,4 +548,93 @@ class RoomStoreManagerTest {
         detected["acc_myon"] = "Myon Asli"
         assertEquals("Myon Asli", manager.displayNameFor("acc_myon"))
     }
+
+    // ------------------------------------------------------------------
+    // v1.0.20 — balasan + lampiran (sendAdminMessage)
+    // ------------------------------------------------------------------
+
+    @Test
+    fun sendAdminMessage_balasanDanLampiran_tersimpanLengkapDanPersisten() {
+        val room = manager.createRoom("Sosmed automation", true)
+        val attachment = RelayRoom.AttachedFile(
+            name = "foto.jpg", sizeBytes = 12345L, localPath = "/tmp/foto.jpg",
+        )
+        val sent = manager.sendAdminMessage(
+            room.id, "Lihat ini.",
+            replyToId = "msg_asal",
+            replyToSlotId = "acc_dhy",
+            replyToText = "Jawaban Dhy yang panjang.",
+            attachments = listOf(attachment),
+            attachmentNote = "Lampiran: foto.jpg (gambar, 12 KB)",
+        )
+        assertNotNull(sent)
+        val entry = sent!!.transcript.last()
+        assertEquals("Lihat ini.", entry.text)
+        assertEquals(listOf(attachment), entry.files)
+        assertEquals("msg_asal", entry.replyToId)
+        assertEquals("acc_dhy", entry.replyToSlotId)
+        assertEquals("Jawaban Dhy yang panjang.", entry.replyToText)
+        val pending = sent.pendingMessages.last()
+        assertEquals("Lihat ini.", pending.text)
+        assertEquals("acc_dhy", pending.replyToSlotId)
+        assertEquals("Lampiran: foto.jpg (gambar, 12 KB)", pending.attachmentNote)
+        // Persisten: baca ulang dari disk (store baru di file yang sama).
+        val reread = RoomStore(file).getRoom(room.id)!!
+        val rereadEntry = reread.transcript.last()
+        assertEquals(listOf(attachment), rereadEntry.files)
+        assertEquals("acc_dhy", rereadEntry.replyToSlotId)
+        assertEquals("Jawaban Dhy yang panjang.", rereadEntry.replyToText)
+        assertEquals(
+            "Lampiran: foto.jpg (gambar, 12 KB)",
+            reread.pendingMessages.last().attachmentNote,
+        )
+    }
+
+    @Test
+    fun sendAdminMessage_teksKosongDenganLampiran_diterima() {
+        val room = manager.createRoom("Sosmed automation", true)
+        val attachment = RelayRoom.AttachedFile(
+            name = "doc.pdf", sizeBytes = 100L, localPath = "/tmp/doc.pdf",
+        )
+        val sent = manager.sendAdminMessage(
+            room.id, "   ",
+            attachments = listOf(attachment),
+            attachmentNote = "Lampiran: doc.pdf (file, 100 B)",
+        )
+        assertNotNull(sent)
+        val entry = sent!!.transcript.last()
+        assertEquals("", entry.text)
+        assertEquals(listOf(attachment), entry.files)
+        // Teks antrean memakai catatan lampiran (tidak boleh kosong).
+        assertEquals(
+            "Lampiran: doc.pdf (file, 100 B)",
+            sent.pendingMessages.last().text,
+        )
+        // Entri teks-kosong-dengan-lampiran tetap bisa dibaca ulang
+        // dari disk (bukan dibuang saat parse).
+        val reread = RoomStore(file).getRoom(room.id)!!
+        assertEquals(listOf(attachment), reread.transcript.last().files)
+    }
+
+    @Test
+    fun sendAdminMessage_balasanKeSlotAsing_jadiBroadcast() {
+        val room = manager.createRoom("Sosmed automation", true)
+        val sent = manager.sendAdminMessage(
+            room.id, "Halo.",
+            replyToId = "msg_x",
+            replyToSlotId = "acc_99",
+            replyToText = "kutipan",
+        )
+        assertNotNull(sent)
+        assertNull(sent!!.pendingMessages.last().replyToSlotId)
+        assertNull(sent.transcript.last().replyToSlotId)
+    }
+
+    @Test
+    fun sendAdminMessage_teksKosongTanpaLampiran_tetapDitolak() {
+        val room = manager.createRoom("Sosmed automation", true)
+        assertThrows(IllegalArgumentException::class.java) {
+            manager.sendAdminMessage(room.id, "   ")
+        }
+    }
 }

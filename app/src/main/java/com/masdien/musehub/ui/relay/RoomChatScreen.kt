@@ -1,10 +1,20 @@
 package com.masdien.musehub.ui.relay
 
 import android.content.Context
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.net.Uri
+import android.os.Environment
+import android.provider.OpenableColumns
 import android.widget.Toast
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.PickVisualMediaRequest
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -17,6 +27,7 @@ import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
@@ -54,17 +65,26 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.input.TextFieldValue
@@ -82,6 +102,7 @@ import com.masdien.musehub.core.relay.RelayRoomDeletion
 import com.masdien.musehub.core.relay.RelayRoomManager
 import com.masdien.musehub.core.relay.RelayService
 import com.masdien.musehub.ui.theme.MuseHubColors
+import java.io.File
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -134,6 +155,19 @@ import kotlinx.coroutines.withContext
  *   "Ubah peran & topik"). TIDAK ADA lagi leader / memori room
  *   (v1.0.13). Hapus room (v1.0.14) juga dari detail ini — tombol
  *   "Hapus room" merah → dialog konfirmasi → kembali ke daftar room.
+ * - v1.0.20 — 5 update room: (1) [+] bisa kirim gambar/file (photo
+ *   picker / file picker → disalin ke folder "Muse Hub" → lampiran
+ *   di transkrip; catatan lampiran masuk konteks prompt — jalur
+ *   native TIDAK punya input gambar/file, jadi agen TIDAK menerima
+ *   isi file/gambarnya langsung, hanya info file itu); (2) tekan
+ *   lama pesan → [Salin] (teks asli ke clipboard) / [Balas]
+ *   (kutipan + round berikutnya hanya dijawab agen yang dibalas,
+ *   tanpa @mention; balasan ke pesan admin/sistem = broadcast);
+ *   (3) bubble mengecil mengikuti teks (contek pola ldjx7:
+ *   max-width 88%, padding 10/14, radius 15px, sudut ekor 4px);
+ *   (4) jawaban agen dirender sesuai asli (case verbatim, **bold**,
+ *   *italic*, tautan biru + bisa diklik — [RelayMarkdownText]);
+ *   (5) label "Ronde" di samping nama agen di kartu DIHAPUS.
  */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -178,6 +212,61 @@ fun RoomChatScreen(
     // RUNNING yang basi (service mati) — reset otomatis setelah 2x
     // (±4 detik), supaya jeda start service tidak ikut di-reset.
     var staleObservations by remember { mutableStateOf(0) }
+    // v1.0.20 — aksi pesan (tekan lama): dialog [Salin] / [Balas].
+    var menuEntry by remember { mutableStateOf<MenuTarget?>(null) }
+    // v1.0.20 — balasan yang sedang ditulis (null = pesan biasa).
+    var replyTarget by remember { mutableStateOf<ReplyTarget?>(null) }
+    // v1.0.20 — lampiran dari [+] yang menunggu dikirim (maks
+    // MAX_PENDING_ATTACHMENTS per pesan).
+    var pendingAttachments by remember {
+        mutableStateOf<List<RelayRoom.AttachedFile>>(emptyList())
+    }
+    val clipboardManager = LocalClipboardManager.current
+    val focusRequester = remember { FocusRequester() }
+    // v1.0.20 — lebar maksimum bubble (contek ldjx7 `.group-msg`:
+    // max-width 88%): bubble mengecil mengikuti teks, tidak pernah
+    // selebar layar penuh.
+    val maxBubbleWidth: Dp =
+        LocalConfiguration.current.screenWidthDp.dp * MAX_BUBBLE_FRACTION
+
+    // v1.0.20 — pemilih gambar (photo picker) + pemilih file.
+    // File yang dipilih disalin ke folder "Muse Hub" (jadi ikut
+    // masuk menu File Download), lalu menunggu dikirim sebagai
+    // lampiran pesan — BUKAN langsung terkirim saat dipilih.
+    val pickImageLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.PickVisualMedia(),
+    ) { uri ->
+        if (uri != null) {
+            scope.launch {
+                val saved = runCatching {
+                    withContext(Dispatchers.IO) { savePickedUri(context, uri) }
+                }.getOrNull()
+                if (saved != null) {
+                    pendingAttachments = (pendingAttachments + saved)
+                        .take(MAX_PENDING_ATTACHMENTS)
+                } else {
+                    notice = "Gagal membaca gambar."
+                }
+            }
+        }
+    }
+    val pickFileLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.GetContent(),
+    ) { uri ->
+        if (uri != null) {
+            scope.launch {
+                val saved = runCatching {
+                    withContext(Dispatchers.IO) { savePickedUri(context, uri) }
+                }.getOrNull()
+                if (saved != null) {
+                    pendingAttachments = (pendingAttachments + saved)
+                        .take(MAX_PENDING_ATTACHMENTS)
+                } else {
+                    notice = "Gagal membaca file."
+                }
+            }
+        }
+    }
 
     suspend fun refresh() {
         val r = withContext(Dispatchers.IO) { manager.getRoom(roomId) }
@@ -404,17 +493,42 @@ fun RoomChatScreen(
                             },
                         )
                     }
+                    // v1.0.20 — bar balasan: kutipan pesan yang
+                    // sedang dibalas + tombol batal.
+                    if (replyTarget != null) {
+                        ReplyBar(
+                            target = replyTarget!!,
+                            onCancel = { replyTarget = null },
+                        )
+                    }
+                    // v1.0.20 — lampiran dari [+] yang menunggu dikirim.
+                    if (pendingAttachments.isNotEmpty()) {
+                        PendingAttachmentsRow(
+                            attachments = pendingAttachments,
+                            onRemove = { file ->
+                                pendingAttachments = pendingAttachments - file
+                            },
+                        )
+                    }
                     InputBar(
                         message = message,
                         onMessageChange = { message = it; notice = null },
-                        // v1.0.19: tombol kirim aktif selama ada teks —
-                        // TIDAK ADA LAGI pembatasan kirim. Pesan
-                        // langsung tampil di transkrip + masuk antrean;
-                        // penguras menjawabnya begitu ada round kosong.
-                        sendEnabled = message.text.isNotBlank(),
+                        // v1.0.20: kirim aktif bila ada teks ATAU
+                        // lampiran — pesan yang hanya berisi
+                        // gambar/file boleh dikirim tanpa caption.
+                        sendEnabled = message.text.isNotBlank() ||
+                            pendingAttachments.isNotEmpty(),
+                        focusRequester = focusRequester,
                         onSend = {
                             val text = message.text.trim()
-                            if (text.isEmpty()) return@InputBar
+                            val attachments = pendingAttachments
+                            if (text.isEmpty() && attachments.isEmpty()) return@InputBar
+                            val target = replyTarget
+                            val note = if (attachments.isNotEmpty()) {
+                                buildAttachmentNote(attachments)
+                            } else {
+                                null
+                            }
                             // Round sedang berjalan (di room ini / di
                             // room lain) hanya menentukan TEKS
                             // pemberitahuan — bukan boleh/tidaknya kirim.
@@ -423,12 +537,22 @@ fun RoomChatScreen(
                             scope.launch {
                                 val sent = runCatching {
                                     withContext(Dispatchers.IO) {
-                                        manager.sendAdminMessage(roomId, text)
+                                        manager.sendAdminMessage(
+                                            roomId,
+                                            text,
+                                            replyToId = target?.entryId,
+                                            replyToSlotId = target?.slotId,
+                                            replyToText = target?.snippet,
+                                            attachments = attachments,
+                                            attachmentNote = note,
+                                        )
                                     }
                                 }.getOrNull() != null
                                 if (sent) {
                                     RelayService.drainQueue(context)
                                     message = TextFieldValue("")
+                                    pendingAttachments = emptyList()
+                                    replyTarget = null
                                     notice = if (roundBusy) {
                                         "Pesan masuk antrean — dijawab " +
                                             "setelah balasan yang berjalan selesai."
@@ -447,6 +571,27 @@ fun RoomChatScreen(
                         expanded = showPlusMenu,
                         onDismissRequest = { showPlusMenu = false },
                     ) {
+                        // v1.0.20 — kirim gambar/file dari [+]:
+                        // dipilih dulu, menunggu dikirim bersama
+                        // pesan (bukan langsung terkirim).
+                        DropdownMenuItem(
+                            text = { Text("Kirim gambar") },
+                            onClick = {
+                                showPlusMenu = false
+                                pickImageLauncher.launch(
+                                    PickVisualMediaRequest(
+                                        ActivityResultContracts.PickVisualMedia.ImageOnly,
+                                    ),
+                                )
+                            },
+                        )
+                        DropdownMenuItem(
+                            text = { Text("Kirim file") },
+                            onClick = {
+                                showPlusMenu = false
+                                pickFileLauncher.launch("*/*")
+                            },
+                        )
                         DropdownMenuItem(
                             text = { Text("Lihat anggota") },
                             onClick = { showPlusMenu = false; showDetail = true },
@@ -524,22 +669,59 @@ fun RoomChatScreen(
                     items(items.size) { index ->
                         when (val item = items[index]) {
                             is RoomDisplay.RoomMessageItem.MemberMessage ->
-                                MemberCard(item)
+                                MemberCard(
+                                    item = item,
+                                    maxBubbleWidth = maxBubbleWidth,
+                                    // v1.0.20: tekan lama → menu
+                                    // [Salin] / [Balas].
+                                    onLongPress = {
+                                        menuEntry = MenuTarget(
+                                            entryId = item.entryId,
+                                            rawText = item.text,
+                                            slotId = item.slotId,
+                                            displayName = item.displayName,
+                                        )
+                                    },
+                                )
                             is RoomDisplay.RoomMessageItem.AdminMessage ->
                                 AdminBubble(
                                     item = item,
-                                    // v1.0.15: siapa yang dituju pesan ini
-                                    // ("Ditujukan ke: Dhy" / "Semua anggota");
-                                    // null bila broadcast tanpa mention.
-                                    targetLabel = RelayEngine.targetDescription(
-                                        item.text,
-                                        currentRoom.members,
-                                        names,
-                                        names,
-                                    ),
+                                    maxBubbleWidth = maxBubbleWidth,
+                                    // v1.0.20: balasan menampilkan
+                                    // "Membalas <nama>" — BUKAN label
+                                    // mention. Pesan biasa tetap pakai
+                                    // "Ditujukan ke" (v1.0.15).
+                                    targetLabel = if (item.replyToSlotId != null) {
+                                        "Membalas ${item.replyToName ?: "anggota"}"
+                                    } else {
+                                        RelayEngine.targetDescription(
+                                            item.text,
+                                            currentRoom.members,
+                                            names,
+                                            names,
+                                        )
+                                    },
+                                    onLongPress = {
+                                        menuEntry = MenuTarget(
+                                            entryId = item.entryId,
+                                            rawText = item.text,
+                                            slotId = null,
+                                            displayName = "Admin",
+                                        )
+                                    },
                                 )
                             is RoomDisplay.RoomMessageItem.SystemMessage ->
-                                SystemNote(item)
+                                SystemNote(
+                                    item = item,
+                                    onLongPress = {
+                                        menuEntry = MenuTarget(
+                                            entryId = item.entryId,
+                                            rawText = item.text,
+                                            slotId = null,
+                                            displayName = "Sistem",
+                                        )
+                                    },
+                                )
                         }
                     }
                     // Kartu live (v1.0.12, multi-slot sejak v1.0.13):
@@ -558,6 +740,7 @@ fun RoomChatScreen(
                                     ?.role.orEmpty(),
                                 text = live.text,
                                 streaming = live.state == LiveTurnState.STREAMING,
+                                maxBubbleWidth = maxBubbleWidth,
                             )
                         }
                     }
@@ -629,6 +812,48 @@ fun RoomChatScreen(
             )
         }
 
+        // v1.0.20 — aksi pesan (tekan lama): [Salin] menyalin teks
+        // ASLI ke clipboard; [Balas] mengisi bar balasan di atas
+        // composer — round berikutnya hanya dijawab agen yang
+        // pesannya dibalas (tanpa @mention), atau broadcast bila yang
+        // dibalas pesan admin/sistem.
+        if (menuEntry != null) {
+            val target = menuEntry!!
+            AlertDialog(
+                onDismissRequest = { menuEntry = null },
+                title = { Text("Aksi pesan") },
+                text = {
+                    Text(
+                        text = target.rawText.take(200),
+                        style = MaterialTheme.typography.bodyMedium,
+                        maxLines = 4,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                },
+                confirmButton = {
+                    TextButton(onClick = {
+                        clipboardManager.setText(AnnotatedString(target.rawText))
+                        menuEntry = null
+                        notice = "Pesan disalin."
+                    }) { Text("Salin") }
+                },
+                dismissButton = {
+                    TextButton(onClick = {
+                        replyTarget = ReplyTarget(
+                            entryId = target.entryId,
+                            slotId = target.slotId,
+                            displayName = target.displayName,
+                            snippet = target.rawText.take(
+                                RelayRoomManager.MAX_REPLY_QUOTE_LENGTH,
+                            ),
+                        )
+                        menuEntry = null
+                        focusRequester.requestFocus()
+                    }) { Text("Balas") }
+                },
+            )
+        }
+
         // v1.0.14: konfirmasi hapus room — setelah terhapus, kembali
         // ke daftar room (room ini sudah tidak ada lagi).
         if (showDeleteConfirm && currentRoom != null) {
@@ -662,6 +887,205 @@ private val relayGradient: Brush
     get() = Brush.linearGradient(
         listOf(MuseHubColors.NeonPurple, MuseHubColors.NeonBlue),
     )
+
+// ------------------------------------------------------------------
+// v1.0.20 — bubble mengecil mengikuti teks (contek ldjx7)
+// ------------------------------------------------------------------
+
+/**
+ * Lebar maksimum bubble sebagai fraksi lebar layar (contek ldjx7
+ * `.group-msg`: max-width 88%). Bubble membungkus konten sampai
+ * batas ini, lalu teks membungkus ke baris berikut — tidak pernah
+ * selebar layar penuh untuk teks pendek.
+ */
+private const val MAX_BUBBLE_FRACTION = 0.88f
+
+/** Jumlah maksimum lampiran per pesan (v1.0.20). */
+private const val MAX_PENDING_ATTACHMENTS = 5
+
+/**
+ * Bentuk bubble kartu agen (contek ldjx7 `.group-bubble.assistant`:
+ * radius 15px, sudut ekor atas-kiri 4px).
+ */
+private val memberBubbleShape = RoundedCornerShape(
+    topStart = 4.dp, topEnd = 15.dp, bottomEnd = 15.dp, bottomStart = 15.dp,
+)
+private val memberBubbleInnerShape = RoundedCornerShape(
+    topStart = 3.dp, topEnd = 13.5.dp, bottomEnd = 13.5.dp, bottomStart = 13.5.dp,
+)
+
+/**
+ * Bentuk bubble admin (contek ldjx7 `.group-bubble.user`: radius
+ * 15px, sudut ekor atas-kanan 4px).
+ */
+private val adminBubbleShape = RoundedCornerShape(
+    topStart = 15.dp, topEnd = 4.dp, bottomEnd = 15.dp, bottomStart = 15.dp,
+)
+
+/** Sasaran menu aksi pesan (tekan lama) — v1.0.20. */
+private data class MenuTarget(
+    val entryId: String,
+    /** Teks ASLI pesan (yang disalin / dikutip — tanpa render). */
+    val rawText: String,
+    /** Slot anggota yang pesannya ditekan (null = pesan admin/sistem). */
+    val slotId: String?,
+    val displayName: String,
+)
+
+/** Balasan yang sedang ditulis (v1.0.20). */
+private data class ReplyTarget(
+    val entryId: String,
+    /** Slot anggota yang dibalas (null = balasan ke pesan admin/sistem → broadcast). */
+    val slotId: String?,
+    val displayName: String,
+    val snippet: String,
+)
+
+/** Ekstensi gambar (untuk thumbnail + label jenis lampiran). */
+private val IMAGE_EXTENSIONS = setOf("jpg", "jpeg", "png", "webp", "gif", "bmp", "heic")
+
+/** True bila [name] adalah file gambar (dari ekstensinya). */
+private fun isImageName(name: String): Boolean =
+    name.substringAfterLast('.', "").lowercase() in IMAGE_EXTENSIONS
+
+/**
+ * Catatan lampiran untuk konteks prompt (v1.0.20): "Lampiran:
+ * foto.jpg (gambar, 1,2 MB); doc.pdf (file, 300 KB)".
+ */
+private fun buildAttachmentNote(attachments: List<RelayRoom.AttachedFile>): String =
+    "Lampiran: " + attachments.joinToString("; ") { file ->
+        val kind = if (isImageName(file.name)) "gambar" else "file"
+        val size = file.sizeBytes?.let { formatFileSize(it) } ?: "ukuran tidak diketahui"
+        "${file.name} ($kind, $size)"
+    }
+
+/**
+ * Salin file yang dipilih dari picker ke subfolder "Muse Hub" di
+ * Downloads (v1.0.20) dan kembalikan sebagai [RelayRoom.AttachedFile]
+ * lokal (siap dilampirkan ke pesan + dibuka via openFile). Null bila
+ * isi tidak bisa dibaca atau penyimpanan gagal. Stream diserahkan ke
+ * [DownloadSaver.saveStreamToDownloads] (ditutup di sana).
+ */
+private suspend fun savePickedUri(context: Context, uri: Uri): RelayRoom.AttachedFile? {
+    val resolver = context.contentResolver
+    val (displayName, sizeBytes, mimeType) = resolver.query(
+        uri,
+        arrayOf(OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE),
+        null, null, null,
+    )?.use { cursor ->
+        if (!cursor.moveToFirst()) return@use null
+        val nameIdx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+        val sizeIdx = cursor.getColumnIndex(OpenableColumns.SIZE)
+        Triple(
+            if (nameIdx >= 0) cursor.getString(nameIdx).orEmpty() else "",
+            if (sizeIdx >= 0) cursor.getLong(sizeIdx).takeIf { it > 0 } else null,
+            resolver.getType(uri).orEmpty(),
+        )
+    } ?: return null
+    val savedName = resolver.openInputStream(uri)?.use { input ->
+        DownloadSaver.saveStreamToDownloads(
+            context, input, displayName.ifBlank { "file" },
+            mimeType.ifBlank { "*/*" },
+            contentLength = sizeBytes ?: -1L,
+        )
+    } ?: return null
+    // Jalur File API ke file yang sama (dipakai localPath — pola
+    // yang sama dipakai TurnFileDetector + openFile).
+    val localPath = File(
+        Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS),
+        "${DownloadSaver.MUSE_HUB_SUBDIR}/$savedName",
+    ).absolutePath
+    val savedSize = File(localPath).takeIf { it.isFile }?.length()?.takeIf { it > 0 }
+        ?: sizeBytes
+    return RelayRoom.AttachedFile(
+        name = savedName,
+        sizeBytes = savedSize,
+        localPath = localPath,
+    )
+}
+
+/**
+ * Decode bitmap kecil (maks [maxPx] di sisi terpanjang) untuk
+ * thumbnail kartu file gambar. Null bila gagal (file rusak /
+ * bukan gambar). Dipakai [AttachedFileCard].
+ */
+private fun decodeSampledBitmap(path: String, maxPx: Int): Bitmap? {
+    val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+    BitmapFactory.decodeFile(path, bounds)
+    val longest = maxOf(bounds.outWidth, bounds.outHeight)
+    if (longest <= 0) return null
+    var sample = 1
+    while (longest / sample > maxPx) sample *= 2
+    val opts = BitmapFactory.Options().apply { inSampleSize = sample }
+    return BitmapFactory.decodeFile(path, opts)
+}
+
+/** Bar balasan di atas composer (v1.0.20): "Membalas <nama>: <kutipan>" + batal. */
+@Composable
+private fun ReplyBar(
+    target: ReplyTarget,
+    onCancel: () -> Unit,
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 16.dp, vertical = 4.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Text(
+            text = "Membalas ${target.displayName}: ${target.snippet}",
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.weight(1f),
+        )
+        IconButton(
+            onClick = onCancel,
+            modifier = Modifier.size(28.dp),
+        ) {
+            Icon(Icons.Filled.Close, contentDescription = "Batal membalas")
+        }
+    }
+}
+
+/** Baris lampiran yang menunggu dikirim (v1.0.20): chip nama file + tombol hapus. */
+@Composable
+private fun PendingAttachmentsRow(
+    attachments: List<RelayRoom.AttachedFile>,
+    onRemove: (RelayRoom.AttachedFile) -> Unit,
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 12.dp, vertical = 4.dp),
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        attachments.forEach { file ->
+            Row(
+                modifier = Modifier
+                    .clip(RoundedCornerShape(8.dp))
+                    .background(MaterialTheme.colorScheme.surfaceVariant)
+                    .padding(start = 10.dp, top = 6.dp, bottom = 6.dp, end = 4.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    text = file.name,
+                    style = MaterialTheme.typography.bodySmall,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.widthIn(max = 160.dp),
+                )
+                IconButton(
+                    onClick = { onRemove(file) },
+                    modifier = Modifier.size(24.dp),
+                ) {
+                    Icon(Icons.Filled.Close, contentDescription = "Hapus lampiran")
+                }
+            }
+        }
+    }
+}
 
 /**
  * Header chat room (v1.0.16): panah kembali, avatar grup tumpuk,
@@ -791,84 +1215,103 @@ private fun StackedAvatars(room: RelayRoom.Room, names: Map<String, String>) {
     }
 }
 
-/** Kartu satu giliran relay — border gradien ungu-biru (referensi). */
+/**
+ * Kartu satu giliran relay — border gradien ungu-biru (referensi).
+ *
+ * v1.0.20:
+ * - TIDAK ADA lagi label "Ronde" di samping nama agen (perintah
+ *   user) — nama tampil bersih; nomor ronde tetap tersimpan di
+ *   model (dipakai mesin), hanya tidak dirender.
+ * - Bubble MENGECIL mengikuti teks (contek ldjx7 `.group-msg`:
+ *   max-width 88%, padding 10/14, radius 15px, sudut ekor
+ *   atas-kiri 4px) — bukan lagi kartu selebar layar untuk teks pendek.
+ * - Teks dirender [RelayMarkdownText] (case verbatim, **bold**,
+ *   *italic*, tautan biru + bisa diklik).
+ * - Tekan lama isi kartu → menu [Salin] / [Balas].
+ */
 @Composable
-private fun MemberCard(item: RoomDisplay.RoomMessageItem.MemberMessage) {
+private fun MemberCard(
+    item: RoomDisplay.RoomMessageItem.MemberMessage,
+    maxBubbleWidth: Dp,
+    onLongPress: () -> Unit,
+) {
     Box(
-        modifier = Modifier
-            .fillMaxWidth()
-            .background(relayGradient, RoundedCornerShape(16.dp))
-            .padding(1.5.dp),
+        modifier = Modifier.fillMaxWidth(),
+        contentAlignment = Alignment.TopStart,
     ) {
-        Row(
+        Box(
             modifier = Modifier
-                .fillMaxWidth()
-                .background(MaterialTheme.colorScheme.surface, RoundedCornerShape(14.5.dp))
-                .padding(12.dp),
+                .widthIn(max = maxBubbleWidth)
+                .background(relayGradient, memberBubbleShape)
+                .padding(1.5.dp),
         ) {
-            Box(
+            Row(
                 modifier = Modifier
-                    .size(40.dp)
-                    .clip(CircleShape)
-                    .background(Color(RoomDisplay.avatarAccentArgb(item.slotId))),
-                contentAlignment = Alignment.Center,
+                    .background(
+                        MaterialTheme.colorScheme.surface,
+                        memberBubbleInnerShape,
+                    )
+                    .padding(horizontal = 14.dp, vertical = 10.dp),
             ) {
-                Text(
-                    text = item.initial,
-                    style = MaterialTheme.typography.titleMedium,
-                    fontWeight = FontWeight.Bold,
-                    color = Color.White,
-                )
-            }
-            Spacer(modifier = Modifier.width(10.dp))
-            Column(modifier = Modifier.weight(1f)) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
+                Box(
+                    modifier = Modifier
+                        .size(40.dp)
+                        .clip(CircleShape)
+                        .background(Color(RoomDisplay.avatarAccentArgb(item.slotId))),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Text(
+                        text = item.initial,
+                        style = MaterialTheme.typography.titleMedium,
+                        fontWeight = FontWeight.Bold,
+                        color = Color.White,
+                    )
+                }
+                Spacer(modifier = Modifier.width(10.dp))
+                Column(
+                    modifier = Modifier
+                        .weight(1f)
+                        .combinedClickable(onClick = {}, onLongClick = onLongPress),
+                ) {
                     Text(
                         text = item.displayName,
                         style = MaterialTheme.typography.titleSmall,
                         fontWeight = FontWeight.Bold,
-                        modifier = Modifier.weight(1f, fill = false),
                     )
-                    if (item.round != null) {
-                        Spacer(modifier = Modifier.width(6.dp))
+                    if (item.role.isNotBlank()) {
                         Text(
-                            text = "Ronde ${item.round}",
+                            text = item.role,
                             style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            color = MaterialTheme.colorScheme.secondary,
                         )
                     }
-                }
-                if (item.role.isNotBlank()) {
+                    Spacer(modifier = Modifier.height(4.dp))
+                    RelayMarkdownText(
+                        text = item.text,
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurface,
+                        linkColor = relayLinkColor(),
+                    )
+                    // v1.0.19: kartu file hasil giliran ini — nama +
+                    // ukuran; ketuk → buka (lokal) / unduh dulu lalu buka
+                    // (tautan jarak jauh). Tanpa file = tanpa kartu.
+                    if (item.files.isNotEmpty()) {
+                        Spacer(modifier = Modifier.height(8.dp))
+                        item.files.forEach { file ->
+                            AttachedFileCard(file = file)
+                            Spacer(modifier = Modifier.height(6.dp))
+                        }
+                    }
                     Text(
-                        text = item.role,
-                        style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.secondary,
+                        text = item.clock,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(top = 6.dp),
+                        textAlign = TextAlign.End,
                     )
                 }
-                Spacer(modifier = Modifier.height(4.dp))
-                Text(
-                    text = item.text,
-                    style = MaterialTheme.typography.bodyMedium,
-                )
-                // v1.0.19: kartu file hasil giliran ini — nama +
-                // ukuran; ketuk → buka (lokal) / unduh dulu lalu buka
-                // (tautan jarak jauh). Tanpa file = tanpa kartu.
-                if (item.files.isNotEmpty()) {
-                    Spacer(modifier = Modifier.height(8.dp))
-                    item.files.forEach { file ->
-                        AttachedFileCard(file = file)
-                        Spacer(modifier = Modifier.height(6.dp))
-                    }
-                }
-                Text(
-                    text = item.clock,
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(top = 6.dp),
-                    textAlign = TextAlign.End,
-                )
             }
         }
     }
@@ -893,6 +1336,19 @@ private fun AttachedFileCard(file: RelayRoom.AttachedFile) {
         .uppercase().take(4).ifBlank { "FILE" }
     val sizeLabel = file.sizeBytes?.let { formatFileSize(it) }
         ?: if (file.isRemote) "Tautan unduh" else "—"
+    // v1.0.20 — thumbnail untuk file gambar lokal (decode kecil,
+    // maks 112px di sisi terpanjang, di thread IO; gagal = lencana
+    // ekstensi seperti biasa).
+    val isImage = isImageName(file.name)
+    val thumb by produceState<Bitmap?>(initialValue = null, file.localPath, isImage) {
+        value = if (isImage && file.isLocal) {
+            withContext(Dispatchers.IO) {
+                runCatching { decodeSampledBitmap(file.localPath!!, 112) }.getOrNull()
+            }
+        } else {
+            null
+        }
+    }
     Row(
         modifier = Modifier
             .fillMaxWidth()
@@ -906,19 +1362,30 @@ private fun AttachedFileCard(file: RelayRoom.AttachedFile) {
             .padding(horizontal = 10.dp, vertical = 8.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        Box(
-            modifier = Modifier
-                .size(36.dp)
-                .clip(RoundedCornerShape(8.dp))
-                .background(relayGradient),
-            contentAlignment = Alignment.Center,
-        ) {
-            Text(
-                text = ext,
-                style = MaterialTheme.typography.labelSmall,
-                fontWeight = FontWeight.Bold,
-                color = Color.White,
+        if (thumb != null) {
+            Image(
+                bitmap = thumb!!.asImageBitmap(),
+                contentDescription = null,
+                contentScale = ContentScale.Crop,
+                modifier = Modifier
+                    .size(36.dp)
+                    .clip(RoundedCornerShape(8.dp)),
             )
+        } else {
+            Box(
+                modifier = Modifier
+                    .size(36.dp)
+                    .clip(RoundedCornerShape(8.dp))
+                    .background(relayGradient),
+                contentAlignment = Alignment.Center,
+            ) {
+                Text(
+                    text = ext,
+                    style = MaterialTheme.typography.labelSmall,
+                    fontWeight = FontWeight.Bold,
+                    color = Color.White,
+                )
+            }
         }
         Spacer(modifier = Modifier.width(10.dp))
         Column(modifier = Modifier.weight(1f)) {
@@ -1043,7 +1510,10 @@ private fun handleOpenResult(
  * masuk transkrip (≤2 dtk) dan kartu ini disembunyikan.
  * Bila teks masih kosong (koneksi baru dibuka, model belum mengirim
  * apa-apa), bodi menampilkan placeholder "Mengetik…" — tidak pernah
- * kartu kosong. */
+ * kartu kosong.
+ * v1.0.20: bubble mengecil mengikuti teks (seperti [MemberCard]) +
+ * teks parsial dirender [RelayMarkdownText] (penanda yang belum
+ * berpasangan di tengah streaming tampil sebagai teks biasa). */
 @Composable
 private fun StreamingMemberCard(
     slotId: String,
@@ -1051,70 +1521,83 @@ private fun StreamingMemberCard(
     role: String,
     text: String,
     streaming: Boolean,
+    maxBubbleWidth: Dp,
 ) {
     Box(
-        modifier = Modifier
-            .fillMaxWidth()
-            .background(relayGradient, RoundedCornerShape(16.dp))
-            .padding(1.5.dp),
+        modifier = Modifier.fillMaxWidth(),
+        contentAlignment = Alignment.TopStart,
     ) {
-        Row(
+        Box(
             modifier = Modifier
-                .fillMaxWidth()
-                .background(MaterialTheme.colorScheme.surface, RoundedCornerShape(14.5.dp))
-                .padding(12.dp),
+                .widthIn(max = maxBubbleWidth)
+                .background(relayGradient, memberBubbleShape)
+                .padding(1.5.dp),
         ) {
-            Box(
+            Row(
                 modifier = Modifier
-                    .size(40.dp)
-                    .clip(CircleShape)
-                    .background(Color(RoomDisplay.avatarAccentArgb(slotId))),
-                contentAlignment = Alignment.Center,
-            ) {
-                Text(
-                    text = RelayRoom.Display.avatarInitial(displayName),
-                    style = MaterialTheme.typography.titleMedium,
-                    fontWeight = FontWeight.Bold,
-                    color = Color.White,
-                )
-            }
-            Spacer(modifier = Modifier.width(10.dp))
-            Column(modifier = Modifier.weight(1f)) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Text(
-                        text = displayName,
-                        style = MaterialTheme.typography.titleSmall,
-                        fontWeight = FontWeight.Bold,
-                        modifier = Modifier.weight(1f, fill = false),
+                    .background(
+                        MaterialTheme.colorScheme.surface,
+                        memberBubbleInnerShape,
                     )
-                    Spacer(modifier = Modifier.width(6.dp))
-                    if (streaming) {
-                        TypingLabel()
-                    } else {
+                    .padding(horizontal = 14.dp, vertical = 10.dp),
+            ) {
+                Box(
+                    modifier = Modifier
+                        .size(40.dp)
+                        .clip(CircleShape)
+                        .background(Color(RoomDisplay.avatarAccentArgb(slotId))),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Text(
+                        text = RelayRoom.Display.avatarInitial(displayName),
+                        style = MaterialTheme.typography.titleMedium,
+                        fontWeight = FontWeight.Bold,
+                        color = Color.White,
+                    )
+                }
+                Spacer(modifier = Modifier.width(10.dp))
+                Column(modifier = Modifier.weight(1f)) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
                         Text(
-                            text = "Selesai",
+                            text = displayName,
+                            style = MaterialTheme.typography.titleSmall,
+                            fontWeight = FontWeight.Bold,
+                            modifier = Modifier.weight(1f, fill = false),
+                        )
+                        Spacer(modifier = Modifier.width(6.dp))
+                        if (streaming) {
+                            TypingLabel()
+                        } else {
+                            Text(
+                                text = "Selesai",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.secondary,
+                            )
+                        }
+                    }
+                    if (role.isNotBlank()) {
+                        Text(
+                            text = role,
                             style = MaterialTheme.typography.labelSmall,
                             color = MaterialTheme.colorScheme.secondary,
                         )
                     }
-                }
-                if (role.isNotBlank()) {
-                    Text(
-                        text = role,
-                        style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.secondary,
-                    )
-                }
-                Spacer(modifier = Modifier.height(4.dp))
-                Text(
-                    text = text.ifBlank { "Mengetik…" },
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = if (text.isBlank()) {
-                        MaterialTheme.colorScheme.onSurfaceVariant
+                    Spacer(modifier = Modifier.height(4.dp))
+                    if (text.isBlank()) {
+                        Text(
+                            text = "Mengetik…",
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
                     } else {
-                        MaterialTheme.colorScheme.onSurface
-                    },
-                )
+                        RelayMarkdownText(
+                            text = text,
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.onSurface,
+                            linkColor = relayLinkColor(),
+                        )
+                    }
+                }
             }
         }
     }
@@ -1137,12 +1620,23 @@ private fun TypingLabel() {
     )
 }
 
-/** Bubble admin/user — rata kanan, gradien ungu-biru + centang + jam. */
+/**
+ * Bubble admin/user — rata kanan, gradien ungu-biru + centang + jam.
+ *
+ * v1.0.20: bubble MENGECIL mengikuti teks (contek ldjx7
+ * `.group-bubble.user`: max-width 88%, padding 10/14, radius 15px,
+ * sudut ekor atas-kanan 4px); balasan menampilkan kutipan pesan yang
+ * dibalas di atas teks; lampiran (gambar/file via [+]) tampil sebagai
+ * kartu di bawah teks; teks dirender [RelayMarkdownText] (tautan biru
+ * terang + bisa diklik); tekan lama → menu [Salin] / [Balas].
+ */
 @Composable
 private fun AdminBubble(
     item: RoomDisplay.RoomMessageItem.AdminMessage,
-    /** Label "Ditujukan ke" (v1.0.15) — null bila broadcast tanpa mention. */
+    maxBubbleWidth: Dp,
+    /** Label "Ditujukan ke" (v1.0.15) — null bila broadcast tanpa mention. Balasan memakai "Membalas <nama>" (v1.0.20). */
     targetLabel: String? = null,
+    onLongPress: () -> Unit = {},
 ) {
     Row(
         modifier = Modifier.fillMaxWidth(),
@@ -1150,11 +1644,13 @@ private fun AdminBubble(
     ) {
         Box(
             modifier = Modifier
-                .fillMaxWidth(0.85f)
-                .background(relayGradient, RoundedCornerShape(16.dp))
+                .widthIn(max = maxBubbleWidth)
+                .background(relayGradient, adminBubbleShape)
                 .padding(horizontal = 14.dp, vertical = 10.dp),
         ) {
-            Column {
+            Column(
+                modifier = Modifier.combinedClickable(onClick = {}, onLongClick = onLongPress),
+            ) {
                 if (targetLabel != null) {
                     Text(
                         text = "Ditujukan ke: $targetLabel",
@@ -1164,11 +1660,34 @@ private fun AdminBubble(
                     )
                     Spacer(modifier = Modifier.height(4.dp))
                 }
-                Text(
-                    text = item.text,
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = Color.White,
-                )
+                // Kutipan balasan (v1.0.20): "↩ <nama>: <kutipan>".
+                if (item.replyToText != null) {
+                    Text(
+                        text = "↩ ${item.replyToName ?: "Admin"}: ${item.replyToText}",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = Color.White.copy(alpha = 0.75f),
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    Spacer(modifier = Modifier.height(4.dp))
+                }
+                if (item.text.isNotBlank()) {
+                    RelayMarkdownText(
+                        text = item.text,
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = Color.White,
+                        linkColor = adminLinkColor,
+                    )
+                }
+                // Lampiran yang dikirim admin (v1.0.20): kartu nama +
+                // ukuran (+ thumbnail bila gambar); ketuk → buka.
+                if (item.files.isNotEmpty()) {
+                    if (item.text.isNotBlank()) Spacer(modifier = Modifier.height(8.dp))
+                    item.files.forEach { file ->
+                        AttachedFileCard(file = file)
+                        Spacer(modifier = Modifier.height(6.dp))
+                    }
+                }
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.End,
@@ -1192,9 +1711,12 @@ private fun AdminBubble(
     }
 }
 
-/** Catatan sistem — teks kecil di tengah. */
+/** Catatan sistem — teks kecil di tengah. Tekan lama → [Salin] / [Balas] (v1.0.20). */
 @Composable
-private fun SystemNote(item: RoomDisplay.RoomMessageItem.SystemMessage) {
+private fun SystemNote(
+    item: RoomDisplay.RoomMessageItem.SystemMessage,
+    onLongPress: () -> Unit = {},
+) {
     Text(
         text = item.text,
         style = MaterialTheme.typography.bodySmall,
@@ -1202,7 +1724,8 @@ private fun SystemNote(item: RoomDisplay.RoomMessageItem.SystemMessage) {
         textAlign = TextAlign.Center,
         modifier = Modifier
             .fillMaxWidth()
-            .padding(horizontal = 24.dp),
+            .padding(horizontal = 24.dp)
+            .combinedClickable(onClick = {}, onLongClick = onLongPress),
     )
 }
 
@@ -1406,6 +1929,7 @@ private fun InputBar(
     sendEnabled: Boolean,
     onSend: () -> Unit,
     onPlusClick: () -> Unit,
+    focusRequester: FocusRequester? = null,
 ) {
     Row(
         modifier = Modifier
@@ -1413,8 +1937,8 @@ private fun InputBar(
             .padding(horizontal = 12.dp, vertical = 10.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        // [+] — menu aksi room (lihat anggota / hentikan round /
-        // reset status). BUKAN lampiran file (belum diputus).
+        // [+] — menu aksi room: kirim gambar/file (v1.0.20), lihat
+        // anggota, lihat status agen.
         IconButton(
             onClick = onPlusClick,
             modifier = Modifier
@@ -1437,7 +1961,9 @@ private fun InputBar(
                 focusedBorderColor = Color.Transparent,
                 unfocusedBorderColor = Color.Transparent,
             ),
-            modifier = Modifier.weight(1f),
+            modifier = Modifier
+                .weight(1f)
+                .then(if (focusRequester != null) Modifier.focusRequester(focusRequester) else Modifier),
         )
         Spacer(modifier = Modifier.width(8.dp))
         IconButton(

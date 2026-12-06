@@ -86,6 +86,8 @@ object RoomDisplay {
             val round: Int?,
             /** Kartu file hasil giliran ini (v1.0.19 — kosong bila tidak ada). */
             val files: List<RelayRoom.AttachedFile> = emptyList(),
+            /** Id entri transkrip (v1.0.20 — sasaran [Salin]/[Balas]). */
+            val entryId: String = "",
         ) : RoomMessageItem()
 
         /** Bubble admin/user (rata kanan, gradien ungu-biru). */
@@ -93,6 +95,16 @@ object RoomDisplay {
             val text: String,
             val clock: String,
             val round: Int?,
+            /** Lampiran yang dikirim admin (v1.0.20 — kosong bila tidak ada). */
+            val files: List<RelayRoom.AttachedFile> = emptyList(),
+            /** Slot anggota yang pesannya dibalas (v1.0.20 — null = balasan ke pesan admin/sistem / bukan balasan). */
+            val replyToSlotId: String? = null,
+            /** Kutipan pesan yang dibalas (v1.0.20). */
+            val replyToText: String? = null,
+            /** Nama tampil live anggota yang pesannya dibalas ("Admin" bila balasan ke pesan admin/sistem). */
+            val replyToName: String? = null,
+            /** Id entri transkrip (v1.0.20 — sasaran [Salin]/[Balas]). */
+            val entryId: String = "",
         ) : RoomMessageItem()
 
         /** Catatan sistem (tengah, teks kecil abu-abu). */
@@ -100,6 +112,8 @@ object RoomDisplay {
             val text: String,
             val clock: String,
             val round: Int?,
+            /** Id entri transkrip (v1.0.20 — sasaran [Salin]/[Balas]). */
+            val entryId: String = "",
         ) : RoomMessageItem()
     }
 
@@ -122,12 +136,25 @@ object RoomDisplay {
                         text = entry.text.trim().removePrefix(SYSTEM_PREFIX).trim(),
                         clock = clock,
                         round = entry.round,
+                        entryId = entry.id,
                     )
                 entry.isAdmin ->
                     RoomMessageItem.AdminMessage(
                         text = entry.text,
                         clock = clock,
                         round = entry.round,
+                        files = entry.files,
+                        replyToSlotId = entry.replyToSlotId,
+                        replyToText = entry.replyToText,
+                        // Nama yang dibalas di-resolve live dari peta
+                        // (v1.0.20): anggota → nama tampilnya; balasan
+                        // ke pesan admin/sistem → "Admin".
+                        replyToName = if (entry.replyToId != null) {
+                            entry.replyToSlotId?.let { displayNameBySlot[it] } ?: "Admin"
+                        } else {
+                            null
+                        },
+                        entryId = entry.id,
                     )
                 else -> {
                     val displayName = displayNameBySlot[entry.sender]
@@ -141,6 +168,7 @@ object RoomDisplay {
                         clock = clock,
                         round = entry.round,
                         files = entry.files,
+                        entryId = entry.id,
                     )
                 }
             }

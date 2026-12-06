@@ -210,7 +210,16 @@ object RelayRoom {
      * anggota untuk satu giliran relay. [round] = nomor ronde (null
      * bila di luar ronde, mis. brief awal / pesan admin bebas).
      * [files] = kartu file hasil giliran ini (v1.0.19 — kosong bila
-     * giliran tidak menghasilkan file; tidak pernah dikarang).
+     * giliran tidak menghasilkan file; tidak pernah dikarang) atau
+     * lampiran yang dikirim admin (v1.0.20 — gambar/file via [+];
+     * entri boleh berteks KOSONG bila ada lampiran).
+     * [replyToId]/[replyToSlotId]/[replyToText] = balasan (v1.0.20):
+     * entri ini membalas entri [replyToId]; bila yang dibalas adalah
+     * jawaban anggota, [replyToSlotId] = slot anggota itu (round
+     * berikutnya hanya dijawab anggota itu — tanpa @mention);
+     * balasan ke pesan admin/sistem punya [replyToSlotId] null
+     * (broadcast biasa). [replyToText] = kutipan pesan yang dibalas
+     * (maks 200 karakter saat dicatat).
      */
     data class TranscriptEntry(
         val id: String,
@@ -219,9 +228,15 @@ object RelayRoom {
         val timestamp: Long,
         val round: Int? = null,
         val files: List<AttachedFile> = emptyList(),
+        val replyToId: String? = null,
+        val replyToSlotId: String? = null,
+        val replyToText: String? = null,
     ) {
         /** True bila entri ini pesan admin/user (bukan giliran agen). */
         val isAdmin: Boolean get() = sender == SENDER_ADMIN
+
+        /** True bila entri ini membalas pesan lain. */
+        val isReply: Boolean get() = replyToId != null
 
         fun toJson(): JSONObject = JSONObject().apply {
             put("id", id)
@@ -232,26 +247,35 @@ object RelayRoom {
             if (files.isNotEmpty()) {
                 put("files", JSONArray().apply { files.forEach { put(it.toJson()) } })
             }
+            if (replyToId != null) put("replyToId", replyToId)
+            if (replyToSlotId != null) put("replyToSlotId", replyToSlotId)
+            if (replyToText != null) put("replyToText", replyToText)
         }
 
         companion object {
             fun fromJson(obj: JSONObject): TranscriptEntry? = try {
                 val id = obj.optString("id", "")
                 val text = obj.optString("text", "")
-                if (id.isBlank() || text.isBlank()) null else TranscriptEntry(
+                // v1.0.20: teks BOLEH kosong bila ada lampiran
+                // (pesan admin yang hanya berisi gambar/file).
+                val files = obj.optJSONArray("files")?.let { arr ->
+                    buildList {
+                        for (i in 0 until arr.length()) {
+                            arr.optJSONObject(i)?.let { AttachedFile.fromJson(it) }
+                                ?.let { add(it) }
+                        }
+                    }
+                } ?: emptyList()
+                if (id.isBlank() || (text.isBlank() && files.isEmpty())) null else TranscriptEntry(
                     id = id,
                     sender = obj.optString("sender", SENDER_ADMIN),
                     text = text,
                     timestamp = obj.optLong("timestamp", 0L),
                     round = if (obj.has("round")) obj.optInt("round") else null,
-                    files = obj.optJSONArray("files")?.let { arr ->
-                        buildList {
-                            for (i in 0 until arr.length()) {
-                                arr.optJSONObject(i)?.let { AttachedFile.fromJson(it) }
-                                    ?.let { add(it) }
-                            }
-                        }
-                    } ?: emptyList(),
+                    files = files,
+                    replyToId = obj.optString("replyToId", "").ifBlank { null },
+                    replyToSlotId = obj.optString("replyToSlotId", "").ifBlank { null },
+                    replyToText = obj.optString("replyToText", "").ifBlank { null },
                 )
             } catch (e: Exception) {
                 null
@@ -278,6 +302,13 @@ object RelayRoom {
      * antrean ini sampai ada round kosong yang menjawabnya (FIFO,
      * tertua dulu, lintas room). [queuedAt] = kapan pesan dikirim
      * (dipakai urutan antrean global); [id] unik per pesan.
+     * [replyToSlotId]/[replyToText] = balasan (v1.0.20): bila pesan
+     * ini membalas jawaban anggota, hanya slot itu yang menjawab
+     * (tanpa @mention); null = aturan @mention biasa. [replyToText]
+     * = kutipan pesan yang dibalas (masuk konteks prompt).
+     * [attachmentNote] = catatan lampiran (v1.0.20), mis. "Lampiran:
+     * foto.jpg (gambar, 1,2 MB)" — masuk konteks prompt + dipakai
+     * sebagai teks antrean bila caption kosong.
      * Antrean PERSISTEN di file room yang sama (rooms.json) supaya
      * tidak hilang bila aplikasi ditutup/dibunuh di tengah antrean.
      */
@@ -285,11 +316,17 @@ object RelayRoom {
         val id: String,
         val text: String,
         val queuedAt: Long,
+        val replyToSlotId: String? = null,
+        val replyToText: String? = null,
+        val attachmentNote: String? = null,
     ) {
         fun toJson(): JSONObject = JSONObject().apply {
             put("id", id)
             put("text", text)
             put("queuedAt", queuedAt)
+            if (replyToSlotId != null) put("replyToSlotId", replyToSlotId)
+            if (replyToText != null) put("replyToText", replyToText)
+            if (attachmentNote != null) put("attachmentNote", attachmentNote)
         }
 
         companion object {
@@ -300,6 +337,9 @@ object RelayRoom {
                     id = id,
                     text = text,
                     queuedAt = obj.optLong("queuedAt", 0L),
+                    replyToSlotId = obj.optString("replyToSlotId", "").ifBlank { null },
+                    replyToText = obj.optString("replyToText", "").ifBlank { null },
+                    attachmentNote = obj.optString("attachmentNote", "").ifBlank { null },
                 )
             } catch (e: Exception) {
                 null

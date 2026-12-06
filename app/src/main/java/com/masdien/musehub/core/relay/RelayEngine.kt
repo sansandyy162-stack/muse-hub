@@ -267,6 +267,17 @@ class RelayEngine(
         maxTurns: Int = DEFAULT_MAX_TURNS,
         listener: RelayRoundListener? = null,
         recordAdminMessage: Boolean = true,
+        /**
+         * Slot anggota yang pesannya dibalas (v1.0.20 — balasan):
+         * HANYA anggota ini yang mendapat giliran, TANPA perlu
+         * @mention. null = aturan @mention biasa (broadcast bila
+         * tidak ada mention yang cocok).
+         */
+        replyToSlotId: String? = null,
+        /** Kutipan pesan yang dibalas (v1.0.20) — masuk konteks prompt. */
+        replyToText: String? = null,
+        /** Catatan lampiran admin (v1.0.20) — masuk konteks prompt. */
+        attachmentNote: String? = null,
     ): RelayRoundResult {
         require(adminMessage.isNotBlank()) { "Pesan admin tidak boleh kosong." }
         require(maxTurns >= 1) { "maxTurns minimal 1." }
@@ -300,11 +311,19 @@ class RelayEngine(
                 roomId, RelayRoom.SENDER_ADMIN, adminMessage, round = roundNumber,
             )
         }
-        // Sasaran = semua anggota (broadcast) atau hanya yang
-        // di-@mention; dibatasi [maxTurns] anggota per round.
-        val targets = parseMentionTargets(
-            adminMessage, room0, manager.detectedNamesFor(room0),
-        ).take(maxTurns)
+        // Sasaran = HANYA anggota yang pesannya dibalas (v1.0.20 —
+        // tanpa @mention), atau semua anggota / yang di-@mention;
+        // dibatasi [maxTurns] anggota per round. Balasan ke slot
+        // yang bukan anggota = jatuh kembali ke aturan @mention.
+        val targets = if (replyToSlotId != null &&
+            room0.members.any { it.slotId == replyToSlotId }
+        ) {
+            room0.members.filter { it.slotId == replyToSlotId }
+        } else {
+            parseMentionTargets(
+                adminMessage, room0, manager.detectedNamesFor(room0),
+            )
+        }.take(maxTurns)
         val turnsDone = AtomicInteger(0)
         val roomGone = AtomicBoolean(false)
         var stopped = false
@@ -334,6 +353,9 @@ class RelayEngine(
                             turnsDone = turnsDone,
                             roomGone = roomGone,
                             fileDetector = fileDetector,
+                            replyToSlotId = replyToSlotId,
+                            replyToText = replyToText,
+                            attachmentNote = attachmentNote,
                         )
                     }.apply { name = "relay-turn-$roomId-${member.slotId}" }
                 }
@@ -396,6 +418,9 @@ class RelayEngine(
         turnsDone: AtomicInteger,
         roomGone: AtomicBoolean,
         fileDetector: TurnFileDetector,
+        replyToSlotId: String? = null,
+        replyToText: String? = null,
+        attachmentNote: String? = null,
     ) {
         val room = manager.getRoom(roomId)
         if (room == null) {
@@ -407,6 +432,9 @@ class RelayEngine(
             RelayRoom.Display.displayName(names[member.slotId])
         val prompt = buildTurnPrompt(
             room, member.slotId, adminMessage, names, roundNumber,
+            replyToSlotId = replyToSlotId,
+            replyToText = replyToText,
+            attachmentNote = attachmentNote,
         )
         listener?.onTurnStarted(roomId, member.slotId, turnNumber)
         // v1.0.19: potret folder unduhan SEBELUM giliran — file yang
@@ -550,6 +578,15 @@ class RelayEngine(
      *
      * v1.0.18: peran HANYA dari yang tersimpan (admin); tanpa peran
      * = brief generik, tanpa tebakan dari nama.
+     *
+     * v1.0.20 — balasan + lampiran: bila pesan ini membalas jawaban
+     * anggota ([replyToSlotId]/[replyToText]), prompt menyebut
+     * kutipan yang dibalas dan menegaskan anggota ini satu-satunya
+     * yang dituju. Bila ada lampiran ([attachmentNote]), prompt
+     * menyebut nama/jenis/ukuran file — DENGAN catatan jujur bahwa
+     * jalur native TIDAK punya input gambar/file (grep "image" di
+     * modul native: nol hasil), jadi agen TIDAK menerima isi
+     * file/gambarnya langsung, hanya info file ini.
      */
     fun buildTurnPrompt(
         room: RelayRoom.Room,
@@ -557,6 +594,9 @@ class RelayEngine(
         adminMessage: String,
         detectedNameBySlot: Map<String, String> = emptyMap(),
         roundNumber: Int = 1,
+        replyToSlotId: String? = null,
+        replyToText: String? = null,
+        attachmentNote: String? = null,
     ): String {
         val names = RelayRoom.Display.memberNames(room, detectedNameBySlot)
         val myName = names[slotId] ?: slotId
@@ -597,6 +637,30 @@ class RelayEngine(
         }
         return buildString {
             append(context)
+            // v1.0.20 — konteks balasan: pesan ini membalas jawaban
+            // anggota; kutipan + penegasan "kamu satu-satunya yang
+            // dituju" masuk prompt (routing-nya sudah dipastikan
+            // di startRound — hanya anggota ini yang mendapat giliran).
+            if (!replyToText.isNullOrBlank() && replyToSlotId != null) {
+                val repliedName = names[replyToSlotId] ?: replyToSlotId
+                append("\nKonteks balasan: Admin membalas pesan $repliedName: ")
+                append("\"$replyToText\" — jawab balasan itu secara langsung; ")
+                append("kamu satu-satunya anggota yang dituju kali ini.\n")
+            }
+            // v1.0.20 — konteks lampiran: nama/jenis/ukuran file +
+            // batas jujur (jalur native tidak punya input gambar/file
+            // — agen TIDAK menerima isi file/gambarnya langsung).
+            // Blok ini dilewati bila catatan lampiran SAMA dengan isi
+            // pesan (caption kosong → teks antrean = catatan itu).
+            if (!attachmentNote.isNullOrBlank() &&
+                attachmentNote.trim() != adminMessage.trim()
+            ) {
+                append("\nLampiran admin: $attachmentNote. Catatan: kamu ")
+                append("TIDAK menerima isi file/gambarnya langsung melalui ")
+                append("jalur ini — hanya info nama, jenis, dan ukuran di ")
+                append("atas. Bila isi file penting untuk jawabanmu, minta ")
+                append("admin menjelaskan isinya.\n")
+            }
             append("\n\nPesan Admin (ronde $roundNumber):\n")
             append(adminMessage)
             append("\n\nBalas sebagai $myName sesuai peranmu, lanjutkan percakapan room ini.")

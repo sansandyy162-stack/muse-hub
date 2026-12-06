@@ -245,4 +245,72 @@ class RoomDisplayTest {
             RoomDisplay.neutralizeSlotRefs("Nama room tidak boleh kosong.", labels),
         )
     }
+
+    // ------------------------------------------------------------------
+    // v1.0.20 — balasan + lampiran di pemetaan transkrip
+    // ------------------------------------------------------------------
+
+    @Test
+    fun mapTranscript_balasanAdmin_membawaKutipanNamaDanLampiran() {
+        val files = listOf(
+            RelayRoom.AttachedFile(
+                name = "foto.jpg", sizeBytes = 12345L, localPath = "/tmp/foto.jpg",
+            ),
+        )
+        val r = room(
+            transcript = listOf(
+                entry("acc_dhy", "Laporan selesai.", round = 1),
+                entry("admin", "Bagus, lanjutkan.", round = 2).copy(
+                    files = files,
+                    replyToId = "msg_1700000000000-acc_dhy",
+                    replyToSlotId = "acc_dhy",
+                    replyToText = "Laporan selesai.",
+                ),
+                entry("admin", "Halo semua.", round = 2),
+            ),
+        )
+        val items = RoomDisplay.mapTranscript(
+            r,
+            mapOf("acc_dhy" to "Dhy Asli", "acc_elio" to "Elio Asli"),
+        )
+        // Entri pertama: kartu anggota, entryId ikut terbawa (sasaran
+        // [Salin]/[Balas]).
+        val member = items[0] as RoomDisplay.RoomMessageItem.MemberMessage
+        assertEquals("msg_1700000000000-acc_dhy", member.entryId)
+        // Entri kedua: bubble admin yang membalas Dhy — kutipan +
+        // nama yang dibalas (live) + lampiran terbawa.
+        val reply = items[1] as RoomDisplay.RoomMessageItem.AdminMessage
+        assertEquals("acc_dhy", reply.replyToSlotId)
+        assertEquals("Laporan selesai.", reply.replyToText)
+        assertEquals("Dhy Asli", reply.replyToName)
+        assertEquals(files, reply.files)
+        assertEquals("msg_1700000000000-admin", reply.entryId)
+        // Entri ketiga: pesan biasa — bukan balasan (tanpa kutipan/nama).
+        val plain = items[2] as RoomDisplay.RoomMessageItem.AdminMessage
+        assertEquals(null, plain.replyToSlotId)
+        assertEquals(null, plain.replyToText)
+        assertEquals(null, plain.replyToName)
+        assertEquals(emptyList<RelayRoom.AttachedFile>(), plain.files)
+    }
+
+    @Test
+    fun mapTranscript_balasanKePesanAdmin_namaYangDibalasAdmin() {
+        val r = room(
+            transcript = listOf(
+                entry("admin", "Kerjakan ini.").copy(
+                    replyToId = "msg_lama",
+                    replyToSlotId = null,
+                    replyToText = "Halo semua.",
+                ),
+            ),
+        )
+        val items = RoomDisplay.mapTranscript(
+            r,
+            mapOf("acc_dhy" to "Dhy Asli", "acc_elio" to "Elio Asli"),
+        )
+        val reply = items[0] as RoomDisplay.RoomMessageItem.AdminMessage
+        assertEquals(null, reply.replyToSlotId)
+        assertEquals("Halo semua.", reply.replyToText)
+        assertEquals("Admin", reply.replyToName)
+    }
 }

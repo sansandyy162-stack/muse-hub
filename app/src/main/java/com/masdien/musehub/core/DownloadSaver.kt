@@ -152,6 +152,41 @@ object DownloadSaver {
         }
     }
 
+    /**
+     * Simpan isi [stream] ke subfolder "Muse Hub" di Downloads —
+     * STREAMING (tidak memuat seluruh file ke memori), dipakai
+     * lampiran yang dipilih admin dari [+] room relay (v1.0.20):
+     * gambar/file dari photo picker / file picker disalin dulu ke
+     * folder ini (jadi ikut masuk menu File Download), baru
+     * dilampirkan ke pesan sebagai [RelayRoom.AttachedFile] lokal.
+     *
+     * Return nama file AKHIR yang tersimpan (sudah disanitasi), atau
+     * null bila gagal / ukuran melebihi [MAX_REMOTE_DOWNLOAD_BYTES].
+     * File setengah jadi dihapus pada segala kegagalan.
+     * [contentLength] = ukuran yang diketahui pemanggil (-1 bila
+     * tidak diketahui — pemeriksaan "unduhan tidak lengkap" dilewati).
+     */
+    suspend fun saveStreamToDownloads(
+        context: Context,
+        stream: java.io.InputStream,
+        filename: String,
+        mimeType: String,
+        contentLength: Long = -1L,
+        onProgress: (downloadedBytes: Long, totalBytes: Long) -> Unit = { _, _ -> },
+    ): String? {
+        if (contentLength > MAX_REMOTE_DOWNLOAD_BYTES) return null
+        val safeName = sanitizeFilename(filename, mimeType)
+        return try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                streamToMediaStore(context, stream, contentLength, safeName, mimeType, onProgress)
+            } else {
+                streamToFileApi(stream, contentLength, safeName, onProgress)
+            }
+        } catch (e: Exception) {
+            null
+        }
+    }
+
     /** Salin isi koneksi ke MediaStore (API 29+) dengan progres. Return nama akhir yang tersimpan, atau null bila gagal. */
     private suspend fun streamToMediaStore(
         context: Context,
@@ -159,8 +194,24 @@ object DownloadSaver {
         filename: String,
         mimeType: String,
         onProgress: (Long, Long) -> Unit,
+    ): String? = streamToMediaStore(
+        context,
+        connection.inputStream,
+        connection.contentLengthLong,
+        filename,
+        mimeType,
+        onProgress,
+    )
+
+    /** Salin isi stream ke MediaStore (API 29+) dengan progres. Return nama akhir yang tersimpan, atau null bila gagal. */
+    private suspend fun streamToMediaStore(
+        context: Context,
+        input: java.io.InputStream,
+        total: Long,
+        filename: String,
+        mimeType: String,
+        onProgress: (Long, Long) -> Unit,
     ): String? {
-        val total = connection.contentLengthLong
         val values = ContentValues().apply {
             put(MediaStore.MediaColumns.DISPLAY_NAME, filename)
             put(MediaStore.MediaColumns.MIME_TYPE, mimeType)
@@ -172,7 +223,7 @@ object DownloadSaver {
         ) ?: return null
         return try {
             context.contentResolver.openOutputStream(uri)?.use { output ->
-                copyStream(connection, output, total, onProgress)
+                copyStream(input, output, total, onProgress)
             } ?: return null
             val done = ContentValues().apply {
                 put(MediaStore.MediaColumns.IS_PENDING, 0)
@@ -204,8 +255,20 @@ object DownloadSaver {
         connection: HttpURLConnection,
         filename: String,
         onProgress: (Long, Long) -> Unit,
+    ): String? = streamToFileApi(
+        connection.inputStream,
+        connection.contentLengthLong,
+        filename,
+        onProgress,
+    )
+
+    /** Salin isi stream ke file langsung (API < 29) dengan progres. Return nama akhir yang tersimpan, atau null bila gagal. */
+    private suspend fun streamToFileApi(
+        input: java.io.InputStream,
+        total: Long,
+        filename: String,
+        onProgress: (Long, Long) -> Unit,
     ): String? {
-        val total = connection.contentLengthLong
         val dir = File(
             Environment.getExternalStoragePublicDirectory(
                 Environment.DIRECTORY_DOWNLOADS,
@@ -216,7 +279,7 @@ object DownloadSaver {
         val target = uniqueFile(dir, filename)
         return try {
             target.outputStream().use { output ->
-                copyStream(connection, output, total, onProgress)
+                copyStream(input, output, total, onProgress)
             }
             target.name
         } catch (e: Exception) {
@@ -225,9 +288,9 @@ object DownloadSaver {
         }
     }
 
-    /** Salin byte koneksi → output dengan progres (throttle 200 ms). */
+    /** Salin byte stream → output dengan progres (throttle 200 ms). */
     private suspend fun copyStream(
-        connection: HttpURLConnection,
+        input: java.io.InputStream,
         output: OutputStream,
         total: Long,
         onProgress: (Long, Long) -> Unit,
@@ -235,10 +298,10 @@ object DownloadSaver {
         val buffer = ByteArray(8 * 1024)
         var downloaded = 0L
         var lastReportAt = 0L
-        connection.inputStream.use { input ->
+        input.use {
             while (true) {
                 currentCoroutineContext().ensureActive()
-                val read = input.read(buffer)
+                val read = it.read(buffer)
                 if (read < 0) break
                 output.write(buffer, 0, read)
                 downloaded += read
