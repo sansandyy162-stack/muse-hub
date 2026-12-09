@@ -41,6 +41,9 @@ jobs:
       - name: Install frontend deps
         run: npm ci
 
+      - name: Check Tauri command-arg casing (regression guard)
+        run: python scripts/check-tauri-args.py
+
       - name: Run Rust unit tests (protocol)
         run: cargo test --manifest-path src-tauri/Cargo.toml
 

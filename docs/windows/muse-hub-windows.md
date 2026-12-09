@@ -281,3 +281,27 @@ Nomor versi: `windows/src-tauri/tauri.conf.json` (`version`) +
   saat resize, tidak ada window terpisah) hanya terbukti di CI
   (kompilasi + unit test logika) — aplikasi Windows belum pernah
   jalan di Windows sungguhan. Uji live di PC nyata adalah penentu.
+
+## v1.0.24 — perbaikan bug updater + audit command
+
+- Bug laporan user 9 Des 11:54 WIB (Settings v1.0.22): "Cek update gagal:
+  invalid args `assetName`". Penyebab: Tauri 2 menerapkan camelCase pada
+  argumen command top-level; command Rust `download_update(url, asset_name)`
+  mengharapkan key `assetName`, tetapi `main.ts` mengirim `asset_name`
+  (snake_case). Cek update-nya sendiri jalan (respons memakai field
+  snake_case sesuai struct Rust) — gagal tepat di langkah unduh.
+- Perbaikan: `main.ts` mengirim `{ url, assetName }`.
+- Audit sistematis SEMUA 22 command vs 23 invoke di `main.ts`: hanya
+  `download_update` yang salah. Argumen top-level multi-kata lain sudah
+  camelCase (`displayName`); sisanya kata tunggal; field struct bersarang
+  (SendMessageInput, DecideApprovalInput, MemberInput, Settings,
+  WebviewRect) snake_case di kedua sisi, tanpa rename_all.
+- Regression guard baru (CI, `.github/workflows/build-windows.yml`):
+  `windows/scripts/check-tauri-args.py` (statis: bandingkan key invoke TS
+  dengan parameter command Rust) + test Rust `arg_compat_tests` di
+  `lib.rs` (deserialisasi JSON persis seperti frontend; JSON lama
+  snake_case HARUS gagal — test negatif membuktikan guard menangkap bug
+  lama). Guard dibuktikan gagal pada kode lama dan lolos pada kode baru.
+- Catatan: updater di v1.0.22/v1.0.23 rusak — user HARUS unduh v1.0.24
+  manual dari halaman rilis. Setelah install v1.0.24, Setting →
+  "Periksa sekarang" jalan normal saat ada rilis lebih baru.

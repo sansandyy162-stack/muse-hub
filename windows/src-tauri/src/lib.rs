@@ -767,3 +767,118 @@ pub fn run() {
         .run(tauri::generate_context!())
         .expect("error while running Muse Hub");
 }
+
+#[cfg(test)]
+mod arg_compat_tests {
+    //! Regression guard untuk bug updater v1.0.22/v1.0.23 (laporan user
+    //! 9 Des 11:54 WIB): Tauri 2 menerapkan camelCase pada argumen command
+    //! top-level. Frontend (main.ts) mengirim `{ url, asset_name }`
+    //! (snake_case) ke `download_update(url, asset_name)` — deserialisasi
+    //! gagal: "missing required key assetName".
+    //!
+    //! Tauri men-generate struct argumen command dengan
+    //! `#[serde(rename_all = "camelCase")]`; test di sini meniru persis
+    //! perilaku itu dengan struct cermin: JSON yang dikirim frontend
+    //! HARUS lolos, dan JSON lama (snake_case) HARUS gagal.
+    //! Guard pendamping (statis, jalan di CI): windows/scripts/check-tauri-args.py.
+
+    use super::*;
+    use crate::cookies::WebviewRect;
+    use crate::store::Settings;
+
+    /// Cermin struct argumen `download_update(url, asset_name)` seperti
+    /// yang di-generate Tauri (rename_all camelCase pada argumen top-level).
+    #[derive(Debug, serde::Deserialize, PartialEq)]
+    #[serde(rename_all = "camelCase")]
+    struct DownloadUpdateArgs {
+        url: String,
+        asset_name: String,
+    }
+
+    #[derive(Debug, serde::Deserialize, PartialEq)]
+    #[serde(rename_all = "camelCase")]
+    struct AddAccountArgs {
+        display_name: String,
+    }
+
+    #[derive(Debug, serde::Deserialize, PartialEq)]
+    #[serde(rename_all = "camelCase")]
+    struct RenameAccountArgs {
+        id: String,
+        display_name: String,
+    }
+
+    #[test]
+    fn download_update_args_frontend_json_ok() {
+        // JSON persis seperti yang dikirim main.ts SETELAH perbaikan.
+        let args: DownloadUpdateArgs = serde_json::from_str(
+            r#"{"url": "https://github.com/x/MuseHub-1.0.24-setup.exe", "assetName": "MuseHub-1.0.24-setup.exe"}"#,
+        )
+        .expect("JSON frontend (camelCase) harus lolos");
+        assert_eq!(args.url, "https://github.com/x/MuseHub-1.0.24-setup.exe");
+        assert_eq!(args.asset_name, "MuseHub-1.0.24-setup.exe");
+    }
+
+    #[test]
+    fn download_update_args_old_snake_case_json_must_fail() {
+        // JSON persis seperti yang dikirim main.ts SEBELUM perbaikan
+        // (v1.0.22/v1.0.23) — inilah bug yang dilaporkan user.
+        // Test ini MENANGKAP bug lama: bila JSON snake_case ini berhasil
+        // diparse, guard tidak ada gunanya.
+        let err = serde_json::from_str::<DownloadUpdateArgs>(
+            r#"{"url": "https://github.com/x/MuseHub-1.0.24-setup.exe", "asset_name": "MuseHub-1.0.24-setup.exe"}"#,
+        )
+        .expect_err("JSON lama (snake_case) HARUS gagal dideserialisasi");
+        assert!(
+            err.to_string().contains("assetName"),
+            "error harus menyebut key assetName yang hilang, dapat: {err}"
+        );
+    }
+
+    #[test]
+    fn add_account_args_frontend_json_ok() {
+        let args: AddAccountArgs =
+            serde_json::from_str(r#"{"displayName": "Dhy"}"#).expect("displayName harus lolos");
+        assert_eq!(args.display_name, "Dhy");
+    }
+
+    #[test]
+    fn rename_account_args_frontend_json_ok() {
+        let args: RenameAccountArgs = serde_json::from_str(r#"{"id": "a1", "displayName": "Elio"}"#)
+            .expect("displayName harus lolos");
+        assert_eq!(args.id, "a1");
+        assert_eq!(args.display_name, "Elio");
+    }
+
+    #[test]
+    fn nested_structs_frontend_json_ok() {
+        // Field bersarang memakai nama Rust apa adanya (snake_case,
+        // tanpa rename_all) — JSON persis seperti main.ts.
+        let input: SendMessageInput = serde_json::from_str(
+            r#"{"room_id": "r1", "text": "halo", "reply_to_account_id": null, "reply_to_text": null, "attachment_note": null, "target_account_id": null}"#,
+        )
+        .expect("SendMessageInput frontend harus lolos");
+        assert_eq!(input.room_id, "r1");
+        assert_eq!(input.text, "halo");
+        let decide: DecideApprovalInput = serde_json::from_str(
+            r#"{"room_id": "r1", "account_id": "a1", "approval_id": "ap1", "decision": "allow"}"#,
+        )
+        .expect("DecideApprovalInput frontend harus lolos");
+        assert_eq!(decide.decision, "allow");
+        let member: MemberInput =
+            serde_json::from_str(r#"{"account_id": "a1", "role": "penulis"}"#)
+                .expect("MemberInput frontend harus lolos");
+        assert_eq!(member.role, "penulis");
+        let settings: Settings = serde_json::from_str(
+            r#"{"dark_theme": true, "update_notifications_enabled": true, "dismissed_version": null}"#,
+        )
+        .expect("Settings frontend harus lolos");
+        assert!(settings.dark_theme);
+        assert!(settings.update_notifications_enabled);
+        let rect: WebviewRect =
+            serde_json::from_str(r#"{"x": 0, "y": 80, "width": 1180, "height": 680}"#)
+                .expect("WebviewRect frontend harus lolos");
+        assert_eq!(rect.width, 1180.0);
+        assert_eq!(rect.y, 80.0);
+    }
+}

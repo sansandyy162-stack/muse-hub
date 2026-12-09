@@ -5,7 +5,7 @@ import "./styles.css";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 
-const VERSION_FALLBACK = "1.0.23";
+const VERSION_FALLBACK = "1.0.24";
 
 interface Account {
   id: string;
@@ -489,7 +489,7 @@ function bindCommon() {
       if (r.status === "available") {
         if (out) out.textContent = `Update tersedia: v${r.version}. Mengunduh installer…`;
         if (r.download_url && r.asset_name) {
-          const path = await invoke<string>("download_update", { url: r.download_url, asset_name: r.asset_name });
+          const path = await invoke<string>("download_update", { url: r.download_url, assetName: r.asset_name });
           if (out) out.textContent = `Installer diunduh ke ${path} — installer sedang dibuka.`;
           toast("Installer update sedang dibuka.");
         }
