@@ -44,6 +44,9 @@ jobs:
       - name: Check Tauri command-arg casing (regression guard)
         run: python scripts/check-tauri-args.py
 
+      - name: Test in-page quota JS payload (Node mock Turbopack)
+        run: node scripts/test-in-page-quota.mjs
+
       - name: Run Rust unit tests (protocol)
         run: cargo test --manifest-path src-tauri/Cargo.toml
 

@@ -1,6 +1,6 @@
 # Muse Hub Windows
 
-- **Status:** v1.0.28 (Enumerasi semua nama action + discovery halaman /settings; jalur Turbopack in-page tetap langkah berikut, belum dikirim)
+- **Status:** v1.0.29 (Jalur Turbopack in-page untuk pembacaan token — pemicu v1.0.28 terpenuhi; POST langsung terbukti mati)
 - **Framework:** Tauri 2 (Rust + WebView2 + frontend Vite + TypeScript vanilla)
 - **Repo:** `sansandyy162-stack/muse-hub` (PUBLIK — tetap publik)
 - **Rilis:** https://github.com/sansandyy162-stack/muse-hub/releases
@@ -391,6 +391,91 @@ Nomor versi: `windows/src-tauri/tauri.conf.json` (`version`) +
   terbukti saat user menekan "Cek token" setelah install v1.0.26.
   Bila retry dengan ID segar tetap 409, diagnostik baru akan
   menampilkan isi error server — itulah bukti berikutnya.
+
+## v1.0.29 — Jalur Turbopack in-page untuk pembacaan token
+
+- Laporan diagnostik user 9 Des 14:06 WIB (akun Elio, dari v1.0.28):
+  "POST fetchSubscriptionAction gagal (HTTP 409); discovery gagal —
+  GET / → HTTP 200, 160.1 KB; 112 path JS; 24 terunduh (1.0 MB),
+  0 gagal; createServerReference 1x di 1 chunk; fetchSubscriptionAction
+  0x; nama mirip Subscription: -; nama action: - | /settings → HTTP
+  200, 150.0 KB; 112 path JS; CSR 1x di 1 chunk; fetchSubscriptionAction
+  0x (batas 24 chunk / 8 MiB habis — sebagian chunk tidak dipindai)" +
+  "Isi error server: Server Action unavailable." Pemicu langkah
+  berikut di v1.0.28 TERPENUHI: pemindaian bundle mentok di anggaran
+  (112 path, hanya 24 terpindai — action BISA SAJA ada di chunk yang
+  tidak terpindai, jadi bukti "tidak ada" tidak konklusif) dan "nama
+  action: -" meski ada 1x `createServerReference` (pola ekstraksi nama
+  tidak cocok dengan format bundle saat ini). POST langsung ke
+  `https://muse.ai/` dengan header `next-action` TERBUKTI mati.
+- Yang dibangun (Windows saja — `protocol.rs`, `cookies.rs`,
+  `lib.rs`, `main.ts`):
+  - **Jalur in-page Turbopack** (port pola `session_manager.rs`
+    ldjx7): token dibaca DARI DALAM tab WebView akun yang sudah
+    login. `IN_PAGE_QUOTA_JS` (`protocol.rs`) memindai
+    `globalThis.TURBOPACK` (bentuk array chunk + bentuk objek
+    runtime; modul yang sudah dimuat + `tp.c` cache modul) untuk
+    SEMUA nama action `createServerReference` (regex ketat + pemindaian
+    longgar 400 karakter — menangkap kasus "nama action: -" di
+    v1.0.28), mencatat ID + ID modul `fetchSubscriptionAction` bila
+    ada, dan modul `preloadHatchSettingsData`. Bila ID belum ketemu,
+    ia fetch script tag `/_next/static/` di DOM (force-cache,
+    same-origin). Lalu ia memanggil aksi kuota dari konteks halaman:
+    (a) fungsi modul langsung via `tp.i(modId)` — tanpa routing
+    action ID sama sekali; (b) `preloadHatchSettingsData` via
+    `tp.A(modId)`; (c) `callServer` dari cache modul (ID ditemukan
+    atau ID default lama). Hasilnya dicari node langganannya
+    (`findSubNode`, kedalaman maks 4) dan node itu DIPANGKAS ke
+    whitelist key kuota saja sebelum menyeberang ke Rust — nilai di
+    luar whitelist tidak pernah keluar dari halaman. Runtime ctx
+    didapat lewat trik modul palsu ldjx7 (`push` modul
+    `__musehub_init__` id 999999991 + entri run).
+  - **Plumbing Tauri** (`cookies.rs`): `resolve_eval_webview`
+    memakai webview tab akun yang sudah terbuka (bila URL-nya
+    muse.ai), atau membuat child webview 1x1 tersembunyi berlabel
+    `account-<id>` dengan `data_directory` akun itu (navigasi ke
+    muse.ai) — webview ini TETAP menjadi webview tab akun, jadi saat
+    user membuka tab, `show_account_tab` memakainya lagi. TIDAK
+    membuka window baru. `eval_string` (oneshot +
+    `eval_with_callback` + timeout, pola ldjx7) menjalankan probe
+    kesiapan (`readyState === "complete"` + host muse.ai, maks 15
+    dtk), kick-off `IN_PAGE_QUOTA_JS`, lalu poll hasil maks 15 dtk.
+  - **Urutan fallback** (`refresh_quota`, `lib.rs`): POST dulu
+    (murah + cepat; bila Muse memulihkan action-nya, langsung
+    bekerja), lalu jalur in-page bila POST gagal. Jalur POST +
+    discovery dipertahankan sebagai percobaan pertama, bukan dihapus.
+    Bila kedua jalur gagal, satu diagnostik tahap "inpage"
+    menggabungkan kedua alasan ("POST gagal (...); jalur in-page juga
+    gagal: ...") + rincian in-page (nama action, bentuk hasil).
+    Frontend menampilkan label "Rincian in-page" untuk tahap itu.
+  - **Anggaran discovery naik 24 → 48 chunk** (total unduhan tetap
+    maks 8 MiB) sebagai pelengkap murah — bukan pengganti jalur
+    in-page. Teks batas di laporan discovery kini memakai konstanta
+    (tidak lagi hardcode "24 chunk / 8 MiB").
+  - **Cek senyap dashboard paralel** (`main.ts`): `Promise.all`
+    untuk cek login + token semua akun — jalur in-page bisa menunggu
+    muat halaman belasan detik per akun bila tab belum terbuka.
+- Keamanan: payload JS TIDAK PERNAH membaca cookie / localStorage /
+  token (test negatif di Rust + Node); node yang menyeberang ke Rust
+  hanya berisi key kuota whitelist; `map_subscription_value` di Rust
+  hanya membaca key yang dikenal; diagnostik hanya nama action +
+  bentuk struktur (nama key) + alasan.
+- Test: 33 test protokol Rust lolos lokal (mock crate, tanpa Tauri)
+  termasuk 7 test in-page baru (parse hasil ok/lapis ganda/tahap
+  gagal/JSON rusak/nilai sensitif tidak bocor/marker payload);
+  `scripts/test-in-page-quota.mjs` (Node, mock Turbopack — 9 skenario:
+  via fungsi modul, via callServer, via fetch script tag,
+  no_turbopack, no_action, call_failed, no_quota_node, wrong_host,
+  tanpa akses cookie) lolos; langkah Node baru di CI Windows;
+  `tsc + vite build` lolos; `check-tauri-args.py` OK (tidak ada
+  command baru — fallback menumpang di `refresh_quota`).
+- Android hanya bump versi (28→29, tanpa perubahan fungsional).
+- **Belum teruji live:** evaluasi JS di tab sungguhan TIDAK BISA
+  dibuktikan dari VM ini (tanpa runtime Windows/WebView2, muse.ai
+  tidak terjangkau). Yang terbukti baru: logika JS di mock Node +
+  parse Rust + build/CI. Token Elio terbaca atau tidak baru terbukti
+  saat user menekan "Cek token" setelah install v1.0.29 — atau
+  diagnostik in-page barunya yang dilaporkan.
 
 ## v1.0.28 — Enumerasi semua nama action + discovery halaman /settings
 

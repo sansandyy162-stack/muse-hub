@@ -161,7 +161,48 @@ async fn refresh_quota(app: AppHandle, state: State<'_, std::sync::Arc<AppState>
             }));
         }
     };
-    Ok(protocol::fetch_account_status(&state.auth, &state.http, &cookie).await)
+    // Urutan fallback (v1.0.29): jalur POST dulu — murah dan cepat;
+    // bila Muse memulihkan action-nya, jalur ini langsung bekerja.
+    // Bila POST gagal (terbukti mati untuk Elio: HTTP 409 "Server
+    // Action unavailable." sejak 9 Des), coba jalur in-page
+    // (`cookies::fetch_quota_in_page`): baca token dari DALAM tab
+    // WebView akun via pemindai Turbopack + pemanggil action di
+    // halaman (pola ldjx7). Jalur POST + discovery dipertahankan
+    // sebagai percobaan pertama, bukan dihapus.
+    let outcome = protocol::fetch_account_status(&state.auth, &state.http, &cookie).await;
+    let status = match &outcome {
+        Outcome::Ok(s) => s,
+        _ => return Ok(outcome),
+    };
+    if status.quota_detail.is_some() {
+        return Ok(outcome);
+    }
+    let post_diag = status.token_diagnostic.clone();
+    let inpage = cookies::fetch_quota_in_page(&app, &id).await;
+    if inpage.quota_detail.is_some() {
+        return Ok(Outcome::ok(inpage));
+    }
+    // Kedua jalur gagal — gabungkan alasan ke satu diagnostik tahap
+    // "inpage" supaya user melaporkan satu teks yang lengkap.
+    let post_reason = post_diag
+        .as_ref()
+        .map(|d| d.reason.as_str())
+        .unwrap_or("jalur POST gagal tanpa alasan");
+    let inpage_diag = inpage.token_diagnostic.clone().unwrap_or(protocol::TokenDiagnostic {
+        stage: "inpage".to_string(),
+        reason: "jalur in-page gagal tanpa alasan".to_string(),
+        shape: None,
+    });
+    Ok(Outcome::ok(protocol::AccountStatus {
+        quota_text: None,
+        quota_percent: None,
+        quota_detail: None,
+        token_diagnostic: Some(protocol::TokenDiagnostic {
+            stage: "inpage".to_string(),
+            reason: format!("POST gagal ({}); jalur in-page juga gagal: {}", post_reason, inpage_diag.reason),
+            shape: inpage_diag.shape,
+        }),
+    }))
 }
 
 // ---------------------------------------------------------------------------

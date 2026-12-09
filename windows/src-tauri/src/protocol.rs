@@ -945,7 +945,9 @@ pub struct AccountStatus {
 /// `stage` = tahap gagalnya: "cookie" (cookie tidak terbaca) | "auth"
 /// (auth_check gagal / sesi kedaluwarsa) | "post" (POST Server Action
 /// gagal: jaringan / HTTP) | "discovery" (ID action tidak ditemukan di
-/// bundle JS) | "parse" (respons diterima tapi parser tidak mengenalinya).
+/// bundle JS) | "parse" (respons diterima tapi parser tidak mengenalinya)
+/// | "inpage" (jalur in-page v1.0.29 gagal di salah satu tahapnya —
+/// lihat `parse_in_page_result`).
 ///
 /// `shape` = NAMA KEY JSON saja (top-level + key di dalam `usage` bila
 /// ada), dipotong secukupnya — TANPA nilai apa pun, supaya user bisa
@@ -1200,10 +1202,13 @@ fn summarize_response_shape(body: &str) -> Option<String> {
     None
 }
 
-/// Batas discovery (v1.0.27): maks 24 chunk JS (dulu 12) dan maks
-/// total unduhan 8 MiB, supaya bundle yang membesar / terpecah lebih
-/// banyak tetap terjangkau tanpa mengunduh tanpa batas.
-const MAX_DISCOVERY_CHUNKS: usize = 24;
+/// Batas discovery (v1.0.27): maks 48 chunk JS (v1.0.29; dulu 24,
+/// sebelumnya 12) dan maks total unduhan 8 MiB, supaya bundle yang
+/// membesar / terpecah lebih banyak tetap terjangkau tanpa mengunduh
+/// tanpa batas. Naik 24 → 48 karena laporan user 9 Des 14:06 WIB:
+/// 112 path JS ditemukan tapi hanya 24 yang terpindai. Pelengkap
+/// murah saja; perbaikan utamanya jalur in-page.
+const MAX_DISCOVERY_CHUNKS: usize = 48;
 const MAX_DISCOVERY_TOTAL_BYTES: usize = 8 * 1024 * 1024;
 /// Maks nama action mirip Subscription yang dilaporkan (nama saja).
 const MAX_SIMILAR_NAMES: usize = 8;
@@ -1508,13 +1513,13 @@ fn extract_all_action_names(js: &str) -> Vec<String> {
 /// Cari ID action `fetchSubscriptionAction` segar di bundle JS +
 /// laporkan tahap demi tahap (v1.0.27). Berhenti lebih awal begitu ID
 /// ditemukan (laporan saat itu mencerminkan pekerjaan sejauh itu);
-/// bila tidak ditemukan, SEMUA chunk (maks 24, total maks 8 MiB)
+/// bila tidak ditemukan, SEMUA chunk (maks 48, total maks 8 MiB)
 /// sudah dipindai dan laporan menjelaskan tepat di mana gagalnya.
 ///
 /// v1.0.28: bila homepage tidak menghasilkan ID, pindai juga halaman
 /// pengaturan (`/settings`) dengan pola yang sama — chunk yang sama
 /// TIDAK diunduh dua kali (deduplikasi per path), dan anggaran
-/// 24 chunk / 8 MiB berlaku TOTAL untuk semua halaman.
+/// 48 chunk / 8 MiB berlaku TOTAL untuk semua halaman.
 ///
 /// KEAMANAN: laporan hanya berisi hitungan, status HTTP, contoh path
 /// chunk, dan NAMA action — tidak pernah nilai cookie / token / isi
@@ -1542,7 +1547,7 @@ fn scan_chunk_js(js: &str) -> ChunkScan {
 }
 
 /// Path `/_next/static/*.js` unik di satu HTML, sesuai urutan
-/// kemunculan. Batas unduhan (24 chunk / 8 MiB) ditegakkan pemanggil
+/// kemunculan. Batas unduhan (48 chunk / 8 MiB) ditegakkan pemanggil
 /// — di sini SEMUA path yang ditemukan dilaporkan supaya laporan
 /// menyebut jumlah sebenarnya.
 fn extract_js_paths(html: &str) -> Vec<String> {
@@ -1570,7 +1575,7 @@ fn extract_js_paths(html: &str) -> Vec<String> {
 /// `/settings` dengan pola yang sama. Berhenti lebih awal begitu ID
 /// ditemukan (laporan saat itu mencerminkan pekerjaan sejauh itu).
 /// Chunk yang sama di dua halaman hanya diunduh + dipindai sekali,
-/// dan anggaran 24 chunk / 8 MiB berlaku TOTAL untuk semua halaman.
+/// dan anggaran 48 chunk / 8 MiB berlaku TOTAL untuk semua halaman.
 ///
 /// KEAMANAN: laporan hanya berisi hitungan, status HTTP, contoh path
 /// chunk, dan NAMA action — tidak pernah nilai cookie / token / isi
@@ -1732,7 +1737,7 @@ async fn discover_sub_action_id(
                 paths.len(),
             );
             if budget_hit {
-                line.push_str(" (batas 24 chunk / 8 MiB habis — sebagian chunk tidak dipindai)");
+                line.push_str(&format!(" (batas {} chunk / {} MiB habis — sebagian chunk tidak dipindai)", MAX_DISCOVERY_CHUNKS, MAX_DISCOVERY_TOTAL_BYTES / 1024 / 1024));
             }
             report.other_page_lines.push(line);
         }
@@ -2002,6 +2007,368 @@ async fn retry_post_after_http_error(
             format!("POST fetchSubscriptionAction gagal (HTTP {first_status}); pencarian ID action segar di bundle JS tidak menemukan ID (discovery gagal) — {}", report.summary()),
             first_err.body_snippet(),
         ))),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Kuota in-page via Turbopack (v1.0.29) — baca token DARI DALAM tab
+// WebView akun yang sudah login.
+// ---------------------------------------------------------------------------
+//
+// Latar: laporan user 9 Des 14:06 WIB (akun Elio, dari v1.0.28) —
+// POST langsung ke `https://muse.ai/` dengan header `next-action`
+// TERBUKTI mati (HTTP 409 "Server Action unavailable."), dan
+// pemindaian bundle mentok di anggaran (112 path JS ditemukan, hanya
+// 24 yang terpindai) — bukti "action tidak ada" tidak konklusif.
+// Pendekatan bundle-scanning sudah mencapai batas praktisnya.
+//
+// Jalur ini (port pola `session_manager.rs` ldjx7 — pemindai
+// `globalThis.TURBOPACK` + pemanggil action di dalam halaman via
+// fungsi modul `tp.i(modId)` / `callServer` /
+// `preloadHatchSettingsData`) melewati sepenuhnya soal routing POST
+// + pemindaian bundle: aksi dipanggil dari konteks halaman yang
+// sudah login, dengan runtime halaman itu sendiri.
+//
+// Alur (lihat `cookies::fetch_quota_in_page`): resolve webview tab
+// akun → tunggu halaman selesai dimuat → evaluasi `IN_PAGE_QUOTA_JS`
+// (menjalankan pemindai + pemanggil async, hasilnya disimpan di
+// `window.__musehubQuotaResult`) → poll `IN_PAGE_QUOTA_POLL_JS`
+// sampai hasil ada → `parse_in_page_result`.
+//
+// KEAMANAN: JS di bawah TIDAK PERNAH membaca cookie / localStorage /
+// token — ia hanya memindai sumber fungsi modul yang sudah dimuat
+// halaman (nama action saja), memanggil aksi kuota dengan argumen
+// `{ includeAgreement: true }`, dan mengembalikan node langganan
+// yang SUDAH dipangkas ke whitelist key kuota (`pickQuotaNode`).
+// Nilai di luar whitelist tidak pernah menyeberang ke Rust. Hasil
+// evaluasi juga tidak pernah di-log.
+
+/// Script pemindai + pemanggil aksi kuota di dalam halaman (dijalankan
+/// sekali via `Webview::eval`; hasilnya dipoll lewat
+/// `IN_PAGE_QUOTA_POLL_JS`). Mengembalikan string "started" atau
+/// "already-running" secara sinkron; hasil async disimpan sebagai
+/// string JSON di `window.__musehubQuotaResult`.
+///
+/// Bentuk hasil: `{"stage": ..., "action_names": [...], "node": <node
+/// langganan yang sudah dipangkas>|null, "via": "module"|"preload"|
+/// "callserver"|"", "error": "<pesan error / bentuk hasil>"}`.
+///
+/// `stage`: "ok" | "no_turbopack" | "wrong_host" | "no_runtime" |
+/// "no_action" | "no_call_path" | "call_failed" | "no_quota_node" |
+/// "eval_error".
+pub const IN_PAGE_QUOTA_JS: &str = r#"(() => {
+  if (window.__musehubQuotaRunning) return "already-running";
+  window.__musehubQuotaRunning = true;
+  window.__musehubQuotaResult = null;
+  (async () => {
+    var out = { stage: "no_turbopack", action_names: [], node: null, via: "", error: "" };
+    function finish() {
+      try { window.__musehubQuotaResult = JSON.stringify(out); } catch (e) { window.__musehubQuotaResult = JSON.stringify({ stage: "eval_error", action_names: [], node: null, via: "", error: "stringify gagal" }); }
+      window.__musehubQuotaRunning = false;
+    }
+    try {
+      var host = location.hostname || "";
+      if (host !== "muse.ai" && !host.endsWith(".muse.ai")) { out.stage = "wrong_host"; out.error = host.slice(0, 80); finish(); return; }
+      var QUOTA_KEYS = ["subscriptionType","subscription_type","tier","usageRowLabel","usage_row_label","usageRowValueLabel","usage_row_value_label","statusSubtitle","status_subtitle","usageRowFooter","usage_row_footer","topupRowLabel","topup_row_label","topupRowValueLabel","topup_row_value_label","topupBalance","topup_balance","topupTotal","topup_total","usage"];
+      var USAGE_KEYS = ["state","percentUsed","percent_used","quotaStatus","quota_status","resetsAt","resets_at"];
+      function pickQuotaNode(n) {
+        if (!n || typeof n !== "object") return null;
+        var sub = (n.subscription && typeof n.subscription === "object") ? n.subscription : n;
+        var usage = sub.usage;
+        if (!usage || typeof usage !== "object") return null;
+        var hasState = ("state" in usage) || ("percentUsed" in usage) || ("percent_used" in usage) || ("quotaStatus" in usage) || ("quota_status" in usage);
+        if (!hasState) return null;
+        var o = {};
+        for (var j = 0; j < QUOTA_KEYS.length; j++) {
+          var k = QUOTA_KEYS[j];
+          if (k === "usage") continue;
+          if (k in sub) o[k] = sub[k];
+        }
+        var u = {};
+        for (var m = 0; m < USAGE_KEYS.length; m++) { if (USAGE_KEYS[m] in usage) u[USAGE_KEYS[m]] = usage[USAGE_KEYS[m]]; }
+        o.usage = u;
+        if (sub.tier && typeof sub.tier === "object" && typeof sub.tier.name === "string") o.tier = { name: sub.tier.name };
+        return o;
+      }
+      function findSubNode(v, depth) {
+        if (depth > 4 || !v || typeof v !== "object") return null;
+        var hit = pickQuotaNode(v);
+        if (hit) return hit;
+        if (Array.isArray(v)) {
+          for (var i = 0; i < v.length; i++) { var r = findSubNode(v[i], depth + 1); if (r) return r; }
+        } else {
+          var keys = Object.keys(v);
+          for (var j2 = 0; j2 < keys.length; j2++) { var r2 = findSubNode(v[keys[j2]], depth + 1); if (r2) return r2; }
+        }
+        return null;
+      }
+      function shapeOf(v, depth) {
+        if (!v || typeof v !== "object") return typeof v;
+        if (depth > 2) return "...";
+        if (Array.isArray(v)) return "array[" + v.length + "]:" + (v.length ? shapeOf(v[0], depth + 1) : "?");
+        var keys = Object.keys(v).slice(0, 10).sort();
+        return "obj{" + keys.join(",") + "}";
+      }
+      var names = [];
+      var subId = null, subModId = null, preloadModId = null;
+      function noteName(nm) {
+        if (typeof nm !== "string") return;
+        if (nm.length < 4 || nm.length > 80) return;
+        if (!/Action$/.test(nm)) return;
+        if (names.indexOf(nm) === -1 && names.length < 8) names.push(nm);
+      }
+      function scanText(txt, prevNum) {
+        if (!txt || typeof txt !== "string") return;
+        if (txt.indexOf("createServerReference") === -1 && txt.indexOf("preloadHatchSettingsData") === -1) return;
+        var re = /createServerReference\)\("([0-9a-f]{32,64})"[^)]*"([^"]+)"\)/g;
+        var m;
+        while ((m = re.exec(txt)) !== null) {
+          noteName(m[2]);
+          if (m[2] === "fetchSubscriptionAction") {
+            subId = m[1];
+            if (typeof prevNum === "number") subModId = prevNum;
+          }
+        }
+        var idx = 0;
+        while (true) {
+          var pos = txt.indexOf("createServerReference", idx);
+          if (pos === -1) break;
+          idx = pos + 1;
+          var win = txt.slice(pos, pos + 400);
+          var q = /"([^"]{4,80})"/g;
+          var qm;
+          while ((qm = q.exec(win)) !== null) {
+            var cand = qm[1];
+            if (/^[0-9a-f]{32,64}$/.test(cand)) continue;
+            noteName(cand);
+            if (cand === "fetchSubscriptionAction" && !subId) {
+              var before = win.slice(0, qm.index);
+              var hm = before.match(/"([0-9a-f]{32,64})"/);
+              if (hm) subId = hm[1];
+            }
+          }
+        }
+        if (txt.indexOf("preloadHatchSettingsData") !== -1) {
+          var mp = txt.match(/\.A\((\d+)\)\.then\(\(\{preloadHatchSettingsData\b/);
+          if (mp) preloadModId = parseInt(mp[1], 10);
+        }
+      }
+      function scanFn(fn, prevNum) {
+        var src = "";
+        try { src = Function.prototype.toString.call(fn); } catch (e) { return; }
+        scanText(src, prevNum);
+      }
+      function scanChunk(chunk) {
+        if (!Array.isArray(chunk)) return;
+        for (var i = 0; i < chunk.length; i++) {
+          var item = chunk[i];
+          if (Array.isArray(item)) { scanChunk(item); continue; }
+          if (typeof item === "function") scanFn(item, (i > 0 && typeof chunk[i - 1] === "number") ? chunk[i - 1] : null);
+        }
+      }
+      var tp = globalThis.TURBOPACK;
+      var tpIsArray = Array.isArray(tp);
+      if (tpIsArray) {
+        tp.forEach(scanChunk);
+        await new Promise(function (res) { setTimeout(res, 1200); });
+        tp = globalThis.TURBOPACK;
+        tpIsArray = Array.isArray(tp);
+      }
+      if (!tpIsArray && tp && tp.c && typeof tp.c.values === "function") {
+        try {
+          for (var mod of tp.c.values()) {
+            if (!mod || !mod.exports) continue;
+            var vals = Object.values(mod.exports);
+            for (var vi = 0; vi < vals.length; vi++) {
+              if (typeof vals[vi] === "function") scanFn(vals[vi], null);
+            }
+          }
+        } catch (e) {}
+      }
+      if (!tp) { out.stage = "no_turbopack"; out.action_names = names; finish(); return; }
+      out.action_names = names;
+      var ctx = null;
+      try {
+        if (!tpIsArray && tp && typeof tp.push === "function") {
+          tp.push(["__musehub_init__", 999999991, function (c) { window.__musehubTp = c; }]);
+          tp.push(["__musehub_run__", { otherChunks: [], runtimeModuleIds: [999999991] }]);
+          ctx = window.__musehubTp || null;
+        }
+      } catch (e) {}
+      if (!subId && !subModId && !preloadModId) {
+        try {
+          var scripts = Array.prototype.slice.call(document.querySelectorAll('script[src*="/_next/static/"]'));
+          for (var si = 0; si < scripts.length; si++) {
+            var srcUrl = scripts[si].src;
+            if (!srcUrl) continue;
+            try {
+              var txt = await fetch(srcUrl, { cache: "force-cache" }).then(function (r) { return r.text(); });
+              scanText(txt, null);
+              if (subId || preloadModId) break;
+            } catch (e) {}
+          }
+        } catch (e) {}
+        out.action_names = names;
+      }
+      var res = null, called = false, callErr = "";
+      function tryCall(fn, arg) {
+        return fn(arg).then(function (r) { res = r; called = true; })
+          .catch(function (e) { callErr = String((e && (e.message || e)) || e).slice(0, 200); });
+      }
+      if (ctx && subModId !== null && typeof ctx.i === "function") {
+        try {
+          var mod = ctx.i(subModId);
+          var fn = mod && (mod.f || mod.default || Object.values(mod).find(function (x) { return typeof x === "function"; }));
+          if (typeof fn === "function") { await tryCall(fn, { includeAgreement: true }); if (called) out.via = "module"; }
+        } catch (e) { callErr = String((e && (e.message || e)) || e).slice(0, 200); }
+      }
+      if (!called && ctx && preloadModId !== null && typeof ctx.A === "function") {
+        try {
+          var preMod = await ctx.A(preloadModId).catch(function () { return null; });
+          if (preMod && typeof preMod.preloadHatchSettingsData === "function") {
+            var preRes = await Promise.resolve(preMod.preloadHatchSettingsData()).catch(function () { return null; });
+            if (preRes) { res = preRes; called = true; out.via = "preload"; }
+          }
+        } catch (e) { callErr = String((e && (e.message || e)) || e).slice(0, 200); }
+      }
+      if (!called && ctx && ctx.c && typeof ctx.c.values === "function") {
+        var callServerFn = null;
+        try {
+          for (var m of ctx.c.values()) {
+            if (m && m.exports && typeof m.exports.callServer === "function") { callServerFn = m.exports.callServer; break; }
+          }
+        } catch (e) {}
+        var aid = subId || "40e0249eeae158685b6a8d0c3b203f53dd4f2c7d63";
+        if (callServerFn) {
+          await tryCall(function (arg) { return callServerFn(aid, [arg]); }, { includeAgreement: true });
+          if (called) out.via = "callserver";
+        }
+      }
+      if (!called) {
+        out.stage = (!ctx ? "no_runtime" : (callErr ? "call_failed" : (names.length === 0 ? "no_action" : "no_call_path")));
+        out.error = callErr;
+        finish();
+        return;
+      }
+      var node = findSubNode(res, 0);
+      if (node) { out.stage = "ok"; out.node = node; }
+      else { out.stage = "no_quota_node"; out.error = shapeOf(res, 0); }
+      finish();
+    } catch (e) {
+      out.stage = "eval_error";
+      out.error = String((e && (e.message || e)) || e).slice(0, 200);
+      try { window.__musehubQuotaResult = JSON.stringify(out); } catch (e2) {}
+      window.__musehubQuotaRunning = false;
+    }
+  })();
+  return "started";
+})()"#;
+
+/// Poll hasil evaluasi in-page: string JSON hasil (atau "" bila
+/// pemanggilan async di halaman belum selesai).
+pub const IN_PAGE_QUOTA_POLL_JS: &str = r#"(() => window.__musehubQuotaResult || "")()"#;
+
+/// Probe kesiapan halaman tab: selesai dimuat + host muse.ai.
+pub const IN_PAGE_QUOTA_READY_JS: &str = r#"(() => JSON.stringify({ ready: document.readyState === "complete", host: location.hostname || "" }))()"#;
+
+/// Hasil parse evaluasi in-page.
+pub enum InPageOutcome {
+    /// Token terbaca — AccountStatus dengan quota_detail Some.
+    Ok(AccountStatus),
+    /// Gagal — diagnostik tahap "inpage" (alasan + bentuk, tanpa nilai).
+    Failed(TokenDiagnostic),
+}
+
+/// Alasan manusiawi per tahap gagal in-page (Bahasa Indonesia).
+fn in_page_stage_reason(stage: &str, err: &str) -> String {
+    let base = match stage {
+        "no_turbopack" => "Jalur in-page: halaman tab tidak memuat runtime Turbopack",
+        "wrong_host" => "Jalur in-page: tab akun tidak sedang di muse.ai — buka tab akun lalu coba lagi",
+        "no_runtime" => "Jalur in-page: runtime Turbopack tidak bisa diakses dari halaman",
+        "no_action" => "Jalur in-page: tidak ada aksi Server Action terkait langganan yang dimuat halaman",
+        "no_call_path" => "Jalur in-page: aksi ditemukan tapi tidak ada jalur pemanggilan (fungsi modul / callServer tidak tersedia)",
+        "call_failed" => "Jalur in-page: pemanggilan aksi dari dalam halaman gagal",
+        "no_quota_node" => "Jalur in-page: aksi terpanggil tapi hasilnya tidak mengandung data langganan",
+        "eval_error" => "Jalur in-page: evaluasi JS di tab gagal",
+        _ => "Jalur in-page: gagal dengan tahap yang tidak dikenal",
+    };
+    let err = err.chars().take(200).collect::<String>();
+    if err.trim().is_empty() {
+        base.to_string()
+    } else {
+        format!("{base}: {err}")
+    }
+}
+
+/// Parse string hasil `eval_with_callback` untuk evaluasi in-page
+/// menjadi status akun / diagnostik.
+///
+/// `raw` adalah nilai JS yang dikembalikan callback Tauri — bila
+/// hasilnya string, callback mengembalikannya sebagai string JSON
+/// (lapis ganda, pola ldjx7), jadi satu lapis di-unwrap dulu.
+///
+/// KEAMANAN: node langganan hanya diparse lewat
+/// `find_sub_in_value`/`map_subscription_value` yang HANYA membaca
+/// key kuota yang dikenal — nilai di luar itu tidak pernah masuk
+/// `AccountStatus`. Diagnostik hanya berisi nama action + bentuk
+/// struktur (nama key) + alasan; nilai tidak pernah disalin.
+pub fn parse_in_page_result(raw: &str) -> InPageOutcome {
+    let inner: String = serde_json::from_str::<String>(raw).unwrap_or_else(|_| raw.to_string());
+    let val: serde_json::Value = match serde_json::from_str(&inner) {
+        Ok(v) => v,
+        Err(_) => {
+            return InPageOutcome::Failed(TokenDiagnostic::new(
+                "inpage",
+                "Jalur in-page: hasil evaluasi bukan JSON yang bisa dibaca",
+            ));
+        }
+    };
+    let stage = val.get("stage").and_then(|s| s.as_str()).unwrap_or("");
+    let names = val
+        .get("action_names")
+        .and_then(|v| v.as_array())
+        .map(|a| {
+            a.iter()
+                .filter_map(|x| x.as_str())
+                .take(8)
+                .collect::<Vec<_>>()
+                .join(", ")
+        })
+        .unwrap_or_default();
+    let names_shape = if names.is_empty() {
+        None
+    } else {
+        Some(format!("nama action di halaman: {names}"))
+    };
+    match stage {
+        "ok" => match val.get("node").and_then(|n| find_sub_in_value(n, 0)) {
+            Some((qt, qp, qd)) => InPageOutcome::Ok(AccountStatus {
+                quota_text: qt,
+                quota_percent: qp,
+                quota_detail: Some(qd),
+                token_diagnostic: None,
+            }),
+            None => InPageOutcome::Failed(TokenDiagnostic::with_shape(
+                "inpage",
+                "Jalur in-page: aksi mengembalikan data tapi node langganan tidak ditemukan di dalamnya",
+                val.get("node").map(describe_value_shape),
+            )),
+        },
+        "no_quota_node" => InPageOutcome::Failed(TokenDiagnostic::with_shape(
+            "inpage",
+            "Jalur in-page: aksi terpanggil tapi hasilnya tidak mengandung data langganan",
+            val.get("error")
+                .and_then(|e| e.as_str())
+                .map(|s| s.chars().take(300).collect::<String>()),
+        )),
+        _ => InPageOutcome::Failed(TokenDiagnostic::with_shape(
+            "inpage",
+            in_page_stage_reason(
+                stage,
+                val.get("error").and_then(|e| e.as_str()).unwrap_or(""),
+            ),
+            names_shape,
+        )),
     }
 }
 
@@ -2901,6 +3268,188 @@ mod tests {
             }
         }
         assert_eq!(out.unwrap(), payload);
+    }
+
+    // --- Jalur in-page Turbopack (v1.0.29) ---
+
+    fn in_page_ok_json() -> String {
+        serde_json::json!({
+            "stage": "ok",
+            "action_names": ["fetchSubscriptionAction"],
+            "node": {
+                "subscription": {
+                    "subscriptionType": "PAID",
+                    "tier": { "name": "Pro" },
+                    "usageRowLabel": "Kuota",
+                    "usageRowValueLabel": "Terpakai 42%",
+                    "usage": { "state": "LIMITED", "percentUsed": 42.0, "resetsAt": 9999999999.0 },
+                    "topupRowLabel": "Kuota tambahan",
+                    "topupRowValueLabel": "5.000 token",
+                    "topupBalance": 3000.0,
+                    "topupTotal": 5000.0
+                }
+            },
+            "via": "callserver",
+            "error": ""
+        })
+        .to_string()
+    }
+
+    #[test]
+    fn in_page_result_ok_maps_to_quota_detail() {
+        let outcome = parse_in_page_result(&in_page_ok_json());
+        let status = match outcome {
+            InPageOutcome::Ok(s) => s,
+            InPageOutcome::Failed(d) => panic!("harusnya terbaca, diagnostik: {d:?}"),
+        };
+        assert!(status.token_diagnostic.is_none(), "sukses tidak boleh bawa diagnostik");
+        let d = status.quota_detail.expect("quota_detail harus ada");
+        assert_eq!(d.plan_label, "Kuota");
+        assert_eq!(d.plan_value, "Terpakai 42%");
+        assert_eq!(d.plan_used_percent, Some(42));
+        assert_eq!(d.extra_label.as_deref(), Some("Kuota tambahan"));
+        assert_eq!(d.extra_used_percent, Some(40));
+        assert_eq!(status.quota_percent, Some(58));
+    }
+
+    #[test]
+    fn in_page_result_ok_accepts_bare_subscription_node() {
+        // Node sudah berupa objek subscription (tanpa pembungkus).
+        let raw = serde_json::json!({
+            "stage": "ok",
+            "action_names": [],
+            "node": {
+                "subscriptionType": "FREE",
+                "usage": { "state": "LIMITED", "percentUsed": 10.0 }
+            },
+            "via": "module",
+            "error": ""
+        })
+        .to_string();
+        match parse_in_page_result(&raw) {
+            InPageOutcome::Ok(s) => {
+                assert_eq!(s.quota_detail.expect("detail").plan_label, "Gratis");
+            }
+            InPageOutcome::Failed(d) => panic!("harusnya terbaca: {d:?}"),
+        }
+    }
+
+    #[test]
+    fn in_page_result_double_encoded_json_ok() {
+        // Callback Tauri mengembalikan string JS sebagai string JSON
+        // (lapis ganda, pola ldjx7) — parser harus unwrap satu lapis.
+        let inner = in_page_ok_json();
+        let double = serde_json::to_string(&inner).unwrap();
+        match parse_in_page_result(&double) {
+            InPageOutcome::Ok(s) => assert!(s.quota_detail.is_some()),
+            InPageOutcome::Failed(d) => panic!("JSON lapis ganda harus lolos: {d:?}"),
+        }
+    }
+
+    #[test]
+    fn in_page_result_failure_stages_produce_inpage_diagnostic() {
+        for stage in [
+            "no_turbopack",
+            "wrong_host",
+            "no_runtime",
+            "no_action",
+            "no_call_path",
+            "call_failed",
+            "no_quota_node",
+            "eval_error",
+            "tahap_aneh",
+        ] {
+            let raw = serde_json::json!({
+                "stage": stage,
+                "action_names": ["fetchSubscriptionAction", "getAccountAction"],
+                "node": null,
+                "via": "",
+                "error": if stage == "call_failed" { "Server Action unavailable" } else { "" }
+            })
+            .to_string();
+            match parse_in_page_result(&raw) {
+                InPageOutcome::Ok(_) => panic!("tahap {stage} harus gagal"),
+                InPageOutcome::Failed(d) => {
+                    assert_eq!(d.stage, "inpage", "tahap {stage} harus jadi diagnostik inpage");
+                    assert!(!d.reason.is_empty(), "tahap {stage} harus punya alasan");
+                    if stage == "call_failed" {
+                        assert!(
+                            d.reason.contains("Server Action unavailable"),
+                            "alasan call_failed harus membawa pesan error, dapat: {}",
+                            d.reason
+                        );
+                    }
+                    if stage == "no_action" {
+                        let shape = d.shape.expect("no_action harus membawa daftar nama action");
+                        assert!(
+                            shape.contains("fetchSubscriptionAction"),
+                            "shape harus menyebut nama action, dapat: {shape}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn in_page_result_bad_json_is_diagnostic() {
+        match parse_in_page_result("bukan json sama sekali") {
+            InPageOutcome::Failed(d) => {
+                assert_eq!(d.stage, "inpage");
+                assert!(d.reason.contains("bukan JSON"), "alasan harus menyebut JSON, dapat: {}", d.reason);
+            }
+            InPageOutcome::Ok(_) => panic!("bukan JSON harus gagal"),
+        }
+    }
+
+    #[test]
+    fn in_page_result_secret_values_never_leak() {
+        // Node mengandung key di luar whitelist dengan nilai sensitif
+        // — mapper Rust hanya membaca key kuota yang dikenal, jadi
+        // nilai itu tidak boleh muncul di mana pun di hasil.
+        let raw = serde_json::json!({
+            "stage": "ok",
+            "action_names": [],
+            "node": {
+                "subscription": {
+                    "subscriptionType": "PAID",
+                    "usage": { "state": "LIMITED", "percentUsed": 5.0 },
+                    "email": "elie@contoh.id",
+                    "sessionToken": "RAHASIA-TOKEN-123"
+                }
+            },
+            "via": "module",
+            "error": ""
+        })
+        .to_string();
+        let status = match parse_in_page_result(&raw) {
+            InPageOutcome::Ok(s) => s,
+            InPageOutcome::Failed(d) => panic!("harusnya terbaca: {d:?}"),
+        };
+        let serialized = serde_json::to_string(&status).unwrap();
+        assert!(!serialized.contains("elie@contoh.id"), "email tidak boleh bocor: {serialized}");
+        assert!(!serialized.contains("RAHASIA-TOKEN-123"), "token tidak boleh bocor: {serialized}");
+    }
+
+    #[test]
+    fn in_page_js_payload_markers_and_no_cookie_access() {
+        // Payload harus memuat penanda jalur in-page dan TIDAK PERNAH
+        // menyentuh cookie / token.
+        for marker in [
+            "__musehubQuotaResult",
+            "TURBOPACK",
+            "callServer",
+            "fetchSubscriptionAction",
+            "preloadHatchSettingsData",
+            "__musehubTp",
+        ] {
+            assert!(IN_PAGE_QUOTA_JS.contains(marker), "payload harus memuat {marker}");
+        }
+        for forbidden in ["document.cookie", "localStorage", "auth_token", "notary", "cookie"] {
+            assert!(!IN_PAGE_QUOTA_JS.contains(forbidden), "payload tidak boleh memuat {forbidden}");
+        }
+        assert!(IN_PAGE_QUOTA_POLL_JS.contains("__musehubQuotaResult"), "poll harus membaca hasil");
+        assert!(IN_PAGE_QUOTA_READY_JS.contains("readyState"), "probe harus memeriksa readyState");
     }
 }
 

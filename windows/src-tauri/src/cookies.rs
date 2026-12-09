@@ -259,6 +259,174 @@ pub async fn has_muse_cookie(app: &AppHandle, account_id: &str) -> bool {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Evaluasi JS in-page (v1.0.29) — baca token dari DALAM tab akun.
+// ---------------------------------------------------------------------------
+//
+// Pola ldjx7 (`session_manager.rs`): `eval_with_callback` + oneshot
+// + timeout; skrip sinkron mengembalikan nilai, skrip async
+// menyimpan hasilnya di `window` lalu dipoll.
+
+/// Evaluasi JS di webview dan kembalikan string hasilnya.
+///
+/// Callback Tauri mengembalikan nilai JS sebagai string JSON — bila
+/// hasilnya string, satu lapis JSON di-unwrap di sini (pola ldjx7).
+async fn eval_string(wv: &tauri::Webview, js: &str, timeout: std::time::Duration) -> Result<String, String> {
+    let (tx, rx) = tokio::sync::oneshot::channel::<String>();
+    let tx_cell = std::sync::Arc::new(std::sync::Mutex::new(Some(tx)));
+    let tx_inner = std::sync::Arc::clone(&tx_cell);
+    wv.eval_with_callback(js, move |raw| {
+        if let Some(sender) = tx_inner.lock().ok().and_then(|mut g| g.take()) {
+            let _ = sender.send(raw);
+        }
+    })
+    .map_err(|e| format!("Evaluasi JS gagal dijalankan: {e}"))?;
+    let raw = tokio::time::timeout(timeout, rx)
+        .await
+        .map_err(|_| "Evaluasi JS kehabisan waktu (timeout)".to_string())?
+        .map_err(|_| "Evaluasi JS dibatalkan".to_string())?;
+    Ok(serde_json::from_str::<String>(&raw).unwrap_or(raw))
+}
+
+/// Cari webview tab akun untuk evaluasi in-page, atau buat child
+/// webview-nya (label sama `account-<id>`, navigasi ke muse.ai,
+/// 1x1 tersembunyi) bila tab belum pernah dibuka.
+///
+/// Webview yang dibuat di sini TETAP menjadi webview tab akun itu —
+/// saat user membuka tab, `show_account_tab` memakainya lagi (set
+/// bounds + show), jadi biaya muat halaman hanya sekali per sesi.
+///
+/// Bila tab sudah ada tapi URL-nya bukan muse.ai, kembalikan Err
+/// (jangan navigasi paksa — tab itu milik user).
+async fn resolve_eval_webview(app: &AppHandle, account_id: &str) -> Result<tauri::Webview, String> {
+    let label = account_label(account_id);
+    if let Some(wv) = app.get_webview(&label) {
+        let on_muse = wv
+            .url()
+            .map(|u| u.host_str().map(|h| h.ends_with("muse.ai")).unwrap_or(false))
+            .unwrap_or(false);
+        if on_muse {
+            return Ok(wv);
+        }
+        return Err("Tab akun tidak sedang di muse.ai — buka tab akun lalu coba lagi".to_string());
+    }
+    let dir = profile_dir(app, account_id);
+    if !dir.is_dir() {
+        return Err("Akun ini belum pernah login — buka tab akun dulu".to_string());
+    }
+    let Some(main) = app.get_window("main") else {
+        return Err("Main window tidak ditemukan".to_string());
+    };
+    let url: url::Url = MUSE_HOME
+        .parse()
+        .map_err(|_| "URL Muse tidak valid".to_string())?;
+    // Retry sampai 4 dtk (pola show_account_tab / ldjx7: retry 150 ms).
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(4);
+    loop {
+        let builder = tauri::webview::WebviewBuilder::new(&label, WebviewUrl::External(url.clone()))
+            .data_directory(dir.clone())
+            .focused(false);
+        match main.add_child(
+            builder,
+            tauri::LogicalPosition::new(0.0, 0.0),
+            tauri::LogicalSize::new(1.0, 1.0),
+        ) {
+            Ok(wv) => {
+                let _ = wv.hide();
+                return Ok(wv);
+            }
+            Err(e) => {
+                if tokio::time::Instant::now() >= deadline {
+                    return Err(format!("Gagal membuka tab akun untuk evaluasi (profil sibuk?): {e}"));
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+            }
+        }
+    }
+}
+
+/// Baca token/kuota dari DALAM tab WebView akun (jalur in-page
+/// v1.0.29, pola ldjx7 `session_manager.rs`): evaluasi JS pemindai
+/// Turbopack + pemanggil action di halaman, lalu parse hasilnya
+/// lewat `protocol::parse_in_page_result`.
+///
+/// Mengembalikan AccountStatus — quota_detail Some bila terbaca,
+/// atau token_diagnostic tahap "inpage" bila gagal di tahap mana pun
+/// (tab tidak ada / halaman tidak selesai dimuat / evaluasi gagal /
+/// timeout / tahap in-page — lihat alasan diagnostik).
+///
+/// TIDAK PERNAH mengembalikan nilai cookie/token (hanya nama action +
+/// bentuk struktur + alasan, sesuai `parse_in_page_result`).
+pub async fn fetch_quota_in_page(app: &AppHandle, account_id: &str) -> crate::protocol::AccountStatus {
+    let fail = |reason: String| crate::protocol::AccountStatus {
+        quota_text: None,
+        quota_percent: None,
+        quota_detail: None,
+        token_diagnostic: Some(crate::protocol::TokenDiagnostic {
+            stage: "inpage".to_string(),
+            reason,
+            shape: None,
+        }),
+    };
+    let wv = match resolve_eval_webview(app, account_id).await {
+        Ok(w) => w,
+        Err(e) => return fail(format!("Jalur in-page: {e}")),
+    };
+    // Tunggu halaman selesai dimuat (maks 15 dtk, poll 500 ms).
+    let load_deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(15);
+    loop {
+        match eval_string(&wv, crate::protocol::IN_PAGE_QUOTA_READY_JS, std::time::Duration::from_secs(3)).await {
+            Ok(raw) => {
+                if let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw) {
+                    let ready = v.get("ready").and_then(|x| x.as_bool()).unwrap_or(false);
+                    let host_ok = v
+                        .get("host")
+                        .and_then(|x| x.as_str())
+                        .map(|h| h.ends_with("muse.ai"))
+                        .unwrap_or(false);
+                    if ready && host_ok {
+                        break;
+                    }
+                    if !host_ok {
+                        return fail("Jalur in-page: tab akun tidak sedang di muse.ai — buka tab akun lalu coba lagi".to_string());
+                    }
+                }
+            }
+            Err(_) => { /* coba lagi sampai deadline */ }
+        }
+        if tokio::time::Instant::now() >= load_deadline {
+            return fail("Jalur in-page: halaman tab tidak selesai dimuat dalam 15 detik".to_string());
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    }
+    // Jalankan pemindai + pemanggil action (async di halaman).
+    if let Err(e) = wv.eval(crate::protocol::IN_PAGE_QUOTA_JS) {
+        return fail(format!("Jalur in-page: evaluasi JS gagal dijalankan: {e}"));
+    }
+    // Poll hasil (maks 15 dtk, poll 500 ms).
+    let poll_deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(15);
+    loop {
+        match eval_string(&wv, crate::protocol::IN_PAGE_QUOTA_POLL_JS, std::time::Duration::from_secs(3)).await {
+            Ok(raw) if !raw.trim().is_empty() => {
+                return match crate::protocol::parse_in_page_result(&raw) {
+                    crate::protocol::InPageOutcome::Ok(s) => s,
+                    crate::protocol::InPageOutcome::Failed(d) => crate::protocol::AccountStatus {
+                        quota_text: None,
+                        quota_percent: None,
+                        quota_detail: None,
+                        token_diagnostic: Some(d),
+                    },
+                };
+            }
+            _ => {}
+        }
+        if tokio::time::Instant::now() >= poll_deadline {
+            return fail("Jalur in-page: pemanggilan action di halaman kehabisan waktu (15 detik) — tab mungkin belum selesai memuat modul".to_string());
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

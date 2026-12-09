@@ -139,7 +139,7 @@ function quotaBlock(acc: Account): string {
   // tahap demi tahap — labelnya "Rincian discovery".
   // Tidak pernah ada nilai cookie/token di sini.
   const diag = (q && q !== "error") ? q.token_diagnostic ?? null : null;
-  const shapeLabel = diag?.stage === "post" ? "Isi error server" : diag?.stage === "discovery" ? "Rincian discovery" : "Bentuk respons";
+  const shapeLabel = diag?.stage === "post" ? "Isi error server" : diag?.stage === "discovery" ? "Rincian discovery" : diag?.stage === "inpage" ? "Rincian in-page" : "Bentuk respons";
   const diagHtml = diag
     ? `<div class="diag"><div>Diagnostik: ${esc(diag.reason)}</div>${diag.shape ? `<div class="diag-shape">${shapeLabel}: ${esc(diag.shape)}</div>` : ""}<div class="diag-hint">Laporkan teks ini (alasan + bentuk respons) — parser diperbaiki dari laporan ini.</div></div>`
     : "";
@@ -181,7 +181,7 @@ function renderDashboard(): string {
   return shell(`
   <div class="view">
     <h2>Dashboard</h2>
-    <p class="hint">Maks ${10} akun. Login sekali per akun di tab-nya sendiri (cookie terisolasi per akun, satu window — ganti tab seperti Android). Token dibaca lewat Server Action — sama seperti Android. Bila token belum terbaca, kartu akun menampilkan Diagnostik Token (alasan + bentuk respons) — laporkan teks itu supaya parser bisa diperbaiki.</p>
+    <p class="hint">Maks ${10} akun. Login sekali per akun di tab-nya sendiri (cookie terisolasi per akun, satu window — ganti tab seperti Android). Token dibaca lewat Server Action; bila gagal, dicoba lagi dari dalam tab akun (jalur in-page — memakai sesi halaman yang sudah login). Bila token belum terbaca, kartu akun menampilkan Diagnostik Token (alasan + bentuk respons) — laporkan teks itu supaya parser bisa diperbaiki.</p>
     ${accounts.length === 0 ? `<div class="notice">Belum ada akun. Tambah akun pertama, lalu login di tab yang terbuka (muse.ai).</div>` : ""}
     <div style="margin-bottom:12px"><button data-add-account>+ Tambah akun</button></div>
     <div class="grid">${cards}</div>
@@ -673,13 +673,16 @@ async function main() {
   // Window di-resize → posisikan ulang webview tab akun yang tampil.
   window.addEventListener("resize", () => { void layoutAccountWebview(); });
   // Cek login + token senyap untuk akun yang ada (tanpa mengganggu).
-  for (const a of accounts) {
+  // Paralel (v1.0.29): jalur in-page bisa menunggu muat halaman
+  // belasan detik per akun bila tab belum terbuka — berurutan akan
+  // membuat dashboard terasa macet.
+  await Promise.all(accounts.map(async (a) => {
     try {
       const st = await invoke<{ logged_in: boolean }>("check_login", { id: a.id });
       loginState[a.id] = st.logged_in;
       if (st.logged_in) await refreshQuota(a.id);
     } catch { /* abaikan — tampilkan di dashboard */ }
-  }
+  }));
   await render();
 }
 
