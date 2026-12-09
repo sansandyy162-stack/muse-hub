@@ -42,9 +42,9 @@ fn slot_label(n: u8) -> String {
 // ---------------------------------------------------------------------------
 
 #[tauri::command]
-async fn list_accounts(app: AppHandle, state: State<'_, std::sync::Arc<AppState>>) -> Vec<Account> {
+async fn list_accounts(app: AppHandle, state: State<'_, std::sync::Arc<AppState>>) -> Result<Vec<Account>, String> {
     let _g = state.store_lock.lock().await;
-    store(&app).accounts()
+    Ok(store(&app).accounts())
 }
 
 #[tauri::command]
@@ -140,12 +140,12 @@ async fn check_login(app: AppHandle, id: String) -> LoginStatus {
 }
 
 #[tauri::command]
-async fn refresh_quota(app: AppHandle, state: State<'_, std::sync::Arc<AppState>>, id: String) -> Outcome<protocol::AccountStatus> {
+async fn refresh_quota(app: AppHandle, state: State<'_, std::sync::Arc<AppState>>, id: String) -> Result<Outcome<protocol::AccountStatus>, String> {
     let cookie = match cookies::read_cookie_header(&app, &id).await {
         Ok(c) => c,
-        Err(e) => return Outcome::fallback(format!("Tidak bisa membaca cookie akun: {e}")),
+        Err(e) => return Ok(Outcome::fallback(format!("Tidak bisa membaca cookie akun: {e}"))),
     };
-    protocol::fetch_account_status(&state.auth, &state.http, &cookie).await
+    Ok(protocol::fetch_account_status(&state.auth, &state.http, &cookie).await)
 }
 
 // ---------------------------------------------------------------------------
@@ -153,9 +153,9 @@ async fn refresh_quota(app: AppHandle, state: State<'_, std::sync::Arc<AppState>
 // ---------------------------------------------------------------------------
 
 #[tauri::command]
-async fn list_rooms(app: AppHandle, state: State<'_, std::sync::Arc<AppState>>) -> Vec<Room> {
+async fn list_rooms(app: AppHandle, state: State<'_, std::sync::Arc<AppState>>) -> Result<Vec<Room>, String> {
     let _g = state.store_lock.lock().await;
-    store(&app).rooms()
+    Ok(store(&app).rooms())
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -286,6 +286,7 @@ async fn send_room_message(app: AppHandle, state: State<'_, std::sync::Arc<AppSt
             reply_to_account_id: input.reply_to_account_id,
             reply_to_text: input.reply_to_text,
             target_account_id: input.target_account_id,
+            attachment_note: input.attachment_note,
         });
         st.save_rooms(&rooms)?;
     }
@@ -673,9 +674,9 @@ async fn open_file_location(path: String) -> Result<(), String> {
 }
 
 #[tauri::command]
-async fn get_settings(app: AppHandle, state: State<'_, std::sync::Arc<AppState>>) -> Settings {
+async fn get_settings(app: AppHandle, state: State<'_, std::sync::Arc<AppState>>) -> Result<Settings, String> {
     let _g = state.store_lock.lock().await;
-    store(&app).settings()
+    Ok(store(&app).settings())
 }
 
 #[tauri::command]
@@ -703,15 +704,15 @@ pub struct UpdateCheckOutcome {
 }
 
 #[tauri::command]
-async fn check_update(app: AppHandle, state: State<'_, std::sync::Arc<AppState>>) -> UpdateCheckOutcome {
+async fn check_update(app: AppHandle, state: State<'_, std::sync::Arc<AppState>>) -> Result<UpdateCheckOutcome, String> {
     let settings = {
         let _g = state.store_lock.lock().await;
         store(&app).settings()
     };
     if !settings.update_notifications_enabled {
-        return UpdateCheckOutcome { status: "disabled".to_string(), version: None, download_url: None, asset_name: None, reason: Some("Notifikasi update dimatikan di Setting".to_string()) };
+        return Ok(UpdateCheckOutcome { status: "disabled".to_string(), version: None, download_url: None, asset_name: None, reason: Some("Notifikasi update dimatikan di Setting".to_string()) });
     }
-    match update::fetch_latest(&state.http).await {
+    Ok(match update::fetch_latest(&state.http).await {
         Ok(info) => {
             if update::compare_versions(&info.version, update::CURRENT_VERSION) == std::cmp::Ordering::Greater {
                 UpdateCheckOutcome { status: "available".to_string(), version: Some(info.version), download_url: Some(info.download_url), asset_name: info.asset_name, reason: None }
@@ -720,7 +721,7 @@ async fn check_update(app: AppHandle, state: State<'_, std::sync::Arc<AppState>>
             }
         }
         Err(e) => UpdateCheckOutcome { status: "failed".to_string(), version: None, download_url: None, asset_name: None, reason: Some(e) },
-    }
+    })
 }
 
 #[tauri::command]

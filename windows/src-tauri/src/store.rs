@@ -58,6 +58,10 @@ pub struct PendingMessage {
     /// null = aturan @mention biasa.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub target_account_id: Option<String>,
+    /// Catatan metadata lampiran (bukan isi file — jalur native tidak
+    /// punya input gambar/file).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attachment_note: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]

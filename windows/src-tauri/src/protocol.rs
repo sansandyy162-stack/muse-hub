@@ -1265,7 +1265,7 @@ async fn handshake_once(ws_url: &str, connect_timeout: Duration) -> Result<Noise
         .await
         .map_err(|_| "Koneksi WebSocket Noise timeout".to_string())?
         .map_err(|e| format!("Koneksi WebSocket Noise gagal: {e}"))?;
-    let mut builder = snow::Builder::new(NOISE_PATTERN.parse().map_err(|e| format!("Pola Noise tidak valid: {e}"))?);
+    let builder = snow::Builder::new(NOISE_PATTERN.parse().map_err(|e| format!("Pola Noise tidak valid: {e}"))?);
     let keypair = builder.generate_keypair().map_err(|e| format!("Gagal membuat keypair Noise: {e}"))?;
     let mut hs = builder
         .local_private_key(&keypair.private)
@@ -1743,8 +1743,8 @@ impl EventParser {
         &mut self,
         line: &str,
         ignored: &HashSet<String>,
-        approval_lookup: &mut dyn FnMut(&HashSet<String>) -> Option<ApprovalRequest>,
-        on_progress: &mut dyn FnMut(&str),
+        approval_lookup: &mut (dyn FnMut(&HashSet<String>) -> Option<ApprovalRequest> + Send),
+        on_progress: &mut (dyn FnMut(&str) + Send),
     ) -> Option<EventDecision> {
         let ev: serde_json::Value = serde_json::from_str(line).ok()?;
         let ev_name = opt_str(&ev, "event").unwrap_or_default();
@@ -1781,8 +1781,8 @@ impl EventParser {
         &mut self,
         payload: &serde_json::Value,
         ignored: &HashSet<String>,
-        approval_lookup: &mut dyn FnMut(&HashSet<String>) -> Option<ApprovalRequest>,
-        on_progress: &mut dyn FnMut(&str),
+        approval_lookup: &mut (dyn FnMut(&HashSet<String>) -> Option<ApprovalRequest> + Send),
+        on_progress: &mut (dyn FnMut(&str) + Send),
     ) -> Option<EventDecision> {
         let msg_text = extract_assistant_transcript_text(payload, !self.cur_msg_has_text);
         let mut appended = false;
@@ -1817,7 +1817,7 @@ impl EventParser {
         &mut self,
         payload: &serde_json::Value,
         ignored: &HashSet<String>,
-        approval_lookup: &mut dyn FnMut(&HashSet<String>) -> Option<ApprovalRequest>,
+        approval_lookup: &mut (dyn FnMut(&HashSet<String>) -> Option<ApprovalRequest> + Send),
     ) -> Option<EventDecision> {
         let code = opt_str(payload, "activity_code")
             .or_else(|| opt_str(payload, "status"))
@@ -1847,7 +1847,7 @@ impl EventParser {
         ev_name: &str,
         payload: &serde_json::Value,
         ignored: &HashSet<String>,
-        approval_lookup: &mut dyn FnMut(&HashSet<String>) -> Option<ApprovalRequest>,
+        approval_lookup: &mut (dyn FnMut(&HashSet<String>) -> Option<ApprovalRequest> + Send),
     ) -> Option<EventDecision> {
         let ev_low = ev_name.to_lowercase();
         if ev_low.starts_with("tool.") || ev_low.contains("tool_call") || ev_low.contains("tool_use") {
@@ -1884,7 +1884,7 @@ impl EventParser {
     }
 
     /// Emit progres seperti ldjx7: tiap >=8 karakter baru / >=40 ms.
-    fn maybe_emit_progress(&mut self, force: bool, on_progress: &mut dyn FnMut(&str)) {
+    fn maybe_emit_progress(&mut self, force: bool, on_progress: &mut (dyn FnMut(&str) + Send)) {
         if self.reply.trim().is_empty() {
             return;
         }
@@ -1906,7 +1906,7 @@ impl EventParser {
 pub async fn stream_reply(
     conn: &mut NoiseConn,
     ignored: HashSet<String>,
-    progress: &mut dyn FnMut(&str),
+    progress: &mut (dyn FnMut(&str) + Send),
 ) -> Outcome<String> {
     let started = Instant::now();
     let hard_deadline = started + Duration::from_secs(240);
@@ -2019,7 +2019,7 @@ pub async fn send_and_stream_reply(
     client: &reqwest::Client,
     cookie_header: &str,
     prompt: &str,
-    progress: &mut dyn FnMut(&str),
+    progress: &mut (dyn FnMut(&str) + Send),
 ) -> Outcome<String> {
     if cookie_header.trim().is_empty() {
         return Outcome::needs_auth("Cookie sesi Muse kosong — login ulang di WebView");
@@ -2062,7 +2062,7 @@ pub async fn resolve_approval_and_resume(
     decision: &str,
     expected_message_revision: Option<i64>,
     allow_always_scope: Option<&str>,
-    progress: &mut dyn FnMut(&str),
+    progress: &mut (dyn FnMut(&str) + Send),
 ) -> Outcome<String> {
     if cookie_header.trim().is_empty() {
         return Outcome::needs_auth("Cookie sesi Muse kosong — login ulang di WebView");
