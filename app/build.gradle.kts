@@ -28,8 +28,8 @@ android {
         // bisa memisahkan data dir WebView per akun, jadi tidak didukung.
         minSdk = 28
         targetSdk = 34
-        versionCode = 27
-        versionName = "1.0.27"
+        versionCode = 28
+        versionName = "1.0.28"
     }
 
     signingConfigs {

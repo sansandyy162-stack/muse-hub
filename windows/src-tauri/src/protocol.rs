@@ -1207,6 +1207,22 @@ const MAX_DISCOVERY_CHUNKS: usize = 24;
 const MAX_DISCOVERY_TOTAL_BYTES: usize = 8 * 1024 * 1024;
 /// Maks nama action mirip Subscription yang dilaporkan (nama saja).
 const MAX_SIMILAR_NAMES: usize = 8;
+/// Maks SEMUA nama action yang dilaporkan (nama saja, v1.0.28).
+const MAX_ACTION_NAMES: usize = 8;
+/// Halaman yang dipindai discovery selain homepage (v1.0.28).
+///
+/// Bukti yang menentukan: laporan user 9 Des 13:41 WIB — di seluruh
+/// 1,0 MB chunk homepage hanya ada SATU `createServerReference` dan
+/// NOL `fetchSubscriptionAction`. Action langganan diduga hidup di
+/// chunk halaman yang menampilkan kuota (pengaturan), bukan homepage.
+/// Route `/settings` BUKAN tebakan: ldjx7 memakai regex
+/// `^/(settings|profile|account)\b` untuk halaman-halaman muse.ai,
+/// dan fungsi `preloadHatchSettingsData`-nya menunjukkan data
+/// pengaturan (termasuk langganan) dimuat dari halaman pengaturan.
+/// `/profile` dan `/account` TIDAK dipindai — tidak ada bukti
+/// keduanya menampilkan kuota; `/settings/billing` juga tidak
+/// (tidak ada bukti route itu ada).
+const DISCOVERY_EXTRA_PAGES: [&str; 1] = ["/settings"];
 
 /// Laporan tahap demi tahap hasil discovery ID action (v1.0.27).
 ///
@@ -1240,6 +1256,19 @@ pub struct DiscoveryReport {
     /// huruf besar/kecil) di dekat `createServerReference` — NAMA SAJA,
     /// maks 8, tanpa ID. Petunjuk bila action diganti nama.
     pub similar_names: Vec<String>,
+    /// SEMUA nama action `createServerReference` yang ditemukan di
+    /// chunk yang dipindai (v1.0.28) — NAMA SAJA, maks 8, tanpa ID.
+    /// Menjawab "action yang 1x di homepage itu sebenarnya apa" dan
+    /// apakah ada aksi kuota/langganan dengan nama lain.
+    pub all_action_names: Vec<String>,
+    /// Halaman yang sudah dipindai ("/" selalu pertama, lalu
+    /// `DISCOVERY_EXTRA_PAGES` bila homepage tidak menghasilkan ID).
+    pub pages_scanned: Vec<String>,
+    /// Satu baris ringkas per halaman tambahan yang dipindai
+    /// (v1.0.28), mis. "/settings → HTTP 200, 12.3 KB; 3 path JS;
+    /// CSR 1x di 1 chunk; fetchSubscriptionAction 0x". Homepage
+    /// tidak ada di sini — baris pertamanya sudah ada di summary().
+    pub other_page_lines: Vec<String>,
     /// Apakah ID `fetchSubscriptionAction` akhirnya ditemukan.
     pub id_found: bool,
 }
@@ -1271,8 +1300,13 @@ impl DiscoveryReport {
         } else {
             self.similar_names.join(", ")
         };
-        format!(
-            "{home}; {} path JS (cth: {sample}); {} terunduh ({}), {} gagal; createServerReference {}x di {} chunk; fetchSubscriptionAction {}x; nama mirip Subscription: {similar}",
+        let all_names = if self.all_action_names.is_empty() {
+            "-".to_string()
+        } else {
+            self.all_action_names.join(", ")
+        };
+        let mut out = format!(
+            "{home}; {} path JS (cth: {sample}); {} terunduh ({}), {} gagal; createServerReference {}x di {} chunk; fetchSubscriptionAction {}x; nama mirip Subscription: {similar}; nama action: {all_names}",
             self.js_paths_found,
             self.js_downloaded,
             Self::format_bytes(self.js_total_bytes),
@@ -1280,7 +1314,25 @@ impl DiscoveryReport {
             self.csr_count,
             self.chunks_with_csr,
             self.fetch_sub_occurrences,
-        )
+        );
+        // v1.0.28: hasil pindai halaman tambahan (pengaturan) ikut
+        // dilaporkan — halaman mana yang dipindai + hasilnya.
+        for line in &self.other_page_lines {
+            out.push_str(" | ");
+            out.push_str(line);
+        }
+        out
+    }
+
+    /// Catatan halaman tambahan yang dipindai (v1.0.28) — ditempel
+    /// di akhir alasan gagal supaya jelas discovery tidak berhenti
+    /// di homepage. Kosong bila hanya homepage yang dipindai.
+    fn extra_pages_note(&self) -> String {
+        if self.other_page_lines.is_empty() {
+            String::new()
+        } else {
+            format!("; halaman lain dipindai: {}", self.other_page_lines.join(" | "))
+        }
     }
 
     /// Alasan gagal yang membedakan tiap tahap (dipakai sebagai
@@ -1291,22 +1343,30 @@ impl DiscoveryReport {
         }
         let status = self.homepage_status.unwrap_or(0);
         if !(200..300).contains(&status) {
-            return format!("Discovery gagal: GET / balas HTTP {status} — homepage tidak bisa dibaca");
+            return format!(
+                "Discovery gagal: GET / balas HTTP {status} — homepage tidak bisa dibaca{}",
+                self.extra_pages_note()
+            );
         }
         if self.js_paths_found == 0 {
-            return "Discovery gagal: GET / OK tapi 0 path /_next/static/*.js ditemukan di HTML (struktur homepage berubah?)".to_string();
+            return format!(
+                "Discovery gagal: GET / OK tapi 0 path /_next/static/*.js ditemukan di HTML (struktur homepage berubah?){}",
+                self.extra_pages_note()
+            );
         }
         if self.js_downloaded == 0 {
             return format!(
-                "Discovery gagal: {} path JS ditemukan tapi tidak satu pun chunk berhasil diunduh",
-                self.js_paths_found
+                "Discovery gagal: {} path JS ditemukan tapi tidak satu pun chunk berhasil diunduh{}",
+                self.js_paths_found,
+                self.extra_pages_note()
             );
         }
         if self.csr_count == 0 {
             return format!(
-                "Discovery gagal: {} chunk terunduh ({}) tapi 0 createServerReference — bundle JS tidak memakai pola Server Action yang dikenal",
+                "Discovery gagal: {} chunk terunduh ({}) tapi 0 createServerReference — bundle JS tidak memakai pola Server Action yang dikenal{}",
                 self.js_downloaded,
-                Self::format_bytes(self.js_total_bytes)
+                Self::format_bytes(self.js_total_bytes),
+                self.extra_pages_note()
             );
         }
         if self.fetch_sub_occurrences == 0 {
@@ -1317,6 +1377,12 @@ impl DiscoveryReport {
             if !self.similar_names.is_empty() {
                 r.push_str(&format!("; nama mirip Subscription: {}", self.similar_names.join(", ")));
             }
+            // v1.0.28: enumerasi SEMUA nama action — inilah jawaban
+            // "action yang 1x itu sebenarnya apa".
+            if !self.all_action_names.is_empty() {
+                r.push_str(&format!("; semua nama action: {}", self.all_action_names.join(", ")));
+            }
+            r.push_str(&self.extra_pages_note());
             return r;
         }
         "Discovery gagal: 'fetchSubscriptionAction' muncul tapi tidak ada ID hex 32–64 di dekatnya (pola createServerReference berubah?)".to_string()
@@ -1373,7 +1439,9 @@ fn count_create_server_references(js: &str) -> usize {
 fn extract_subscription_like_action_names(js: &str) -> Vec<String> {
     let mut names: Vec<String> = Vec::new();
     for (pos, _) in js.match_indices("createServerReference") {
-        let after = &js[pos..js.len().min(pos + 400)];
+        // Potongan 400 byte — pakai `get` supaya tidak panic bila
+        // batasnya membelah karakter UTF-8 di JS yang tidak ASCII.
+        let Some(after) = js.get(pos..js.len().min(pos + 400)) else { continue };
         // String berpetik di dalam pemanggilan createServerReference:
         // ID hex, argumen lain, lalu nama action.
         let mut rest = after;
@@ -1396,11 +1464,113 @@ fn extract_subscription_like_action_names(js: &str) -> Vec<String> {
     names
 }
 
+/// SEMUA nama action di dekat `createServerReference` (v1.0.28) —
+/// string berpetik yang diakhiri "Action" dan berbentuk identifier
+/// (mis. `fetchSubscriptionAction`, `getAccountAction`). Hanya NAMA
+/// yang dikembalikan (maks `MAX_ACTION_NAMES`), tanpa ID / nilai.
+/// ID hex tidak mungkin lolos filter ini ("Action" mengandung huruf
+/// non-hex) — tapi guard hex tetap dipasang supaya nama tidak pernah
+/// menjadi jalur bocornya ID.
+fn extract_all_action_names(js: &str) -> Vec<String> {
+    let mut names: Vec<String> = Vec::new();
+    for (pos, _) in js.match_indices("createServerReference") {
+        // Potongan 400 byte — pakai `get` supaya tidak panic bila
+        // batasnya membelah karakter UTF-8 di JS yang tidak ASCII.
+        let Some(after) = js.get(pos..js.len().min(pos + 400)) else { continue };
+        let mut rest = after;
+        while let Some(start) = rest.find('"') {
+            let inner = &rest[start + 1..];
+            let Some(end) = inner.find('"') else { break };
+            let candidate = &inner[..end];
+            let looks_like_name = (4..=80).contains(&candidate.len())
+                && candidate.ends_with("Action")
+                && candidate
+                    .chars()
+                    .next()
+                    .map(|c| c.is_ascii_alphabetic() || c == '_')
+                    .unwrap_or(false)
+                && candidate
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '$')
+                && !candidate.bytes().all(|b| b.is_ascii_hexdigit());
+            if looks_like_name && !names.contains(&candidate.to_string()) {
+                names.push(candidate.to_string());
+                if names.len() >= MAX_ACTION_NAMES {
+                    return names;
+                }
+            }
+            rest = &inner[end + 1..];
+        }
+    }
+    names
+}
+
 /// Cari ID action `fetchSubscriptionAction` segar di bundle JS +
 /// laporkan tahap demi tahap (v1.0.27). Berhenti lebih awal begitu ID
 /// ditemukan (laporan saat itu mencerminkan pekerjaan sejauh itu);
 /// bila tidak ditemukan, SEMUA chunk (maks 24, total maks 8 MiB)
 /// sudah dipindai dan laporan menjelaskan tepat di mana gagalnya.
+///
+/// v1.0.28: bila homepage tidak menghasilkan ID, pindai juga halaman
+/// pengaturan (`/settings`) dengan pola yang sama — chunk yang sama
+/// TIDAK diunduh dua kali (deduplikasi per path), dan anggaran
+/// 24 chunk / 8 MiB berlaku TOTAL untuk semua halaman.
+///
+/// KEAMANAN: laporan hanya berisi hitungan, status HTTP, contoh path
+/// chunk, dan NAMA action — tidak pernah nilai cookie / token / isi
+/// body / isi JS.
+/// Hasil pemindaian SATU chunk JS.
+struct ChunkScan {
+    csr: usize,
+    fetch_sub: usize,
+    similar: Vec<String>,
+    actions: Vec<String>,
+    id: Option<String>,
+}
+
+/// Pindai isi satu chunk JS: hitung `createServerReference`,
+/// kemunculan `fetchSubscriptionAction`, nama-nama action, dan ID
+/// bila ada.
+fn scan_chunk_js(js: &str) -> ChunkScan {
+    ChunkScan {
+        csr: count_create_server_references(js),
+        fetch_sub: js.match_indices("fetchSubscriptionAction").count(),
+        similar: extract_subscription_like_action_names(js),
+        actions: extract_all_action_names(js),
+        id: extract_sub_action_id_from_script(js),
+    }
+}
+
+/// Path `/_next/static/*.js` unik di satu HTML, sesuai urutan
+/// kemunculan. Batas unduhan (24 chunk / 8 MiB) ditegakkan pemanggil
+/// — di sini SEMUA path yang ditemukan dilaporkan supaya laporan
+/// menyebut jumlah sebenarnya.
+fn extract_js_paths(html: &str) -> Vec<String> {
+    let mut paths: Vec<String> = Vec::new();
+    let mut rest = html;
+    while let Some(idx) = rest.find("/_next/static/") {
+        let sub = &rest[idx..];
+        if let Some(end) = sub.find(['"', '\'']) {
+            let path = &sub[..end];
+            if path.ends_with(".js") && !paths.contains(&path.to_string()) {
+                paths.push(path.to_string());
+            }
+            rest = &sub[end..];
+        } else {
+            break;
+        }
+    }
+    paths
+}
+
+/// Cari ID action `fetchSubscriptionAction` segar di bundle JS +
+/// laporkan tahap demi tahap (v1.0.27, multi-halaman v1.0.28).
+///
+/// Urutan: homepage dulu; bila tidak menghasilkan ID, lanjut ke
+/// `/settings` dengan pola yang sama. Berhenti lebih awal begitu ID
+/// ditemukan (laporan saat itu mencerminkan pekerjaan sejauh itu).
+/// Chunk yang sama di dua halaman hanya diunduh + dipindai sekali,
+/// dan anggaran 24 chunk / 8 MiB berlaku TOTAL untuk semua halaman.
 ///
 /// KEAMANAN: laporan hanya berisi hitungan, status HTTP, contoh path
 /// chunk, dan NAMA action — tidak pernah nilai cookie / token / isi
@@ -1411,92 +1581,160 @@ async fn discover_sub_action_id(
     origin: &str,
 ) -> (Option<String>, DiscoveryReport) {
     let mut report = DiscoveryReport::default();
-    let resp = match client
-        .get(format!("{origin}/"))
-        .headers(muse_headers(cookie_header))
-        .send()
-        .await
-    {
-        Ok(r) => r,
-        Err(_) => return (None, report),
-    };
-    report.homepage_status = Some(resp.status().as_u16());
-    // Homepage non-sukses (mis. 404/500) BUKAN homepage aplikasi —
-    // jangan pindai HTML-nya untuk chunk (halaman error Next.js pun
-    // bisa memuat tag `/_next/static/` yang menyesatkan).
-    if !resp.status().is_success() {
-        return (None, report);
-    }
-    let Ok(html) = resp.text().await else {
-        return (None, report);
-    };
-    report.html_bytes = html.len();
-    let mut paths: Vec<String> = Vec::new();
-    let mut rest = html.as_str();
-    while let Some(idx) = rest.find("/_next/static/") {
-        let sub = &rest[idx..];
-        if let Some(end) = sub.find(['"', '\'']) {
-            let path = &sub[..end];
-            if path.ends_with(".js") && !paths.contains(&path.to_string()) {
-                paths.push(path.to_string());
-                if paths.len() >= MAX_DISCOVERY_CHUNKS {
-                    break;
-                }
-            }
-            rest = &sub[end..];
-        } else {
-            break;
-        }
-    }
-    report.js_paths_found = paths.len();
-    report.js_path_sample = paths
-        .iter()
-        .take(2)
-        .map(|p| {
-            if p.chars().count() > 80 {
-                format!("{}…", p.chars().take(79).collect::<String>())
-            } else {
-                p.clone()
-            }
-        })
-        .collect();
-    for path in paths {
-        if report.js_total_bytes >= MAX_DISCOVERY_TOTAL_BYTES {
-            break;
-        }
-        let Ok(resp) = client
-            .get(format!("{origin}{path}"))
+    // Hasil pindai per path chunk — dipakai ulang untuk halaman lain
+    // yang merujuk chunk yang sama, dan untuk menghitung statistik
+    // per halaman tanpa mengunduh ulang.
+    let mut scanned: std::collections::HashMap<String, ChunkScan> = std::collections::HashMap::new();
+    // Path yang sudah dicoba diunduh (sukses/gagal) — dedup unduhan.
+    let mut attempted: std::collections::HashSet<String> = std::collections::HashSet::new();
+    // Semua path unik yang ditemukan di halaman mana pun.
+    let mut seen_paths: std::collections::HashSet<String> = std::collections::HashSet::new();
+    for page_path in std::iter::once("/").chain(DISCOVERY_EXTRA_PAGES.iter().copied()) {
+        let is_home = page_path == "/";
+        let resp = match client
+            .get(format!("{origin}{page_path}"))
             .headers(muse_headers(cookie_header))
             .send()
             .await
-        else {
-            report.js_failed += 1;
-            continue;
+        {
+            Ok(r) => r,
+            Err(_) => {
+                // GET / gagal jaringan = host tidak terjangkau — tidak
+                // ada gunanya mencoba halaman lain. /settings gagal
+                // jaringan dicatat lalu discovery selesai.
+                if is_home {
+                    return (None, report);
+                }
+                report.pages_scanned.push(page_path.to_string());
+                report
+                    .other_page_lines
+                    .push(format!("{page_path} → GET gagal (jaringan)"));
+                continue;
+            }
         };
+        let status = resp.status().as_u16();
+        report.pages_scanned.push(page_path.to_string());
+        if is_home {
+            report.homepage_status = Some(status);
+        }
+        // Halaman non-sukses (mis. 404/500) BUKAN halaman aplikasi —
+        // jangan pindai HTML-nya untuk chunk (halaman error Next.js
+        // pun bisa memuat tag `/_next/static/` yang menyesatkan).
+        // Tapi homepage 404 tidak membuktikan /settings juga 404 —
+        // halaman lain tetap dicoba (v1.0.28).
         if !resp.status().is_success() {
-            report.js_failed += 1;
+            if !is_home {
+                report
+                    .other_page_lines
+                    .push(format!("{page_path} → HTTP {status} (tidak dipindai)"));
+            }
             continue;
         }
-        let Ok(js) = resp.text().await else {
-            report.js_failed += 1;
+        let Ok(html) = resp.text().await else {
+            if !is_home {
+                report
+                    .other_page_lines
+                    .push(format!("{page_path} → HTTP {status}, gagal baca body"));
+            }
             continue;
         };
-        report.js_downloaded += 1;
-        report.js_total_bytes += js.len();
-        let csr = count_create_server_references(&js);
-        if csr > 0 {
-            report.chunks_with_csr += 1;
-            report.csr_count += csr;
+        if is_home {
+            report.html_bytes = html.len();
         }
-        report.fetch_sub_occurrences += js.match_indices("fetchSubscriptionAction").count();
-        for name in extract_subscription_like_action_names(&js) {
-            if !report.similar_names.contains(&name) && report.similar_names.len() < MAX_SIMILAR_NAMES {
-                report.similar_names.push(name);
+        let paths = extract_js_paths(&html);
+        for p in &paths {
+            seen_paths.insert(p.clone());
+        }
+        report.js_paths_found = seen_paths.len();
+        if is_home {
+            report.js_path_sample = paths
+                .iter()
+                .take(2)
+                .map(|p| {
+                    if p.chars().count() > 80 {
+                        format!("{}…", p.chars().take(79).collect::<String>())
+                    } else {
+                        p.clone()
+                    }
+                })
+                .collect();
+        }
+        let mut budget_hit = false;
+        for path in &paths {
+            if attempted.contains(path) {
+                continue;
+            }
+            attempted.insert(path.clone());
+            if attempted.len() > MAX_DISCOVERY_CHUNKS || report.js_total_bytes >= MAX_DISCOVERY_TOTAL_BYTES {
+                budget_hit = true;
+                break;
+            }
+            let Ok(resp) = client
+                .get(format!("{origin}{path}"))
+                .headers(muse_headers(cookie_header))
+                .send()
+                .await
+            else {
+                report.js_failed += 1;
+                continue;
+            };
+            if !resp.status().is_success() {
+                report.js_failed += 1;
+                continue;
+            }
+            let Ok(js) = resp.text().await else {
+                report.js_failed += 1;
+                continue;
+            };
+            report.js_downloaded += 1;
+            report.js_total_bytes += js.len();
+            let scan = scan_chunk_js(&js);
+            if scan.csr > 0 {
+                report.chunks_with_csr += 1;
+                report.csr_count += scan.csr;
+            }
+            report.fetch_sub_occurrences += scan.fetch_sub;
+            for name in &scan.similar {
+                if !report.similar_names.contains(name) && report.similar_names.len() < MAX_SIMILAR_NAMES {
+                    report.similar_names.push(name.clone());
+                }
+            }
+            for name in &scan.actions {
+                if !report.all_action_names.contains(name) && report.all_action_names.len() < MAX_ACTION_NAMES {
+                    report.all_action_names.push(name.clone());
+                }
+            }
+            let found = scan.id.clone();
+            scanned.insert(path.clone(), scan);
+            if let Some(id) = found {
+                report.id_found = true;
+                return (Some(id), report);
             }
         }
-        if let Some(id) = extract_sub_action_id_from_script(&js) {
-            report.id_found = true;
-            return (Some(id), report);
+        if !is_home {
+            // Statistik halaman ini — dihitung dari cache pindai
+            // (termasuk chunk yang sudah dipindai di homepage).
+            let mut p_csr = 0usize;
+            let mut p_csr_chunks = 0usize;
+            let mut p_fetch = 0usize;
+            for path in &paths {
+                if let Some(scan) = scanned.get(path) {
+                    if scan.csr > 0 {
+                        p_csr_chunks += 1;
+                        p_csr += scan.csr;
+                    }
+                    p_fetch += scan.fetch_sub;
+                }
+            }
+            let mut line = format!(
+                "{page_path} → HTTP {status}, {}; {} path JS; CSR {p_csr}x di {p_csr_chunks} chunk; fetchSubscriptionAction {p_fetch}x",
+                DiscoveryReport::format_bytes(html.len()),
+                paths.len(),
+            );
+            if budget_hit {
+                line.push_str(" (batas 24 chunk / 8 MiB habis — sebagian chunk tidak dipindai)");
+            }
+            report.other_page_lines.push(line);
         }
     }
     (None, report)
@@ -1924,6 +2162,17 @@ mod tests {
         /// Body untuk POST / yang sukses (default MOCK_VALID_BODY).
         /// Uji jalur parse-gagal: isi body yang tidak bisa diparse.
         post_ok_body: Option<String>,
+        /// HTML halaman /settings; None = dibuat dari
+        /// `settings_chunks` (bila kosong → 404 "not found").
+        /// Uji discovery halaman pengaturan (v1.0.28).
+        settings_html: Option<String>,
+        /// Status HTTP GET /settings (default 404 — halaman tidak
+        /// ada bila tidak disetel eksplisit di test).
+        settings_status: u16,
+        /// Daftar chunk JS (path, isi) yang dirujuk halaman
+        /// /settings. Terpisah dari `chunks` (homepage) supaya test
+        /// bisa memodelkan "ID hanya ada di chunk settings".
+        settings_chunks: Vec<(String, String)>,
     }
 
     impl MockSubConfig {
@@ -1937,6 +2186,9 @@ mod tests {
                 homepage_html: None,
                 chunks: Vec::new(),
                 post_ok_body: None,
+                settings_html: None,
+                settings_status: 404,
+                settings_chunks: Vec::new(),
             }
         }
 
@@ -1967,12 +2219,34 @@ mod tests {
                 .collect();
             format!("<html><head>{}</head><body></body></html>", scripts.join(""))
         }
+
+        /// HTML halaman /settings (v1.0.28) — dari `settings_html`
+        /// bila disetel, kalau tidak dari `settings_chunks`.
+        fn settings_page(&self) -> String {
+            if let Some(html) = &self.settings_html {
+                return html.clone();
+            }
+            let scripts: Vec<String> = self
+                .settings_chunks
+                .iter()
+                .map(|(p, _)| format!("<script src=\"{p}\"></script>"))
+                .collect();
+            format!("<html><head>{}</head><body></body></html>", scripts.join(""))
+        }
+
+        /// Semua chunk yang dilayani mock — homepage + settings.
+        fn all_chunks(&self) -> Vec<(String, String)> {
+            let mut all = self.default_chunks();
+            all.extend(self.settings_chunks.iter().cloned());
+            all
+        }
     }
 
     struct MockSubServer {
         seen_actions: std::sync::Arc<Mutex<Vec<String>>>,
         seen_cookie: std::sync::Arc<Mutex<Vec<String>>>,
         homepage_gets: std::sync::Arc<Mutex<usize>>,
+        settings_gets: std::sync::Arc<Mutex<usize>>,
     }
 
     async fn mock_respond(socket: &mut tokio::net::TcpStream, status: u16, content_type: &str, body: &str) {
@@ -2000,10 +2274,12 @@ mod tests {
         let seen_actions = std::sync::Arc::new(Mutex::new(Vec::new()));
         let seen_cookie = std::sync::Arc::new(Mutex::new(Vec::new()));
         let homepage_gets = std::sync::Arc::new(Mutex::new(0usize));
+        let settings_gets = std::sync::Arc::new(Mutex::new(0usize));
         let server = MockSubServer {
             seen_actions: seen_actions.clone(),
             seen_cookie: seen_cookie.clone(),
             homepage_gets: homepage_gets.clone(),
+            settings_gets: settings_gets.clone(),
         };
         tokio::spawn(async move {
             loop {
@@ -2012,6 +2288,7 @@ mod tests {
                 let seen_actions = seen_actions.clone();
                 let seen_cookie = seen_cookie.clone();
                 let homepage_gets = homepage_gets.clone();
+                let settings_gets = settings_gets.clone();
                 tokio::spawn(async move {
                     // Baca satu request HTTP (header + body).
                     let mut buf: Vec<u8> = Vec::new();
@@ -2073,8 +2350,14 @@ mod tests {
                         mock_respond(&mut socket, config.homepage_status, "text/html", &html).await;
                         return;
                     }
+                    if method == "GET" && path == "/settings" {
+                        *settings_gets.lock().unwrap() += 1;
+                        let html = config.settings_page();
+                        mock_respond(&mut socket, config.settings_status, "text/html", &html).await;
+                        return;
+                    }
                     if method == "GET" && path.starts_with("/_next/static/") {
-                        let chunks = config.default_chunks();
+                        let chunks = config.all_chunks();
                         if let Some((_, js)) = chunks.iter().find(|(p, _)| p == path) {
                             mock_respond(&mut socket, 200, "text/javascript", js).await;
                         } else {
@@ -2438,6 +2721,145 @@ mod tests {
             assert!(!n.bytes().all(|b| b.is_ascii_hexdigit()), "ID hex tidak boleh dilaporkan sebagai nama, dapat: {n}");
         }
         assert!(extract_subscription_like_action_names("tanpa pola apa pun").is_empty());
+    }
+
+    // ------------------------------------------------------------------
+    // Test v1.0.28 — enumerasi semua nama action + discovery halaman
+    // pengaturan (/settings).
+    //
+    // Model kasus nyata (laporan user 9 Des 13:41 WIB): homepage
+    // hanya punya SATU createServerReference dan NOL
+    // fetchSubscriptionAction — ID harus dicari di chunk halaman
+    // pengaturan, dan nama action yang 1x itu harus dilaporkan.
+    // ------------------------------------------------------------------
+
+    #[test]
+    fn extract_all_action_names_lists_every_action_name() {
+        let js = format!(
+            "var a=createServerReference)(\"{}\",\"x\",\"fetchSubscriptionAction\");var b=createServerReference)(\"{}\",\"x\",\"getAccountAction\");var c=createServerReference)(\"{}\",\"x\",\"fetchUserSubscriptionAction\");var d=createServerReference)(\"{}\",\"x\",\"getAccountAction\");",
+            MOCK_FRESH_ID, MOCK_FRESH_ID, MOCK_FRESH_ID, MOCK_FRESH_ID
+        );
+        let names = extract_all_action_names(&js);
+        assert_eq!(
+            names,
+            vec![
+                "fetchSubscriptionAction".to_string(),
+                "getAccountAction".to_string(),
+                "fetchUserSubscriptionAction".to_string(),
+            ],
+            "semua nama action harus dilaporkan (unik, sesuai urutan), dapat: {names:?}"
+        );
+        for n in &names {
+            assert!(!n.bytes().all(|b| b.is_ascii_hexdigit()), "ID hex tidak boleh dilaporkan sebagai nama, dapat: {n}");
+        }
+        assert!(!names.contains(&MOCK_FRESH_ID.to_string()), "ID hex tidak boleh muncul di daftar nama");
+        assert!(extract_all_action_names("tanpa pola apa pun").is_empty());
+        assert!(extract_all_action_names("createServerReference)(\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"x\",\"getAccount\")").is_empty(), "string tanpa akhiran Action bukan nama action");
+    }
+
+    /// (b)+(d) ID hanya ada di chunk /settings: homepage cuma punya
+    /// 1x CSR (`getAccountAction`, tanpa fetchSubscriptionAction —
+    /// persis laporan user) → POST 1 409 → retry menemukan ID segar
+    /// di settings → token terbaca end-to-end.
+    #[tokio::test]
+    async fn discovery_finds_id_on_settings_page_when_homepage_lacks_it() {
+        let home_js = format!(
+            "var a=createServerReference)(\"{}\",\"x\",\"getAccountAction\");",
+            MOCK_FRESH_ID
+        );
+        let settings_js = format!(
+            "var x=createServerReference)(\"{}\",\"x\",\"fetchSubscriptionAction\");",
+            MOCK_FRESH_ID
+        );
+        let (origin, server) = start_mock_sub_server(MockSubConfig {
+            chunks: vec![("/_next/static/chunks/app-home.js".to_string(), home_js)],
+            settings_chunks: vec![("/_next/static/chunks/app-settings.js".to_string(), settings_js)],
+            settings_status: 200,
+            ..MockSubConfig::new(MOCK_FRESH_ID, MOCK_STALE_ID)
+        })
+        .await;
+        let state = mock_state_with_cached_id(MOCK_STALE_ID);
+        let status = ok_status(
+            fetch_account_status_with_origin(&state, &mock_client(), MOCK_COOKIE, &origin).await,
+        );
+        assert!(status.quota_detail.is_some(), "token harus terbaca via ID dari chunk /settings, diagnostik: {:?}", status.token_diagnostic);
+        assert!(status.token_diagnostic.is_none(), "tidak boleh ada diagnostik bila sukses");
+        let actions = server.seen_actions.lock().unwrap();
+        assert_eq!(actions.len(), 2, "harus ada 2 POST / (ID basi lalu ID segar dari settings), dapat: {actions:?}");
+        assert_eq!(actions[0], MOCK_STALE_ID);
+        assert_eq!(actions[1], MOCK_FRESH_ID);
+        assert_eq!(*server.homepage_gets.lock().unwrap(), 1, "homepage harus di-GET sekali");
+        assert_eq!(*server.settings_gets.lock().unwrap(), 1, "/settings harus di-GET sekali (discovery halaman pengaturan)");
+        assert_eq!(
+            *state.sub_action_id.lock().unwrap(),
+            Some(MOCK_FRESH_ID.to_string()),
+            "cache ID harus diperbarui ke ID dari settings"
+        );
+        let json = serde_json::to_string(&status).expect("serialisasi status");
+        assert!(!json.contains("RAHASIA_COOKIE_UJI_123"), "cookie bocor ke status: {json}");
+    }
+
+    /// (a)+(c) ID tidak ada di mana pun: diagnostik harus menyebut
+    /// SEMUA nama action dari kedua halaman + hasil pindai /settings,
+    /// tanpa satu pun ID hex atau cookie yang bocor.
+    #[tokio::test]
+    async fn discovery_reports_all_action_names_and_settings_page_when_id_missing() {
+        let home_js = format!(
+            "var a=createServerReference)(\"{}\",\"x\",\"getAccountAction\");",
+            MOCK_FRESH_ID
+        );
+        let settings_js = format!(
+            "var b=createServerReference)(\"{}\",\"x\",\"fetchUserSubscriptionAction\");var c=createServerReference)(\"{}\",\"x\",\"getBillingAction\");",
+            MOCK_FRESH_ID, MOCK_FRESH_ID
+        );
+        let (origin, server) = start_mock_sub_server(MockSubConfig {
+            chunks: vec![("/_next/static/chunks/app-home.js".to_string(), home_js)],
+            settings_chunks: vec![("/_next/static/chunks/app-settings.js".to_string(), settings_js)],
+            settings_status: 200,
+            post_ok_body: Some("1:{\"other\":{}}\n".to_string()),
+            ..MockSubConfig::new(MOCK_FRESH_ID, MOCK_STALE_ID)
+        })
+        .await;
+        let state = mock_state_with_cached_id(MOCK_FRESH_ID);
+        let status = ok_status(
+            fetch_account_status_with_origin(&state, &mock_client(), MOCK_COOKIE, &origin).await,
+        );
+        assert!(status.quota_detail.is_none());
+        let diag = status.token_diagnostic.as_ref().expect("diagnostik harus ada");
+        assert_eq!(diag.stage, "discovery", "tahap harus discovery, dapat: {}", diag.stage);
+        assert!(diag.reason.contains("tidak muncul"), "alasan harus menyebut nama tidak muncul, dapat: {}", diag.reason);
+        assert!(diag.reason.contains("semua nama action: getAccountAction, fetchUserSubscriptionAction, getBillingAction"), "alasan harus menyebut SEMUA nama action, dapat: {}", diag.reason);
+        let shape = diag.shape.as_ref().expect("shape harus berisi laporan discovery");
+        assert!(shape.contains("nama action: getAccountAction, fetchUserSubscriptionAction, getBillingAction"), "laporan harus menyebut semua nama action, dapat: {shape}");
+        assert!(shape.contains("/settings → HTTP 200"), "laporan harus menyebut hasil pindai /settings, dapat: {shape}");
+        assert!(shape.contains("fetchSubscriptionAction 0x"), "laporan harus menyebut 0 kemunculan di semua halaman, dapat: {shape}");
+        assert!(!shape.contains(MOCK_FRESH_ID), "ID hex TIDAK BOLEH bocor ke laporan, dapat: {shape}");
+        assert!(!server.seen_cookie.lock().unwrap().is_empty(), "mock harus menerima cookie (test negatif bermakna)");
+        let json = serde_json::to_string(&status).expect("serialisasi status");
+        assert!(!json.contains("RAHASIA_COOKIE_UJI_123"), "cookie bocor ke status: {json}");
+    }
+
+    /// Homepage 0 CSR + /settings 404: discovery tetap mencoba
+    /// /settings dan melaporkannya — bukan berhenti diam di homepage.
+    #[tokio::test]
+    async fn discovery_notes_settings_404_when_homepage_has_no_csr() {
+        let (origin, _server) = start_mock_sub_server(MockSubConfig {
+            chunks: vec![("/_next/static/chunks/app-test.js".to_string(), "console.log('tanpa server action');".to_string())],
+            post_ok_body: Some("1:{\"other\":{}}\n".to_string()),
+            ..MockSubConfig::new(MOCK_FRESH_ID, MOCK_STALE_ID)
+        })
+        .await;
+        let state = mock_state_with_cached_id(MOCK_FRESH_ID);
+        let status = ok_status(
+            fetch_account_status_with_origin(&state, &mock_client(), MOCK_COOKIE, &origin).await,
+        );
+        let diag = status.token_diagnostic.as_ref().expect("diagnostik harus ada");
+        assert_eq!(diag.stage, "discovery");
+        assert!(diag.reason.contains("0 createServerReference"), "alasan harus menyebut 0 CSR, dapat: {}", diag.reason);
+        let shape = diag.shape.as_ref().expect("shape harus berisi laporan discovery");
+        assert!(shape.contains("/settings → HTTP 404"), "laporan harus mencatat /settings dicoba dan 404, dapat: {shape}");
+        let json = serde_json::to_string(&status).expect("serialisasi status");
+        assert!(!json.contains("RAHASIA_COOKIE_UJI_123"), "cookie bocor ke status: {json}");
     }
 
     #[test]

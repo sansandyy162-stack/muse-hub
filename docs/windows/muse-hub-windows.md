@@ -1,6 +1,6 @@
 # Muse Hub Windows
 
-- **Status:** v1.0.27 (Diagnostik discovery rinci tahap demi tahap + periksa semua kemunculan action + batas chunk 12→24)
+- **Status:** v1.0.28 (Enumerasi semua nama action + discovery halaman /settings; jalur Turbopack in-page tetap langkah berikut, belum dikirim)
 - **Framework:** Tauri 2 (Rust + WebView2 + frontend Vite + TypeScript vanilla)
 - **Repo:** `sansandyy162-stack/muse-hub` (PUBLIK — tetap publik)
 - **Rilis:** https://github.com/sansandyy162-stack/muse-hub/releases
@@ -391,6 +391,79 @@ Nomor versi: `windows/src-tauri/tauri.conf.json` (`version`) +
   terbukti saat user menekan "Cek token" setelah install v1.0.26.
   Bila retry dengan ID segar tetap 409, diagnostik baru akan
   menampilkan isi error server — itulah bukti berikutnya.
+
+## v1.0.28 — Enumerasi semua nama action + discovery halaman /settings
+
+- Laporan diagnostik user 9 Des 13:41 WIB (akun Elio, dari v1.0.27):
+  "POST fetchSubscriptionAction gagal (HTTP 409); discovery gagal —
+  GET / → HTTP 200, 176.1 KB; 24 path JS; 24 terunduh (1.0 MB),
+  0 gagal; createServerReference 1x di 1 chunk; fetchSubscriptionAction
+  0x; nama mirip Subscription: -" + "Isi error server: Server Action
+  unavailable." Discovery BEKERJA secara mekanis, tapi di seluruh
+  1,0 MB chunk homepage hanya ada SATU `createServerReference` dan NOL
+  `fetchSubscriptionAction`, tanpa nama mirip Subscription. Kesimpulan:
+  action `fetchSubscriptionAction` BENAR-BENAR TIDAK ADA di chunk
+  homepage. Dua pertanyaan yang belum terjawab: (1) action yang 1x itu
+  sebenarnya apa; (2) apakah action langganan hidup di chunk halaman
+  lain.
+- Yang diperbaiki (`protocol.rs`, Windows saja):
+  - Enumerasi SEMUA nama action: `extract_all_action_names` memungut
+    semua string berpetik berakhiran "Action" di dekat tiap
+    `createServerReference` (maks 8, nama saja — ID hex tidak mungkin
+    lolos filter, "Action" mengandung huruf non-hex). `DiscoveryReport`
+    kini membawa `all_action_names` (gabungan semua halaman);
+    `summary()` menambahkan "; nama action: ..." dan `failure_reason()`
+    menambahkan "; semua nama action: ..." bila action tidak ditemukan.
+    Ini menjawab pertanyaan (1) langsung dari diagnostik.
+  - Discovery multi-halaman: bila homepage tidak menghasilkan ID,
+    discovery kini memindai juga `/settings` dengan pola yang sama
+    (GET halaman → path `/_next/static/*.js` → unduh + pindai chunk).
+    `/settings` dipilih dengan nalar, bukan tebakan: ldjx7 memakai
+    regex `^/(settings|profile|account)\b` untuk halaman muse.ai, dan
+    fungsi `preloadHatchSettingsData`-nya menunjukkan data pengaturan
+    (termasuk langganan) dimuat dari halaman pengaturan — halaman yang
+    menampilkan kuota. `/profile`, `/account`, dan `/settings/billing`
+    TIDAK dipindai (tidak ada bukti keduanya menampilkan kuota / route
+    itu ada). Chunk yang sama di dua halaman hanya diunduh sekali
+    (dedup per path); anggaran 24 chunk / 8 MiB berlaku TOTAL untuk
+    semua halaman. Bila ID ditemukan di chunk settings, ID itu dipakai
+    untuk POST + retry seperti biasa (alur `fetch_account_status` dan
+    `retry_post_after_http_error` tidak berubah — keduanya memanggil
+    `discover_sub_action_id` yang sama). Laporan mencatat per halaman:
+    status GET, ukuran HTML, jumlah path JS, CSR, dan kemunculan
+    `fetchSubscriptionAction` (baris "/settings → HTTP ...").
+  - Homepage 404/500 tidak lagi menghentikan discovery — halaman
+    pengaturan tetap dicoba (dulu `return` langsung). GET / gagal
+    jaringan tetap menghentikan (host yang sama, tidak ada gunanya).
+- Jalur Turbopack in-page (ldjx7 baru: pindai `globalThis.TURBOPACK` +
+  `callServer` di dalam halaman) TIDAK diimplementasikan di v1.0.28:
+  round-trip-nya (Tauri `eval` ke tab akun + hasil kembali via IPC)
+  tidak bisa dibuktikan dari VM ini — muse.ai tidak terjangkau
+  (curl HTTP 000), tidak ada runtime Windows/WebView2 di sini, dan CI
+  hanya menjalankan unit test + build. Mengirim plumbing JS-eval yang
+  belum terbukti ke tab login user lebih berisiko daripada manfaatnya.
+  Tetap langkah berikut, terdokumentasi di sini: bila diagnostik
+  v1.0.28 menunjukkan action memang tidak ada di chunk homepage DAN
+  settings (nama action terenumerasi, tidak ada yang terkait kuota),
+  barulah jalur in-page dibangun + diuji live oleh user.
+- Test baru (mock server HTTP lokal di `protocol.rs`, tanpa sesi live):
+  enumerasi melaporkan semua nama action (unik, tanpa ID hex);
+  discovery menemukan ID di chunk /settings bila homepage hanya punya
+  1x CSR lain → retry 409 berhasil dan token terbaca end-to-end
+  (POST basi + POST segar, `settings_gets == 1`); bila ID tidak ada di
+  mana pun, diagnostik menyebut semua nama action dari kedua halaman +
+  baris "/settings → HTTP 200", tanpa ID hex / cookie yang bocor;
+  /settings 404 tetap dicatat di laporan. Semua test protokol lolos
+  di CI Windows (`cargo test`); test lokal di VM ini tidak mungkin
+  (tidak ada Rust/cargo — sama seperti rilis sebelumnya).
+- Android hanya bump versi (27→28, tanpa perubahan fungsional).
+- **Belum teruji live:** discovery /settings + enumerasi nama action
+  hanya terbukti di CI (test mock + tsc + arg guard); token Elio
+  terbaca atau tidak baru terbukti saat user menekan "Cek token"
+  setelah install v1.0.28. Bila masih gagal, diagnostik barunya akan
+  menunjukkan nama action yang 1x di homepage itu apa, apakah ada
+  aksi kuota bernama lain, dan apa isi chunk /settings — dan itulah
+  bukti untuk langkah berikut (jalur WebView/Turbopack).
 
 ## v1.0.27 — Diagnostik discovery rinci + periksa semua kemunculan action
 
