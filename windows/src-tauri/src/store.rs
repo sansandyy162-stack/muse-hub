@@ -138,7 +138,7 @@ impl Store {
         }
     }
 
-    fn write<T: Serialize>(&self, name: &str, value: &T) -> Result<(), String> {
+    fn write<T: Serialize + ?Sized>(&self, name: &str, value: &T) -> Result<(), String> {
         let text = serde_json::to_string_pretty(value).map_err(|e| format!("Gagal serialisasi {name}: {e}"))?;
         let tmp = self.path(&format!("{name}.tmp"));
         fs::write(&tmp, text).map_err(|e| format!("Gagal menulis {name}: {e}"))?;
