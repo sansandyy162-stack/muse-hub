@@ -25,7 +25,7 @@ pub struct AppState {
     pub pending_approvals: StdMutex<HashMap<String, ApprovalRequest>>,
 }
 
-fn store(app: &AppHandle) -> Store {
+pub(crate) fn store(app: &AppHandle) -> Store {
     let dir = app
         .path()
         .app_data_dir()
@@ -101,32 +101,32 @@ async fn remove_account(app: AppHandle, state: State<'_, std::sync::Arc<AppState
         room.members.retain(|m| m.account_id != id);
     }
     st.save_rooms(&rooms)?;
-    // Tutup window-nya + hapus profil WebView2 (cookie ikut terhapus).
-    if let Some(w) = app.get_webview_window(&format!("login-{id}")) {
-        let _ = w.close();
-    }
-    if let Some(w) = app.get_webview_window(&format!("session-{id}")) {
-        let _ = w.close();
-    }
+    // Tutup child webview tab-nya + hapus profil WebView2 (cookie ikut terhapus).
+    cookies::close_account_webview(&app, &id);
     let dir = cookies::profile_dir(&app, &id);
     let _ = std::fs::remove_dir_all(dir);
     Ok(())
 }
 
+/// Buka tab akun ini di SATU main window (child webview menempel di
+/// main window, data_directory sendiri per akun). Bila tab sudah ada,
+/// tampilkan lagi + posisikan ulang di rect area konten.
 #[tauri::command]
-async fn open_login(app: AppHandle, id: String, title: String) -> Result<(), String> {
-    cookies::open_login_window(&app, &id, &title)
+async fn open_account_tab(app: AppHandle, id: String, rect: cookies::WebviewRect) -> Result<(), String> {
+    cookies::show_account_tab(&app, &id, &rect).await
 }
 
+/// Sembunyikan semua child webview akun (pindah ke tab non-akun).
 #[tauri::command]
-async fn close_login(app: AppHandle, id: String) -> Result<(), String> {
-    cookies::close_login_window(&app, &id);
+async fn hide_account_webviews(app: AppHandle) -> Result<(), String> {
+    cookies::hide_account_webviews(&app);
     Ok(())
 }
 
+/// Posisikan ulang child webview akun (window di-resize / setelah render).
 #[tauri::command]
-async fn open_session(app: AppHandle, id: String, title: String) -> Result<(), String> {
-    cookies::open_session_window(&app, &id, &title)
+async fn layout_account_webview(app: AppHandle, id: String, rect: cookies::WebviewRect) -> Result<(), String> {
+    cookies::layout_account_webview(&app, &id, &rect)
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -745,9 +745,9 @@ pub fn run() {
             add_account,
             rename_account,
             remove_account,
-            open_login,
-            close_login,
-            open_session,
+            open_account_tab,
+            hide_account_webviews,
+            layout_account_webview,
             check_login,
             refresh_quota,
             list_rooms,

@@ -1,6 +1,6 @@
 # Muse Hub Windows
 
-- **Status:** v1.0.22 (rilis gabungan pertama: Android + Windows)
+- **Status:** v1.0.23 (satu window, tab per akun — model window-per-akun v1.0.22 dihapus)
 - **Framework:** Tauri 2 (Rust + WebView2 + frontend Vite + TypeScript vanilla)
 - **Repo:** `sansandyy162-stack/muse-hub` (PUBLIK — tetap publik)
 - **Rilis:** https://github.com/sansandyy162-stack/muse-hub/releases
@@ -118,13 +118,23 @@ windows/
 
 ### Akun & isolasi — VERDIK
 
-- Satu profil WebView2 per akun: login window dan session window
-  dibuat dengan `WebviewWindowBuilder::data_directory`
-  (`<app-data>/profiles/<account-id>`). Baca cookie memakai pola
-  ldjx7: webview yang sudah terbuka dipakai dulu; bila tidak ada,
-  dibuat child webview TERSEMBUNYI di main window dengan
-  `data_directory` yang sama (`about:blank`), lalu `cookies_for_url`
-  untuk `https://muse.ai/`, lalu ditutup lagi.
+- **SATU main window, tab per akun (v1.0.23).** Tiap akun punya SATU
+  child webview yang menempel di main window (`Window::add_child` +
+  `Webview::set_bounds`), masing-masing dengan `data_directory`
+  SENDIRI (`<app-data>/profiles/<account-id>`). Hanya satu child
+  webview yang terlihat dalam satu waktu; ganti tab = sembunyikan
+  webview lama, tampilkan webview akun itu (show/hide). Login
+  dilakukan DI DALAM webview tab itu. TIDAK ADA lagi WebviewWindow
+  terpisah per akun (model v1.0.22 dihapus). Bar tab akun selalu
+  terlihat di bawah topbar (seperti Android); area konten di bawah
+  tab bar ditempeli webview akun yang aktif — posisi/ukuran webview
+  dihitung ulang dari rect area DOM (`getBoundingClientRect`) tiap
+  ganti tab dan tiap window di-resize (logis × scale factor →
+  piksel fisik untuk `set_bounds`).
+- Baca cookie memakai pola ldjx7: webview tab akun dipakai dulu;
+  bila belum dibuka, dibuat child webview TERSEMBUNYI sementara
+  dengan `data_directory` yang sama (`about:blank`), lalu
+  `cookies_for_url` untuk `https://muse.ai/`, lalu ditutup lagi.
 - **Verdik isolasi: TERIMPLEMENTASI mengikuti pola ldjx7 yang
   terbukti di kodenya, dan `data_directory` adalah API resmi Tauri 2
   untuk UserDataFolder WebView2 per webview. Isolasi penuh di Windows
@@ -132,8 +142,8 @@ windows/
   2 akun bersamaan di PC Windows dan membuktikan sesi tidak bocor).
   Itu uji pertama yang harus dilakukan user (lihat "Cara mengetes").
   Jangan klaim isolasi terbukti sampai uji itu lolos.
-- Maks 10 akun (sama seperti Android). Hapus akun = tutup window-nya
-  + hapus folder profilnya (cookie ikut terhapus).
+- Maks 10 akun (sama seperti Android). Hapus akun = tutup child
+  webview-nya + hapus folder profilnya (cookie ikut terhapus).
 - Nama akun: manual (boleh diubah di Dashboard). Email tidak dibaca
   otomatis dari `accountscenter.meta.com` di MVP ini (ldjx7 bisa;
   di sini ditunda — nama manual sudah cukup).
@@ -178,8 +188,8 @@ artifact; rilis dibuat agen):
 gh run download <run-id-android> -n MuseHub-apk -D /tmp/rel
 gh run download <run-id-windows> -n MuseHub-windows-installer -D /tmp/rel
 # verifikasi SHA-256 kedua file, lalu:
-gh release create v1.0.22 /tmp/rel/app-release.apk /tmp/rel/MuseHub-1.0.22-setup.exe \
-  --title "v1.0.22" --notes "..."
+gh release create v1.0.23 /tmp/rel/app-release.apk /tmp/rel/MuseHub-1.0.23-setup.exe \
+  --title "v1.0.23" --notes "..."
 ```
 
 Nomor versi: `windows/src-tauri/tauri.conf.json` (`version`) +
@@ -232,21 +242,42 @@ Nomor versi: `windows/src-tauri/tauri.conf.json` (`version`) +
 
 ## Cara mengetes (di PC Windows)
 
-1. Unduh `MuseHub-1.0.22-setup.exe` dari
+1. Unduh `MuseHub-1.0.23-setup.exe` dari
    https://github.com/sansandyy162-stack/muse-hub/releases —
    bila SmartScreen muncul, klik "Info selengkapnya" → "Jalankan saja".
 2. Install (current user, tanpa admin) → buka Muse Hub.
-3. Dashboard → "+ Tambah akun" → login di window muse.ai yang
-   terbuka → tekan "Cek login" (harus jadi badge hijau "Login").
-4. **Uji isolasi:** tambah akun ke-2, login dengan akun berbeda,
-   lalu buka "Chat WebView" akun 1 dan akun 2 bergantian — pastikan
-   masing-masing menampilkan sesi akunnya sendiri (tidak tertukar).
+3. Dashboard → "+ Tambah akun" → login di TAB akun yang terbuka
+   (muse.ai tampil di dalam main window, di bawah bar tab) → tekan
+   "Cek login" (harus jadi badge hijau "Login").
+4. **Uji isolasi + tab:** tambah akun ke-2, login dengan akun berbeda
+   di tab-nya, lalu ganti-ganti tab akun 1 dan akun 2 — pastikan
+   masing-masing tab menampilkan sesi akunnya sendiri (tidak
+   tertukar) DAN tidak ada window baru yang muncul (hanya satu
+   window Muse Hub). Resize window — webview tab harus mengikuti
+   ukuran area (tidak menutupi bar tab).
 5. Agent Hub → "+ Buat room" → pilih 2 anggota + peran → kirim pesan
    (coba `@all` dan `@Nama`) → tiap anggota menjawab paralel dengan
    jawaban streaming + "mengetik…".
 6. Coba approval: minta agen melakukan sesuatu yang butuh izin —
    dialog approval harus muncul dan keputusan user diteruskan.
-7. Setting → "Periksa sekarang" — harus menemukan rilis v1.0.22
+7. Setting → "Periksa sekarang" — harus menemukan rilis v1.0.23
    sebagai versi terbaru (atau update bila ada rilis lebih baru).
 8. Bila jalur native gagal: pesan gagal tercatat di transkrip dan
-   "Chat WebView" akun itu tetap bisa dipakai manual.
+   tab akun itu tetap bisa dipakai manual.
+
+## v1.0.23 — satu window, tab per akun
+
+- Model v1.0.22 (satu WebviewWindow terpisah per akun) DIHAPUS.
+  Kini: satu main window; bar tab akun di bawah topbar; tiap akun
+  satu child webview menempel di main window (`add_child` +
+  `set_bounds`, `data_directory` sendiri per akun — isolasi
+  dipertahankan); ganti tab = show/hide; login di dalam tab.
+- Perintah baru: `open_account_tab` / `hide_account_webviews` /
+  `layout_account_webview` (menggantikan `open_login` /
+  `open_session` / `close_login`). Unit test Rust baru: folder
+  profil + label terpisah per akun, konversi rect logis → fisik
+  (scale factor, jepit aman).
+- **Belum teruji live:** perilaku tab (show/hide, posisi webview
+  saat resize, tidak ada window terpisah) hanya terbukti di CI
+  (kompilasi + unit test logika) — aplikasi Windows belum pernah
+  jalan di Windows sungguhan. Uji live di PC nyata adalah penentu.

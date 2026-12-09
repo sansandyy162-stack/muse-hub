@@ -5,7 +5,7 @@ import "./styles.css";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 
-const VERSION_FALLBACK = "1.0.22";
+const VERSION_FALLBACK = "1.0.23";
 
 interface Account {
   id: string;
@@ -51,8 +51,10 @@ let accounts: Account[] = [];
 let rooms: Room[] = [];
 let settings: Settings = { dark_theme: true, update_notifications_enabled: true };
 let version = VERSION_FALLBACK;
-let view: "dashboard" | "rooms" | "chat" | "files" | "settings" = "dashboard";
+let view: "dashboard" | "rooms" | "chat" | "files" | "settings" | "account" = "dashboard";
 let openRoomId: string | null = null;
+let openAccountTabId: string | null = null; // akun yang tab-nya sedang aktif
+let accountWebviewVisible = false; // child webview akun sedang tampil?
 let quotaByAccount: Record<string, AccountStatus | "loading" | "error"> = {};
 let loginState: Record<string, boolean> = {};
 let streamingByAccount: Record<string, string> = {}; // roomId+accountId -> teks berjalan
@@ -98,6 +100,12 @@ async function refreshAll() {
 }
 
 function shell(inner: string): string {
+  // Bar tab akun — selalu terlihat + bisa diklik (seperti Android).
+  const accountTabs = accounts.length ? `<div class="account-tabs">${accounts.map((a) => {
+    const dot = loginState[a.id] === true ? "green" : loginState[a.id] === false ? "red" : "grey";
+    const active = view === "account" && openAccountTabId === a.id;
+    return `<button data-account-tab="${a.id}" class="${active ? "active" : ""}"><span class="dot ${dot}"></span>${esc(a.display_name)}</button>`;
+  }).join("")}</div>` : "";
   return `
   <header class="topbar">
     <h1>Muse Hub</h1>
@@ -110,6 +118,7 @@ function shell(inner: string): string {
     <span class="spacer"></span>
     <span class="ver">Windows v${esc(version)}</span>
   </header>
+  ${accountTabs}
   <main>${inner}</main>`;
 }
 
@@ -144,8 +153,7 @@ function renderDashboard(): string {
       </div>
       ${quotaBlock(a)}
       <div class="row">
-        <button data-login="${a.id}">Login / Buka sesi</button>
-        <button class="ghost" data-session="${a.id}">Chat WebView</button>
+        <button data-login="${a.id}">Buka tab</button>
         <button class="ghost" data-checklogin="${a.id}">Cek login</button>
         <button class="ghost" data-rename="${a.id}">Ganti nama</button>
         <button class="ghost danger" data-remove="${a.id}">Hapus</button>
@@ -155,8 +163,8 @@ function renderDashboard(): string {
   return shell(`
   <div class="view">
     <h2>Dashboard</h2>
-    <p class="hint">Maks ${10} akun. Login sekali per akun di window WebView-nya sendiri (cookie terisolasi per akun). Token dibaca lewat Server Action — sama seperti Android.</p>
-    ${accounts.length === 0 ? `<div class="notice">Belum ada akun. Tambah akun pertama, lalu login di window yang terbuka (muse.ai).</div>` : ""}
+    <p class="hint">Maks ${10} akun. Login sekali per akun di tab-nya sendiri (cookie terisolasi per akun, satu window — ganti tab seperti Android). Token dibaca lewat Server Action — sama seperti Android.</p>
+    ${accounts.length === 0 ? `<div class="notice">Belum ada akun. Tambah akun pertama, lalu login di tab yang terbuka (muse.ai).</div>` : ""}
     <div style="margin-bottom:12px"><button data-add-account>+ Tambah akun</button></div>
     <div class="grid">${cards}</div>
     ${accounts.length === 0 ? "" : `<p class="hint" style="margin-top:14px">Catatan: hapus akun juga menghapus profil WebView2-nya (cookie ikut terhapus).</p>`}
@@ -241,6 +249,23 @@ function renderChat(): string {
   </div>`);
 }
 
+function renderAccount(): string {
+  const acc = accounts.find((a) => a.id === openAccountTabId);
+  if (!acc) return renderDashboard();
+  const logged = loginState[acc.id];
+  const note = logged === true
+    ? "Sesi WebView akun ini — chat muse.ai tampil di sini."
+    : logged === false
+      ? "Belum login — login di tab ini, lalu tekan Cek login di Dashboard."
+      : "Memuat sesi WebView…";
+  return shell(`
+  <div class="view account-view">
+    <div id="account-webview-area">
+      <div class="account-placeholder"><b>${esc(acc.display_name)}</b><div class="sub">${esc(note)}</div></div>
+    </div>
+  </div>`);
+}
+
 async function renderFiles(): Promise<string> {
   let files: DownloadedFile[] = [];
   try { files = await invoke<DownloadedFile[]>("list_downloaded_files"); } catch (e) { console.error(e); }
@@ -265,17 +290,54 @@ function renderSettings(): string {
       <div style="margin-top:12px"><span id="update-result" class="sub"></span></div>
     </div>
     <div class="notice" style="margin-top:14px;max-width:560px">Installer Windows <b>tidak ditandatangani</b> (tanpa code-signing berbayar) — Windows SmartScreen akan menampilkan peringatan saat pertama install. Itu normal untuk build ini.</div>
-    <div class="notice" style="max-width:560px">Jalur native tidak punya input gambar/file — agen hanya diberi tahu metadata lampiran. WebView adalah tempat login + fallback permanen.</div>
+    <div class="notice" style="max-width:560px">Login + chat manual tiap akun ada di tab-nya sendiri (satu window, ganti tab seperti Android — tidak ada window terpisah lagi). WebView adalah tempat login + fallback permanen.</div>
   </div>`);
 }
 
+function measureAccountArea(): { x: number; y: number; width: number; height: number } | null {
+  const el = document.getElementById("account-webview-area");
+  if (!el) return null;
+  const r = el.getBoundingClientRect();
+  if (r.width < 10 || r.height < 10) return null;
+  return { x: Math.round(r.left), y: Math.round(r.top), width: Math.round(r.width), height: Math.round(r.height) };
+}
+
+async function layoutAccountWebview() {
+  if (view !== "account" || !openAccountTabId) return;
+  const rect = measureAccountArea();
+  if (!rect) return;
+  try { await invoke("layout_account_webview", { id: openAccountTabId, rect }); } catch (e) { console.error(e); }
+}
+
+async function openAccountTab(id: string) {
+  view = "account";
+  openAccountTabId = id;
+  await render();
+  const rect = measureAccountArea();
+  if (!rect) { toast("Area tab belum siap — coba lagi."); return; }
+  try {
+    await invoke("open_account_tab", { id, rect });
+    accountWebviewVisible = true;
+  } catch (e) { toast(`Gagal membuka tab akun: ${e}`); }
+}
+
 async function render() {
+  // Meninggalkan view akun → sembunyikan child webview akun.
+  if (view !== "account" && accountWebviewVisible) {
+    accountWebviewVisible = false;
+    try { await invoke("hide_account_webviews"); } catch (e) { console.error(e); }
+  }
   if (view === "dashboard") app.innerHTML = renderDashboard();
   else if (view === "rooms") app.innerHTML = renderRooms();
   else if (view === "chat") app.innerHTML = renderChat();
+  else if (view === "account") app.innerHTML = renderAccount();
   else if (view === "files") app.innerHTML = await renderFiles();
   else app.innerHTML = renderSettings();
   bindCommon();
+  if (view === "account") {
+    // Posisikan ulang webview akun yang sedang tampil di area baru.
+    await layoutAccountWebview();
+  }
   if (view === "chat") {
     const input = document.getElementById("composer-input") as HTMLInputElement | null;
     const send = () => {
@@ -319,24 +381,19 @@ function bindCommon() {
       if (nav === "rooms" || nav === "dashboard" || nav === "files" || nav === "settings") {
         view = nav as typeof view;
         openRoomId = null;
+        openAccountTabId = null;
         await render();
       }
     });
   });
+  app.querySelectorAll("[data-account-tab]").forEach((el) => el.addEventListener("click", async () => {
+    const id = (el as HTMLElement).dataset.accountTab!;
+    await openAccountTab(id);
+  }));
   app.querySelectorAll("[data-add-account]").forEach((el) => el.addEventListener("click", () => openAccountModal()));
   app.querySelectorAll("[data-login]").forEach((el) => el.addEventListener("click", async () => {
     const id = (el as HTMLElement).dataset.login!;
-    const acc = accounts.find((a) => a.id === id);
-    try {
-      await invoke("open_login", { id, title: `Login Muse — ${acc?.display_name ?? "Akun"}` });
-      toast("Window login dibuka — login di muse.ai, lalu tekan Cek login.");
-    } catch (e) { toast(`Gagal membuka login: ${e}`); }
-  }));
-  app.querySelectorAll("[data-session]").forEach((el) => el.addEventListener("click", async () => {
-    const id = (el as HTMLElement).dataset.session!;
-    const acc = accounts.find((a) => a.id === id);
-    try { await invoke("open_session", { id, title: `Muse — ${acc?.display_name ?? "Akun"}` }); }
-    catch (e) { toast(`Gagal membuka sesi: ${e}`); }
+    await openAccountTab(id);
   }));
   app.querySelectorAll("[data-checklogin]").forEach((el) => el.addEventListener("click", async () => {
     const id = (el as HTMLElement).dataset.checklogin!;
@@ -345,10 +402,9 @@ function bindCommon() {
       loginState[id] = st.logged_in;
       if (st.logged_in) {
         toast("Login terdeteksi.");
-        try { await invoke("close_login", { id }); } catch { /* abaikan */ }
         await refreshQuota(id);
       } else {
-        toast("Belum login — selesaikan login di window muse.ai.");
+        toast("Belum login — selesaikan login di tab akun itu.");
       }
       await render();
     } catch (e) { toast(`Cek login gagal: ${e}`); }
@@ -366,7 +422,11 @@ function bindCommon() {
     const id = (el as HTMLElement).dataset.remove!;
     const acc = accounts.find((a) => a.id === id);
     if (!confirm(`Hapus ${acc?.display_name ?? "akun"}? Profil WebView2-nya (cookie) ikut terhapus.`)) return;
-    try { await invoke("remove_account", { id }); await refreshAll(); await render(); toast("Akun dihapus."); }
+    try {
+      await invoke("remove_account", { id });
+      if (openAccountTabId === id) { openAccountTabId = null; view = "dashboard"; }
+      await refreshAll(); await render(); toast("Akun dihapus.");
+    }
     catch (e) { toast(`Gagal menghapus: ${e}`); }
   }));
   app.querySelectorAll("[data-add-room]").forEach((el) => el.addEventListener("click", () => openRoomModal()));
@@ -481,9 +541,8 @@ function openAccountModal() {
       const acc = await invoke<Account>("add_account", { displayName: name });
       back.remove();
       await refreshAll();
-      await render();
-      await invoke("open_login", { id: acc.id, title: `Login Muse — ${acc.display_name}` });
-      toast("Akun ditambah — login di window yang terbuka.");
+      await openAccountTab(acc.id);
+      toast("Akun ditambah — login di tab yang terbuka.");
     } catch (e) { toast(`Gagal menambah akun: ${e}`); }
   });
 }
@@ -589,6 +648,8 @@ async function main() {
   await refreshAll();
   await wireEvents();
   await render();
+  // Window di-resize → posisikan ulang webview tab akun yang tampil.
+  window.addEventListener("resize", () => { void layoutAccountWebview(); });
   // Cek login + token senyap untuk akun yang ada (tanpa mengganggu).
   for (const a of accounts) {
     try {
