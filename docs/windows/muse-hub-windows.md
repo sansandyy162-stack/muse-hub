@@ -1,6 +1,6 @@
 # Muse Hub Windows
 
-- **Status:** v1.0.26 (Retry POST 409 dengan ID action segar + potongan isi body error server di diagnostik)
+- **Status:** v1.0.27 (Diagnostik discovery rinci tahap demi tahap + periksa semua kemunculan action + batas chunk 12→24)
 - **Framework:** Tauri 2 (Rust + WebView2 + frontend Vite + TypeScript vanilla)
 - **Repo:** `sansandyy162-stack/muse-hub` (PUBLIK — tetap publik)
 - **Rilis:** https://github.com/sansandyy162-stack/muse-hub/releases
@@ -391,3 +391,88 @@ Nomor versi: `windows/src-tauri/tauri.conf.json` (`version`) +
   terbukti saat user menekan "Cek token" setelah install v1.0.26.
   Bila retry dengan ID segar tetap 409, diagnostik baru akan
   menampilkan isi error server — itulah bukti berikutnya.
+
+## v1.0.27 — Diagnostik discovery rinci + periksa semua kemunculan action
+
+- Laporan diagnostik user 9 Des 12:56 WIB (akun Elio, dari v1.0.26):
+  "POST fetchSubscriptionAction gagal (HTTP 409); pencarian ID action
+  segar di bundle JS tidak menemukan ID (discovery gagal)" + "Isi error
+  server: Server Action unavailable." Jadi server menolak di level
+  action (bukan parse): action itu tampaknya sudah tidak ada / diganti
+  nama / format pemanggilannya berubah, ATAU pola pencarian discovery
+  sudah basi. Discovery v1.0.26 tidak memberi alasan apa pun bila
+  gagal — hanya None — sehingga tidak bisa dibedakan homepage gagal
+  vs 0 path JS vs 0 `createServerReference` vs nama action tidak ada.
+- Yang diperbaiki (`protocol.rs`, Windows saja):
+  - `discover_sub_action_id` kini mengembalikan `(Option<String>,
+    DiscoveryReport)`: status GET / (jaringan vs HTTP), ukuran HTML,
+    jumlah path `/_next/static/*.js` + 2 contoh path, jumlah chunk
+    terunduh / gagal / total byte, jumlah `createServerReference` +
+    di berapa chunk, jumlah kemunculan `fetchSubscriptionAction`, dan
+    nama action yang mengandung "Subscription" di dekat
+    `createServerReference` (nama saja, maks 8 — petunjuk bila action
+    diganti nama). `DiscoveryReport::failure_reason()` membedakan tiap
+    tahap gagal; `summary()` satu baris ringkas untuk dashboard.
+    Diagnostik stage `discovery` memakai alasan itu + laporan sebagai
+    `shape` (frontend: label "Rincian discovery"); di jalur retry 409,
+    laporan discovery ditambahkan ke alasan stage `post` (shape tetap
+    potongan isi error server). TANPA PERNAH menyalin nilai cookie /
+    auth_token / notary / isi body / isi JS — laporan hanya hitungan,
+    status, contoh path, dan nama action.
+  - `extract_sub_action_id_from_script` kini memeriksa SEMUA kemunculan
+    `fetchSubscriptionAction` (dulu hanya yang pertama — bila
+    kemunculan pertama tidak punya ID di jendelanya tapi kemunculan
+    lain punya, ID terlewat). Jendela 220 karakter + hex 32–64 sesudah
+    `createServerReference` tetap sama (pola ldjx7).
+  - Batas chunk naik 12 → 24 dengan total unduhan maks 8 MiB.
+    Homepage non-sukses (404/500) tidak lagi dipindai untuk chunk —
+    halaman error Next.js pun bisa memuat tag `/_next/static/` yang
+    menyesatkan (bug ini ketahuan dari test mock: homepage 404 sempat
+    "menemukan" ID dari HTML error-nya).
+- Penyelidikan jalur alternatif (tidak ada yang ditebak):
+  - ldjx7 Rust (`protocol_muse.rs`): pola discovery + POST-nya IDENTIK
+    dengan kita (kemunculan pertama, jendela 220, batas 12 chunk, ID
+    default sama, header/body/endpoint POST sama) — tidak ada pola /
+    nama action / format POST yang lebih baru di sana.
+  - ldjx7 yang lebih baru (`session_manager.rs`): pemindaian IN-PAGE
+    lewat `globalThis.TURBOPACK` — pindai sumber fungsi modul yang
+    sudah dimuat, ekstrak ID dengan regex
+    `createServerReference\)\("([0-9a-f]{32,64})"[^)]*"fetchSubscriptionAction"\)`,
+    lalu panggil action langsung di dalam halaman (fungsi modul via
+    `tp.i(modId)` atau `callServer(aid, [{includeAgreement:true}])`);
+    fallback-nya fetch script src dari halaman lalu regex-match. Jalur
+    ini melewati soal routing POST sepenuhnya (panggilan terjadi di
+    runtime halaman sendiri, cookie same-origin otomatis).
+  - Jalur WebView in-page itu TIDAK diimplementasikan di v1.0.27:
+    round-trip-nya (Tauri `eval` ke tab akun + hasil kembali via IPC)
+    tidak bisa dibuktikan dari VM ini — muse.ai tidak terjangkau,
+    tidak ada runtime Windows/WebView2 di sini, dan CI hanya
+    menjalankan unit test + build. Mengirim plumbing JS-eval yang
+    belum terbukti ke tab login user lebih berisiko daripada
+    manfaatnya. Yang dikirim adalah diagnostik yang bisa membuktikan
+    di mana tepatnya discovery gagal; bila laporan barunya menunjukkan
+    nama action memang tidak ada di bundle, langkah berikut adalah
+    jalur WebView/Turbopack di atas, dibangun + diuji live oleh user.
+  - Format POST (header `next-action`, body
+    `[{"includeAgreement":true}]`, endpoint `/`): sama persis dengan
+    ldjx7, tidak ada bukti perubahan — 409 "Server Action unavailable"
+    menunjuk ID/routing action, bukan format.
+- Test baru (mock server HTTP lokal di `protocol.rs`, tanpa sesi live):
+  homepage 404 → alasan menyebut HTTP 404; 0 path JS → "0 path";
+  0 `createServerReference` → disebut; nama action tidak ada →
+  "tidak muncul" + nama mirip `fetchUserSubscriptionAction` dilaporkan
+  (nama saja, ID hex tidak bocor); ID di kemunculan kedua ditemukan
+  (regresi perbaikan kemunculan-pertama); ID di chunk ke-15 ditemukan
+  (regresi batas 12); `failure_reason` membedakan tiap tahap;
+  test negatif — cookie yang dikirim mock-terima TIDAK PERNAH muncul
+  di serialisasi status/laporan. Semua 22 test protokol lolos lokal
+  (crate tiruan tanpa Tauri — VM ini tidak punya lib GTK untuk
+  kompilasi Tauri Linux); test penuh tetap berjalan di CI Windows.
+- Android hanya bump versi (26→27, tanpa perubahan fungsional).
+- **Belum teruji live:** diagnostik discovery baru hanya terbukti di
+  CI (test mock + tsc + arg guard); token Elio terbaca atau tidak baru
+  terbukti saat user menekan "Cek token" setelah install v1.0.27.
+  Bila masih gagal, diagnostik barunya akan menunjukkan tepat di mana
+  — mis. "0 createServerReference" (bundle tidak memakai pola itu
+  lagi) atau "nama mirip Subscription: ..." (action diganti nama) —
+  dan itulah bukti untuk langkah berikut (jalur WebView/Turbopack).

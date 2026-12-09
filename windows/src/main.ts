@@ -135,9 +135,11 @@ function quotaBlock(acc: Account): string {
   // terbaca" — user melaporkan teks ini supaya parser bisa diperbaiki.
   // v1.0.26: untuk tahap `post`, shape berisi potongan isi body error
   // server (maks 300 karakter) — labelnya "Isi error server".
+  // v1.0.27: untuk tahap `discovery`, shape berisi laporan discovery
+  // tahap demi tahap — labelnya "Rincian discovery".
   // Tidak pernah ada nilai cookie/token di sini.
   const diag = (q && q !== "error") ? q.token_diagnostic ?? null : null;
-  const shapeLabel = diag?.stage === "post" ? "Isi error server" : "Bentuk respons";
+  const shapeLabel = diag?.stage === "post" ? "Isi error server" : diag?.stage === "discovery" ? "Rincian discovery" : "Bentuk respons";
   const diagHtml = diag
     ? `<div class="diag"><div>Diagnostik: ${esc(diag.reason)}</div>${diag.shape ? `<div class="diag-shape">${shapeLabel}: ${esc(diag.shape)}</div>` : ""}<div class="diag-hint">Laporkan teks ini (alasan + bentuk respons) — parser diperbaiki dari laporan ini.</div></div>`
     : "";
