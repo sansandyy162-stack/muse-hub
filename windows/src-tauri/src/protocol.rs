@@ -684,11 +684,11 @@ async fn post_json(client: &reqwest::Client, url: &str, cookie: &str, body: &str
     Ok((status, text))
 }
 
-pub async fn auth_check(client: &reqwest::Client, cookie_header: &str) -> Outcome<bool> {
+pub async fn auth_check(client: &reqwest::Client, cookie_header: &str, origin: &str) -> Outcome<bool> {
     if cookie_header.trim().is_empty() {
         return Outcome::needs_auth("Cookie sesi Muse kosong — login ulang di WebView");
     }
-    let (status, body) = match post_json(client, &format!("{MUSE_ORIGIN}/api/auth/check"), cookie_header, "{}").await {
+    let (status, body) = match post_json(client, &format!("{origin}/api/auth/check"), cookie_header, "{}").await {
         Ok(r) => r,
         Err(_) => return Outcome::fallback("Permintaan auth_check gagal (jaringan)"),
     };
@@ -950,6 +950,11 @@ pub struct AccountStatus {
 /// `shape` = NAMA KEY JSON saja (top-level + key di dalam `usage` bila
 /// ada), dipotong secukupnya — TANPA nilai apa pun, supaya user bisa
 /// melaporkan persis bentuk yang diterima tanpa membocorkan secret.
+/// PENGECUALIAN (v1.0.26, stage `post`): shape berisi potongan isi
+/// body error server (maks 300 karakter, tag HTML dihilangkan) supaya
+/// penolakan HTTP — mis. 409 karena ID action basi — bisa dibaca.
+/// Body error datang dari server dan tidak pernah mengandung cookie /
+/// token kita; frontend tetap me-escape teks ini sebelum tampil.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TokenDiagnostic {
     pub stage: String,
@@ -1204,8 +1209,8 @@ fn extract_sub_action_id_from_script(js: &str) -> Option<String> {
     None
 }
 
-async fn discover_sub_action_id(client: &reqwest::Client, cookie_header: &str) -> Option<String> {
-    let html = client.get(format!("{MUSE_ORIGIN}/")).headers(muse_headers(cookie_header)).send().await.ok()?.text().await.ok()?;
+async fn discover_sub_action_id(client: &reqwest::Client, cookie_header: &str, origin: &str) -> Option<String> {
+    let html = client.get(format!("{origin}/")).headers(muse_headers(cookie_header)).send().await.ok()?.text().await.ok()?;
     let mut paths: Vec<String> = Vec::new();
     let mut rest = html.as_str();
     while let Some(idx) = rest.find("/_next/static/") {
@@ -1224,7 +1229,7 @@ async fn discover_sub_action_id(client: &reqwest::Client, cookie_header: &str) -
         }
     }
     for path in paths {
-        if let Ok(resp) = client.get(format!("{MUSE_ORIGIN}{path}")).headers(muse_headers(cookie_header)).send().await {
+        if let Ok(resp) = client.get(format!("{origin}{path}")).headers(muse_headers(cookie_header)).send().await {
             if let Ok(js) = resp.text().await {
                 if let Some(id) = extract_sub_action_id_from_script(&js) {
                     return Some(id);
@@ -1235,18 +1240,88 @@ async fn discover_sub_action_id(client: &reqwest::Client, cookie_header: &str) -
     None
 }
 
-/// Alasan POST Server Action gagal — dibedakan jaringan vs HTTP,
-/// tanpa body (body TIDAK PERNAH masuk pesan error).
+/// Potongan isi body error server untuk diagnostik (v1.0.26) —
+///
+/// Body error dipotong maks 300 karakter, tag HTML dihilangkan,
+/// whitespace diratakan, supaya tampil rapi di dashboard. Bila body
+/// kosong, kembalikan "body error kosong".
+///
+/// KEAMANAN: body ini datang dari server sebagai jawaban atas POST
+/// kita — server tidak pernah menggemakan cookie / auth_token /
+/// notary kita di body error. Nilai kredensial TIDAK PERNAH disalin
+/// ke diagnostik; yang masuk hanya teks penolakan server.
+const MAX_ERROR_BODY_CHARS: usize = 300;
+
+fn error_body_snippet(body: &str) -> String {
+    let stripped = strip_html_tags(body);
+    let one_line = stripped.split_whitespace().collect::<Vec<_>>().join(" ");
+    if one_line.is_empty() {
+        return "body error kosong".to_string();
+    }
+    if one_line.chars().count() > MAX_ERROR_BODY_CHARS {
+        let s: String = one_line.chars().take(MAX_ERROR_BODY_CHARS).collect();
+        format!("{s}…")
+    } else {
+        one_line
+    }
+}
+
+/// Hilangkan tag `<...>` (best-effort, tiap tag diganti satu spasi)
+/// supaya halaman error HTML terbaca sebagai teks biasa. Bukan parser
+/// HTML — cukup untuk potongan diagnostik.
+fn strip_html_tags(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut in_tag = false;
+    for c in s.chars() {
+        match c {
+            '<' => in_tag = true,
+            '>' => {
+                in_tag = false;
+                out.push(' ');
+            }
+            _ if !in_tag => out.push(c),
+            _ => {}
+        }
+    }
+    out
+}
+
+/// Alasan POST Server Action gagal — dibedakan jaringan vs HTTP.
+/// Untuk HTTP, body error server ditangkap (dipotong, lihat
+/// `error_body_snippet`) supaya penolakan bisa dibaca di diagnostik.
 enum SubPostError {
     Network,
-    Http(u16),
+    Http { status: u16, body: String },
 }
 
 impl SubPostError {
     fn reason(&self) -> String {
         match self {
             SubPostError::Network => "POST fetchSubscriptionAction gagal (jaringan)".to_string(),
-            SubPostError::Http(status) => format!("POST fetchSubscriptionAction gagal (HTTP {status})"),
+            SubPostError::Http { status, .. } => format!("POST fetchSubscriptionAction gagal (HTTP {status})"),
+        }
+    }
+
+    /// HTTP 4xx = masalah di sisi permintaan (mis. 409: action ID
+    /// basi / routing action ditolak) — layak dicoba ulang dengan ID
+    /// action segar dari discovery. 5xx = masalah server, jaringan =
+    /// tidak ada gunanya mencoba ulang.
+    fn is_retryable_http(&self) -> bool {
+        matches!(self, SubPostError::Http { status, .. } if (400..500).contains(status))
+    }
+
+    fn http_status(&self) -> Option<u16> {
+        match self {
+            SubPostError::Http { status, .. } => Some(*status),
+            SubPostError::Network => None,
+        }
+    }
+
+    /// Potongan isi body error server (None bila jaringan — tidak ada body).
+    fn body_snippet(&self) -> Option<String> {
+        match self {
+            SubPostError::Http { body, .. } => Some(body.clone()),
+            SubPostError::Network => None,
         }
     }
 }
@@ -1256,7 +1331,7 @@ impl SubPostError {
 /// dari "respons diterima tapi tidak dikenali parser" (stage `parse`)
 /// dan menggambarkan bentuknya. Sebelum v1.0.25 fungsi ini langsung
 /// mengembalikan None untuk SEMUA kegagalan — gagalnya diam total.
-async fn post_sub_action_raw(client: &reqwest::Client, cookie_header: &str, action_id: &str) -> Result<String, SubPostError> {
+async fn post_sub_action_raw(client: &reqwest::Client, cookie_header: &str, action_id: &str, origin: &str) -> Result<String, SubPostError> {
     let mut h = muse_headers(cookie_header);
     h.insert(reqwest::header::ACCEPT, reqwest::header::HeaderValue::from_static("text/x-component"));
     h.insert(reqwest::header::CONTENT_TYPE, reqwest::header::HeaderValue::from_static("text/plain;charset=UTF-8"));
@@ -1264,20 +1339,30 @@ async fn post_sub_action_raw(client: &reqwest::Client, cookie_header: &str, acti
         h.insert(reqwest::header::HeaderName::from_static("next-action"), v);
     }
     let resp = client
-        .post(format!("{MUSE_ORIGIN}/"))
+        .post(format!("{origin}/"))
         .headers(h)
         .body("[{\"includeAgreement\":true}]")
         .send()
         .await
         .map_err(|_| SubPostError::Network)?;
     if !resp.status().is_success() {
-        return Err(SubPostError::Http(resp.status().as_u16()));
+        // v1.0.26: tangkap body error server (dipotong) — inilah yang
+        // menjelaskan penolakan (mis. 409 karena ID action basi).
+        let status = resp.status().as_u16();
+        let text = resp.text().await.unwrap_or_default();
+        return Err(SubPostError::Http { status, body: error_body_snippet(&text) });
     }
     resp.text().await.map_err(|_| SubPostError::Network)
 }
 
 pub async fn fetch_account_status(state: &AuthState, client: &reqwest::Client, cookie_header: &str) -> Outcome<AccountStatus> {
-    match auth_check(client, cookie_header).await {
+    fetch_account_status_with_origin(state, client, cookie_header, MUSE_ORIGIN).await
+}
+
+/// Alur lengkap dengan origin yang bisa diganti (untuk test: server
+/// mock lokal). Produksi selalu memakai MUSE_ORIGIN.
+async fn fetch_account_status_with_origin(state: &AuthState, client: &reqwest::Client, cookie_header: &str, origin: &str) -> Outcome<AccountStatus> {
+    match auth_check(client, cookie_header, origin).await {
         Outcome::NeedsAuth(m) => {
             return Outcome::ok(status_with_diagnostic(TokenDiagnostic::new("auth", m)));
         }
@@ -1293,10 +1378,23 @@ pub async fn fetch_account_status(state: &AuthState, client: &reqwest::Client, c
         .and_then(|g| g.clone())
         .unwrap_or_else(|| DEFAULT_SUB_ACTION_ID.to_string());
     // POST 1: action ID yang di-cache.
-    let body = match post_sub_action_raw(client, cookie_header, &action_id).await {
+    let body = match post_sub_action_raw(client, cookie_header, &action_id, origin).await {
         Ok(b) => b,
         Err(e) => {
-            return Outcome::ok(status_with_diagnostic(TokenDiagnostic::new("post", e.reason())));
+            // v1.0.26 — laporan user 9 Des 12:31 WIB (akun Elio):
+            // POST 1 gagal HTTP 409. Dulu alur langsung menyerah di sini
+            // dan discovery TIDAK PERNAH dijalankan pada HTTP error,
+            // padahal 409 diduga kuat karena action ID basi (Muse
+            // redeploy). Sekarang: pada HTTP 4xx, cari ID segar di
+            // bundle JS dan coba ulang sekali sebelum menyerah.
+            if e.is_retryable_http() {
+                return retry_post_after_http_error(state, client, cookie_header, origin, &action_id, &e).await;
+            }
+            return Outcome::ok(status_with_diagnostic(TokenDiagnostic::with_shape(
+                "post",
+                e.reason(),
+                e.body_snippet(),
+            )));
         }
     };
     if let Some((qt, qp, qd)) = parse_subscription_response(&body) {
@@ -1305,12 +1403,12 @@ pub async fn fetch_account_status(state: &AuthState, client: &reqwest::Client, c
     // Respons diterima tapi parser tidak mengenalinya — simpan bentuknya.
     let shape = summarize_response_shape(&body);
     // Discovery: cari ID action segar di bundle JS.
-    match discover_sub_action_id(client, cookie_header).await {
+    match discover_sub_action_id(client, cookie_header, origin).await {
         Some(fresh) if fresh != action_id => {
             if let Ok(mut g) = state.sub_action_id.lock() {
                 *g = Some(fresh.clone());
             }
-            match post_sub_action_raw(client, cookie_header, &fresh).await {
+            match post_sub_action_raw(client, cookie_header, &fresh, origin).await {
                 Ok(body2) => {
                     if let Some((qt, qp, qd)) = parse_subscription_response(&body2) {
                         return Outcome::ok(AccountStatus { quota_text: qt, quota_percent: qp, quota_detail: Some(qd), token_diagnostic: None });
@@ -1323,7 +1421,11 @@ pub async fn fetch_account_status(state: &AuthState, client: &reqwest::Client, c
                     )));
                 }
                 Err(e) => {
-                    return Outcome::ok(status_with_diagnostic(TokenDiagnostic::new("post", e.reason())));
+                    return Outcome::ok(status_with_diagnostic(TokenDiagnostic::with_shape(
+                        "post",
+                        e.reason(),
+                        e.body_snippet(),
+                    )));
                 }
             }
         }
@@ -1342,6 +1444,62 @@ pub async fn fetch_account_status(state: &AuthState, client: &reqwest::Client, c
                 shape,
             )));
         }
+    }
+}
+
+/// Coba ulang POST Server Action setelah HTTP 4xx (v1.0.26): jalankan
+/// discovery untuk ID action segar, lalu POST sekali lagi dengan ID
+/// itu. Bila ID segar sama dengan yang lama atau discovery gagal,
+/// laporkan gagal dengan alasan yang membedakan kedua percobaan itu.
+async fn retry_post_after_http_error(
+    state: &AuthState,
+    client: &reqwest::Client,
+    cookie_header: &str,
+    origin: &str,
+    action_id: &str,
+    first_err: &SubPostError,
+) -> Outcome<AccountStatus> {
+    let first_status = first_err.http_status().unwrap_or(0);
+    match discover_sub_action_id(client, cookie_header, origin).await {
+        Some(fresh) if fresh != action_id => {
+            if let Ok(mut g) = state.sub_action_id.lock() {
+                *g = Some(fresh.clone());
+            }
+            match post_sub_action_raw(client, cookie_header, &fresh, origin).await {
+                Ok(body2) => {
+                    if let Some((qt, qp, qd)) = parse_subscription_response(&body2) {
+                        return Outcome::ok(AccountStatus { quota_text: qt, quota_percent: qp, quota_detail: Some(qd), token_diagnostic: None });
+                    }
+                    let shape2 = summarize_response_shape(&body2);
+                    return Outcome::ok(status_with_diagnostic(TokenDiagnostic::with_shape(
+                        "parse",
+                        "Respons action diterima tapi bentuknya tidak dikenali parser (tidak ada objek usage yang dikenal)",
+                        shape2,
+                    )));
+                }
+                Err(e2) => {
+                    let second = match &e2 {
+                        SubPostError::Http { status, .. } => format!("ID segar HTTP {status}"),
+                        SubPostError::Network => "ID segar gagal (jaringan)".to_string(),
+                    };
+                    return Outcome::ok(status_with_diagnostic(TokenDiagnostic::with_shape(
+                        "post",
+                        format!("POST fetchSubscriptionAction gagal dua kali: ID lama HTTP {first_status}, {second}"),
+                        e2.body_snippet(),
+                    )));
+                }
+            }
+        }
+        Some(_) => Outcome::ok(status_with_diagnostic(TokenDiagnostic::with_shape(
+            "post",
+            format!("POST fetchSubscriptionAction gagal (HTTP {first_status}); ID action segar di bundle JS sama dengan yang dipakai — tidak ada ID lain untuk dicoba"),
+            first_err.body_snippet(),
+        ))),
+        None => Outcome::ok(status_with_diagnostic(TokenDiagnostic::with_shape(
+            "post",
+            format!("POST fetchSubscriptionAction gagal (HTTP {first_status}); pencarian ID action segar di bundle JS tidak menemukan ID (discovery gagal)"),
+            first_err.body_snippet(),
+        ))),
     }
 }
 
@@ -1424,13 +1582,352 @@ mod tests {
     #[test]
     fn token_diag_post_error_reasons_distinguish_network_vs_http() {
         assert_eq!(SubPostError::Network.reason(), "POST fetchSubscriptionAction gagal (jaringan)");
-        assert_eq!(SubPostError::Http(403).reason(), "POST fetchSubscriptionAction gagal (HTTP 403)");
-        assert_eq!(SubPostError::Http(401).reason(), "POST fetchSubscriptionAction gagal (HTTP 401)");
+        assert_eq!(
+            SubPostError::Http { status: 403, body: "body error kosong".to_string() }.reason(),
+            "POST fetchSubscriptionAction gagal (HTTP 403)"
+        );
+        assert_eq!(
+            SubPostError::Http { status: 401, body: "body error kosong".to_string() }.reason(),
+            "POST fetchSubscriptionAction gagal (HTTP 401)"
+        );
+        // v1.0.26: 4xx layak retry dengan ID segar; 5xx + jaringan tidak.
+        assert!(SubPostError::Http { status: 409, body: String::new() }.is_retryable_http());
+        assert!(SubPostError::Http { status: 404, body: String::new() }.is_retryable_http());
+        assert!(!SubPostError::Http { status: 500, body: String::new() }.is_retryable_http());
+        assert!(!SubPostError::Network.is_retryable_http());
         // Diagnostik terserialisasi apa adanya ke frontend (snake_case).
         let diag = TokenDiagnostic::with_shape("parse", "alasan tes", Some("obj{a, b}".to_string()));
         let json = serde_json::to_string(&diag).expect("diagnostik harus terserialisasi");
         assert!(json.contains("\"stage\":\"parse\""), "stage harus ikut, dapat: {json}");
         assert!(json.contains("\"shape\":\"obj{a, b}\""));
+    }
+
+    #[test]
+    fn error_body_snippet_rules() {
+        assert_eq!(error_body_snippet(""), "body error kosong");
+        assert_eq!(error_body_snippet("   \n  "), "body error kosong");
+        assert_eq!(error_body_snippet("abc"), "abc");
+        let long = "x".repeat(400);
+        let s = error_body_snippet(&long);
+        assert_eq!(s.chars().count(), 301, "300 karakter + elipsis, dapat {s}");
+        assert!(s.ends_with('…'), "kepanjangan ditandai elipsis, dapat {s}");
+        // Halaman error HTML jadi teks biasa yang bisa dibaca.
+        assert_eq!(
+            error_body_snippet("<html><head><title>Conflict</title></head><body>Action tidak dikenal</body></html>"),
+            "Conflict Action tidak dikenal"
+        );
+        // JSON dipertahankan sebagai teks (bukan shape key).
+        assert!(error_body_snippet(r#"{"error":"Invalid Server Action"}"#).contains("Invalid Server Action"));
+        // Whitespace berlebih diratakan.
+        assert_eq!(error_body_snippet("a\n\n  b\t\tc"), "a b c");
+    }
+
+    // ------------------------------------------------------------------
+    // Test alur retry POST 409 (v1.0.26) — server mock HTTP lokal.
+    //
+    // Menguji `fetch_account_status_with_origin` ujung ke ujung tanpa
+    // sesi live: mock merespons auth_check, homepage + bundle JS
+    // (discovery), dan POST Server Action (409 untuk ID basi, 200 +
+    // respons kuota valid untuk ID segar). Mencatat header
+    // `next-action` tiap POST / supaya test bisa membuktikan retry
+    // terjadi — dan mencatat cookie yang diterima supaya test negatif
+    // (cookie tidak bocor ke diagnostik) bermakna.
+    // ------------------------------------------------------------------
+
+    const MOCK_STALE_ID: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"; // 40 a
+    const MOCK_FRESH_ID: &str = "cccccccccccccccccccccccccccccccccccccccc"; // 40 c
+    const MOCK_VALID_BODY: &str = "1:{\"subscription\":{\"subscriptionType\":\"FREE\",\"usage\":{\"state\":\"ACTIVE\",\"percentUsed\":10}}}\n";
+    const MOCK_COOKIE: &str = "session=RAHASIA_COOKIE_UJI_123; other=x";
+
+    #[derive(Clone)]
+    struct MockSubConfig {
+        /// ID yang disematkan di bundle JS (yang ditemukan discovery).
+        bundle_id: String,
+        /// ID yang dianggap basi — POST / dengan ID ini selalu 409.
+        stale_id: String,
+        /// Bila true, POST / dengan ID segar juga dibalas 409.
+        fresh_also_409: bool,
+        /// Bila true, POST / dibalas 500 (bukan 409) — uji tanpa retry.
+        post_500: bool,
+    }
+
+    struct MockSubServer {
+        seen_actions: std::sync::Arc<Mutex<Vec<String>>>,
+        seen_cookie: std::sync::Arc<Mutex<Vec<String>>>,
+        homepage_gets: std::sync::Arc<Mutex<usize>>,
+    }
+
+    async fn mock_respond(socket: &mut tokio::net::TcpStream, status: u16, content_type: &str, body: &str) {
+        use tokio::io::AsyncWriteExt;
+        let reason = match status {
+            200 => "OK",
+            404 => "Not Found",
+            409 => "Conflict",
+            500 => "Internal Server Error",
+            _ => "OK",
+        };
+        let resp = format!(
+            "HTTP/1.1 {status} {reason}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        let _ = socket.write_all(resp.as_bytes()).await;
+        let _ = socket.flush().await;
+        let _ = socket.shutdown().await;
+    }
+
+    async fn start_mock_sub_server(config: MockSubConfig) -> (String, MockSubServer) {
+        use tokio::io::AsyncReadExt;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind mock server");
+        let origin = format!("http://{}", listener.local_addr().expect("alamat mock"));
+        let seen_actions = std::sync::Arc::new(Mutex::new(Vec::new()));
+        let seen_cookie = std::sync::Arc::new(Mutex::new(Vec::new()));
+        let homepage_gets = std::sync::Arc::new(Mutex::new(0usize));
+        let server = MockSubServer {
+            seen_actions: seen_actions.clone(),
+            seen_cookie: seen_cookie.clone(),
+            homepage_gets: homepage_gets.clone(),
+        };
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else { break };
+                let config = config.clone();
+                let seen_actions = seen_actions.clone();
+                let seen_cookie = seen_cookie.clone();
+                let homepage_gets = homepage_gets.clone();
+                tokio::spawn(async move {
+                    // Baca satu request HTTP (header + body).
+                    let mut buf: Vec<u8> = Vec::new();
+                    let mut tmp = [0u8; 4096];
+                    loop {
+                        match socket.read(&mut tmp).await {
+                            Ok(0) => return,
+                            Ok(n) => {
+                                buf.extend_from_slice(&tmp[..n]);
+                                if buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                                    break;
+                                }
+                                if buf.len() > 65536 {
+                                    return;
+                                }
+                            }
+                            Err(_) => return,
+                        }
+                    }
+                    let text = String::from_utf8_lossy(&buf).into_owned();
+                    let header_end = text.find("\r\n\r\n").map(|i| i + 4).unwrap_or(text.len());
+                    let mut lines = text[..header_end].lines();
+                    let request_line = lines.next().unwrap_or("");
+                    let mut parts = request_line.split_whitespace();
+                    let method = parts.next().unwrap_or("");
+                    let path = parts.next().unwrap_or("");
+                    let mut headers = std::collections::HashMap::new();
+                    let mut content_length = 0usize;
+                    for line in lines {
+                        if let Some((k, v)) = line.split_once(':') {
+                            let key = k.trim().to_ascii_lowercase();
+                            let val = v.trim().to_string();
+                            if key == "content-length" {
+                                content_length = val.parse().unwrap_or(0);
+                            }
+                            headers.insert(key, val);
+                        }
+                    }
+                    // Baca sisa body bila belum lengkap.
+                    let mut body_bytes = buf[header_end..].to_vec();
+                    while body_bytes.len() < content_length {
+                        match socket.read(&mut tmp).await {
+                            Ok(0) => break,
+                            Ok(n) => body_bytes.extend_from_slice(&tmp[..n]),
+                            Err(_) => break,
+                        }
+                    }
+                    let _ = body_bytes;
+
+                    let next_action = headers.get("next-action").cloned().unwrap_or_default();
+                    let cookie = headers.get("cookie").cloned().unwrap_or_default();
+                    if method == "POST" && path == "/api/auth/check" {
+                        mock_respond(&mut socket, 200, "application/json", r#"{"ok":true}"#).await;
+                        return;
+                    }
+                    if method == "GET" && path == "/" {
+                        *homepage_gets.lock().unwrap() += 1;
+                        let html = "<html><head><script src=\"/_next/static/chunks/app-test.js\"></script></head><body></body></html>";
+                        mock_respond(&mut socket, 200, "text/html", html).await;
+                        return;
+                    }
+                    if method == "GET" && path == "/_next/static/chunks/app-test.js" {
+                        let js = format!(
+                            "var x=createServerReference)(\"{}\",\"x\",\"fetchSubscriptionAction\");",
+                            config.bundle_id
+                        );
+                        mock_respond(&mut socket, 200, "text/javascript", &js).await;
+                        return;
+                    }
+                    if method == "POST" && path == "/" {
+                        seen_actions.lock().unwrap().push(next_action.clone());
+                        if !cookie.is_empty() {
+                            seen_cookie.lock().unwrap().push(cookie);
+                        }
+                        if config.post_500 {
+                            mock_respond(&mut socket, 500, "text/plain", "Internal Server Error").await;
+                            return;
+                        }
+                        if next_action == config.stale_id {
+                            // ID basi selalu 409 (cek dulu — di test ID-sama,
+                            // stale_id == bundle_id, jadi tetap 409).
+                            let long_body = format!(
+                                "Invalid Server Action: action id {} tidak dikenal oleh server — {}",
+                                next_action,
+                                "penjelasan panjang ".repeat(30)
+                            );
+                            mock_respond(&mut socket, 409, "text/plain", &long_body).await;
+                        } else if next_action == config.bundle_id && !config.fresh_also_409 {
+                            mock_respond(&mut socket, 200, "text/x-component", MOCK_VALID_BODY).await;
+                        } else {
+                            // ID lain (mis. segar tapi fresh_also_409): 409 + body panjang.
+                            let long_body = format!(
+                                "Invalid Server Action: action id {} tidak dikenal oleh server — {}",
+                                next_action,
+                                "penjelasan panjang ".repeat(30)
+                            );
+                            mock_respond(&mut socket, 409, "text/plain", &long_body).await;
+                        }
+                        return;
+                    }
+                    mock_respond(&mut socket, 404, "text/plain", "not found").await;
+                });
+            }
+        });
+        (origin, server)
+    }
+
+    fn mock_client() -> reqwest::Client {
+        reqwest::Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_secs(10))
+            .build()
+            .expect("mock HTTP client")
+    }
+
+    fn mock_state_with_cached_id(id: &str) -> AuthState {
+        let state = AuthState::new();
+        *state.sub_action_id.lock().unwrap() = Some(id.to_string());
+        state
+    }
+
+    fn ok_status(outcome: Outcome<AccountStatus>) -> AccountStatus {
+        match outcome {
+            Outcome::Ok(s) => s,
+            other => panic!("harusnya Outcome::Ok, dapat: {other:?}"),
+        }
+    }
+
+    /// (a)+(b) POST 1 409 + discovery menemukan ID beda → retry
+    /// dilakukan, dan retry dengan ID segar berhasil → token terbaca.
+    #[tokio::test]
+    async fn fetch_status_retries_409_with_fresh_id_and_reads_token() {
+        let (origin, server) = start_mock_sub_server(MockSubConfig {
+            bundle_id: MOCK_FRESH_ID.to_string(),
+            stale_id: MOCK_STALE_ID.to_string(),
+            fresh_also_409: false,
+            post_500: false,
+        })
+        .await;
+        let state = mock_state_with_cached_id(MOCK_STALE_ID);
+        let status = ok_status(
+            fetch_account_status_with_origin(&state, &mock_client(), MOCK_COOKIE, &origin).await,
+        );
+        assert!(status.quota_detail.is_some(), "token harus terbaca setelah retry, diagnostik: {:?}", status.token_diagnostic);
+        assert!(status.token_diagnostic.is_none(), "tidak boleh ada diagnostik bila sukses");
+        assert_eq!(status.quota_detail.as_ref().unwrap().plan_value, "Terpakai 10%");
+        let actions = server.seen_actions.lock().unwrap();
+        assert_eq!(actions.len(), 2, "harus ada 2 POST / (ID basi lalu ID segar), dapat: {actions:?}");
+        assert_eq!(actions[0], MOCK_STALE_ID);
+        assert_eq!(actions[1], MOCK_FRESH_ID);
+        assert_eq!(
+            *state.sub_action_id.lock().unwrap(),
+            Some(MOCK_FRESH_ID.to_string()),
+            "cache ID harus diperbarui ke ID segar"
+        );
+        assert_eq!(*server.homepage_gets.lock().unwrap(), 1, "discovery harus GET homepage sekali");
+        // Negatif: cookie yang dikirim TIDAK PERNAH bocor ke diagnostik
+        // / serialisasi status — mock membuktikan cookie memang diterima.
+        assert!(!server.seen_cookie.lock().unwrap().is_empty(), "mock harus menerima cookie (test negatif bermakna)");
+        let json = serde_json::to_string(&status).expect("serialisasi status");
+        assert!(!json.contains("RAHASIA_COOKIE_UJI_123"), "cookie bocor ke status: {json}");
+    }
+
+    /// (c) Bila ID segar juga 409: diagnostik menyebut kedua percobaan
+    /// + potongan body error server (teredaksi, maks 300 karakter).
+    #[tokio::test]
+    async fn fetch_status_reports_both_attempts_when_fresh_also_409() {
+        let (origin, server) = start_mock_sub_server(MockSubConfig {
+            bundle_id: MOCK_FRESH_ID.to_string(),
+            stale_id: MOCK_STALE_ID.to_string(),
+            fresh_also_409: true,
+            post_500: false,
+        })
+        .await;
+        let state = mock_state_with_cached_id(MOCK_STALE_ID);
+        let status = ok_status(
+            fetch_account_status_with_origin(&state, &mock_client(), MOCK_COOKIE, &origin).await,
+        );
+        assert!(status.quota_detail.is_none(), "token tetap tidak terbaca bila ID segar juga 409");
+        let diag = status.token_diagnostic.as_ref().expect("diagnostik harus ada");
+        assert_eq!(diag.stage, "post", "tahap harus post, dapat: {}", diag.stage);
+        assert!(diag.reason.contains("dua kali"), "alasan harus menyebut dua percobaan, dapat: {}", diag.reason);
+        assert!(diag.reason.contains("409"), "alasan harus menyebut status 409, dapat: {}", diag.reason);
+        let shape = diag.shape.as_ref().expect("shape harus berisi potongan body error");
+        assert!(shape.contains("Invalid Server Action"), "shape harus berisi isi error server, dapat: {shape}");
+        assert!(shape.chars().count() <= 301, "potongan maks 300 karakter + elipsis, dapat {} karakter", shape.chars().count());
+        let actions = server.seen_actions.lock().unwrap();
+        assert_eq!(actions.len(), 2, "harus ada 2 POST / (ID basi + ID segar), dapat: {actions:?}");
+        let json = serde_json::to_string(&status).expect("serialisasi status");
+        assert!(!json.contains("RAHASIA_COOKIE_UJI_123"), "cookie bocor ke status: {json}");
+    }
+
+    /// Discovery menemukan ID yang sama dengan yang dipakai → tidak
+    /// ada POST ulang, diagnostik menyebut tidak ada ID lain.
+    #[tokio::test]
+    async fn fetch_status_no_retry_when_discovery_finds_same_id() {
+        let (origin, server) = start_mock_sub_server(MockSubConfig {
+            bundle_id: MOCK_STALE_ID.to_string(),
+            stale_id: MOCK_STALE_ID.to_string(),
+            fresh_also_409: false,
+            post_500: false,
+        })
+        .await;
+        let state = mock_state_with_cached_id(MOCK_STALE_ID);
+        let status = ok_status(
+            fetch_account_status_with_origin(&state, &mock_client(), MOCK_COOKIE, &origin).await,
+        );
+        assert!(status.quota_detail.is_none());
+        let diag = status.token_diagnostic.as_ref().expect("diagnostik harus ada");
+        assert_eq!(diag.stage, "post");
+        assert!(diag.reason.contains("sama dengan yang dipakai"), "alasan harus menyebut ID sama, dapat: {}", diag.reason);
+        assert_eq!(server.seen_actions.lock().unwrap().len(), 1, "tidak boleh ada POST ulang bila ID sama");
+    }
+
+    /// HTTP 500 bukan masalah ID — discovery TIDAK boleh dijalankan.
+    #[tokio::test]
+    async fn fetch_status_no_retry_on_500() {
+        let (origin, server) = start_mock_sub_server(MockSubConfig {
+            bundle_id: MOCK_FRESH_ID.to_string(),
+            stale_id: MOCK_STALE_ID.to_string(),
+            fresh_also_409: false,
+            post_500: true,
+        })
+        .await;
+        let state = mock_state_with_cached_id(MOCK_STALE_ID);
+        let status = ok_status(
+            fetch_account_status_with_origin(&state, &mock_client(), MOCK_COOKIE, &origin).await,
+        );
+        assert!(status.quota_detail.is_none());
+        let diag = status.token_diagnostic.as_ref().expect("diagnostik harus ada");
+        assert_eq!(diag.stage, "post");
+        assert!(diag.reason.contains("HTTP 500"), "alasan harus menyebut HTTP 500, dapat: {}", diag.reason);
+        assert_eq!(*server.homepage_gets.lock().unwrap(), 0, "discovery TIDAK boleh dijalankan pada 5xx");
+        assert_eq!(server.seen_actions.lock().unwrap().len(), 1, "tidak boleh ada POST ulang pada 5xx");
     }
 
     #[test]

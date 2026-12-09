@@ -1,6 +1,6 @@
 # Muse Hub Windows
 
-- **Status:** v1.0.25 (Diagnostik Token di dashboard Windows — rilis ini HANYA diagnostik, parser belum diperbaiki)
+- **Status:** v1.0.26 (Retry POST 409 dengan ID action segar + potongan isi body error server di diagnostik)
 - **Framework:** Tauri 2 (Rust + WebView2 + frontend Vite + TypeScript vanilla)
 - **Repo:** `sansandyy162-stack/muse-hub` (PUBLIK — tetap publik)
 - **Rilis:** https://github.com/sansandyy162-stack/muse-hub/releases
@@ -342,3 +342,52 @@ Nomor versi: `windows/src-tauri/tauri.conf.json` (`version`) +
 - **Belum teruji live:** diagnostik hanya terbukti di CI (unit test
   Rust + tsc + arg guard); tampilan + alasan di PC nyata baru terbukti
   saat user menekan "Cek token" setelah install v1.0.25.
+
+## v1.0.26 — Retry POST 409 dengan ID action segar
+
+- Laporan diagnostik user 9 Des 12:31 WIB (akun Elio, dari v1.0.25):
+  "Diagnostik: POST fetchSubscriptionAction gagal (HTTP 409)".
+  Penyebab terverifikasi dari kode: POST 1 memakai action ID cache
+  (`40e0249eeae158685b6a8d0c3b203f53dd4f2c7d63`) yang ditolak server di
+  level routing action (diduga ID basi karena Muse redeploy); discovery
+  ID segar TIDAK PERNAH dijalankan karena alur berhenti saat POST 1
+  gagal — discovery hanya dijalankan bila POST sukses tapi parse gagal.
+- Yang diperbaiki (`protocol.rs`):
+  - Pada HTTP error 4xx dari POST 1 (minimal 409, semua 4xx),
+    jalankan `discover_sub_action_id` dan coba ulang sekali dengan ID
+    segar sebelum menyerah; cache ID diperbarui bila ID segar berbeda.
+    Bila ID segar sama dengan yang lama atau discovery gagal, laporkan
+    gagal dengan alasan yang membedakan kedua percobaan itu. 5xx dan
+    gagal jaringan TIDAK di-retry (bukan masalah ID).
+  - Body respons error server ditangkap ke diagnostik sebagai `shape`
+    (dipotong maks 300 karakter, tag HTML dihilangkan, whitespace
+    diratakan; body kosong → "body error kosong") — TANPA PERNAH
+    menyalin nilai cookie / auth_token / notary. Frontend menampilkan
+    shape tahap `post` dengan label "Isi error server" (bukan "Bentuk
+    respons").
+  - `post_sub_action_raw`, `discover_sub_action_id`, dan `auth_check`
+    kini menerima parameter origin (produksi tetap `https://muse.ai`)
+    supaya alurnya bisa diuji dengan server mock lokal.
+- Verifikasi pola discovery terhadap bundle JS live TIDAK bisa
+  dilakukan dari VM ini (muse.ai tidak terjangkau dari VM — curl
+  HTTP 000, sementara google.com 200). Pola discovery sendiri adalah
+  port persis dari ldjx7 (`extract_muse_sub_action_id_from_script`,
+  jendela 220 karakter + hex 32–64 sesudah `createServerReference`)
+  dan ID default-nya sama dengan yang dipakai ldjx7 — jadi polanya
+  tidak diubah. Pembuktian retry dilakukan dengan test mock (di bawah),
+  dan pembuktian live-nya menunggu user menekan "Cek token" di kartu
+  Elio setelah install v1.0.26.
+- Test baru (mock server HTTP lokal di `protocol.rs`, tanpa sesi live):
+  POST 1 409 + discovery menemukan ID beda → retry dilakukan dan
+  token terbaca (quota_detail terisi, cache ID diperbarui); ID segar
+  juga 409 → diagnostik `post` menyebut "gagal dua kali" + potongan
+  body error; discovery menemukan ID sama → tanpa POST ulang; HTTP 500
+  → tanpa discovery dan tanpa POST ulang; test negatif — cookie yang
+  dikirim mock-terima TIDAK PERNAH muncul di serialisasi status;
+  aturan `error_body_snippet` (kosong, 300 karakter, strip HTML).
+- Android hanya bump versi (25→26, tanpa perubahan fungsional).
+- **Belum teruji live:** retry + diagnostik baru hanya terbukti di CI
+  (test mock + tsc + arg guard); token Elio terbaca atau tidak baru
+  terbukti saat user menekan "Cek token" setelah install v1.0.26.
+  Bila retry dengan ID segar tetap 409, diagnostik baru akan
+  menampilkan isi error server — itulah bukti berikutnya.

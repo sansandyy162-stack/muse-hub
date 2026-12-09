@@ -133,10 +133,13 @@ function quotaBlock(acc: Account): string {
   // v1.0.25 Diagnostik Token: bila token gagal dibaca, tampilkan ALASAN
   // spesifik + bentuk respons (nama key saja) di bawah "Token: belum
   // terbaca" — user melaporkan teks ini supaya parser bisa diperbaiki.
-  // Tidak pernah ada nilai cookie/token/isi body di sini.
+  // v1.0.26: untuk tahap `post`, shape berisi potongan isi body error
+  // server (maks 300 karakter) — labelnya "Isi error server".
+  // Tidak pernah ada nilai cookie/token di sini.
   const diag = (q && q !== "error") ? q.token_diagnostic ?? null : null;
+  const shapeLabel = diag?.stage === "post" ? "Isi error server" : "Bentuk respons";
   const diagHtml = diag
-    ? `<div class="diag"><div>Diagnostik: ${esc(diag.reason)}</div>${diag.shape ? `<div class="diag-shape">Bentuk respons: ${esc(diag.shape)}</div>` : ""}<div class="diag-hint">Laporkan teks ini (alasan + bentuk respons) — parser diperbaiki dari laporan ini.</div></div>`
+    ? `<div class="diag"><div>Diagnostik: ${esc(diag.reason)}</div>${diag.shape ? `<div class="diag-shape">${shapeLabel}: ${esc(diag.shape)}</div>` : ""}<div class="diag-hint">Laporkan teks ini (alasan + bentuk respons) — parser diperbaiki dari laporan ini.</div></div>`
     : "";
   if (q === "error" || !q) return `<div class="sub">Token: belum terbaca <button class="ghost small" data-quota="${acc.id}">Cek token</button></div>${diagHtml}`;
   const d = q.quota_detail;
