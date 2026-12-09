@@ -141,9 +141,25 @@ async fn check_login(app: AppHandle, id: String) -> LoginStatus {
 
 #[tauri::command]
 async fn refresh_quota(app: AppHandle, state: State<'_, std::sync::Arc<AppState>>, id: String) -> Result<Outcome<protocol::AccountStatus>, String> {
+    // v1.0.25: kegagalan cookie pun dikembalikan sebagai AccountStatus
+    // berisi TokenDiagnostic (stage "cookie"), BUKAN FallbackWebView —
+    // supaya dashboard bisa menampilkan ALASAN spesifik di bawah
+    // "Token: belum terbaca", bukan sekadar error generik.
+    // Pesan error cookie TIDAK mengandung nilai cookie (cookies.rs).
     let cookie = match cookies::read_cookie_header(&app, &id).await {
         Ok(c) => c,
-        Err(e) => return Ok(Outcome::fallback(format!("Tidak bisa membaca cookie akun: {e}"))),
+        Err(e) => {
+            return Ok(Outcome::ok(protocol::AccountStatus {
+                quota_text: None,
+                quota_percent: None,
+                quota_detail: None,
+                token_diagnostic: Some(protocol::TokenDiagnostic {
+                    stage: "cookie".to_string(),
+                    reason: format!("Cookie akun gagal dibaca: {e}"),
+                    shape: None,
+                }),
+            }));
+        }
     };
     Ok(protocol::fetch_account_status(&state.auth, &state.http, &cookie).await)
 }
@@ -806,6 +822,26 @@ mod arg_compat_tests {
     struct RenameAccountArgs {
         id: String,
         display_name: String,
+    }
+
+    #[test]
+    fn account_status_with_token_diagnostic_frontend_json_ok() {
+        // v1.0.25: TokenDiagnostic menumpang di AccountStatus (struct
+        // bersarang, snake_case di kedua sisi — seperti QuotaDetail).
+        // JSON persis seperti yang diterima main.ts dari refresh_quota.
+        let s: crate::protocol::AccountStatus = serde_json::from_str(
+            r#"{"quota_text": null, "quota_percent": null, "quota_detail": null, "token_diagnostic": {"stage": "parse", "reason": "Respons action diterima tapi bentuknya tidak dikenali parser (tidak ada objek usage yang dikenal)", "shape": "obj{subscription} > subscription{usage} > usage{remainingTokens, resetEpoch}"}}"#,
+        )
+        .expect("AccountStatus + TokenDiagnostic frontend harus lolos");
+        let d = s.token_diagnostic.expect("diagnostik harus ada");
+        assert_eq!(d.stage, "parse");
+        assert!(d.shape.unwrap().contains("remainingTokens"));
+        // Tanpa diagnostik (token terbaca) field boleh absen.
+        let s2: crate::protocol::AccountStatus = serde_json::from_str(
+            r#"{"quota_text": "Terpakai 42%", "quota_percent": 58, "quota_detail": {"plan_label": "Plus", "plan_value": "Terpakai 42%"}}"#,
+        )
+        .expect("AccountStatus tanpa diagnostik harus lolos");
+        assert!(s2.token_diagnostic.is_none());
     }
 
     #[test]

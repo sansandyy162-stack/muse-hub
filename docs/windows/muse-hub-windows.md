@@ -1,6 +1,6 @@
 # Muse Hub Windows
 
-- **Status:** v1.0.23 (satu window, tab per akun — model window-per-akun v1.0.22 dihapus)
+- **Status:** v1.0.25 (Diagnostik Token di dashboard Windows — rilis ini HANYA diagnostik, parser belum diperbaiki)
 - **Framework:** Tauri 2 (Rust + WebView2 + frontend Vite + TypeScript vanilla)
 - **Repo:** `sansandyy162-stack/muse-hub` (PUBLIK — tetap publik)
 - **Rilis:** https://github.com/sansandyy162-stack/muse-hub/releases
@@ -305,3 +305,40 @@ Nomor versi: `windows/src-tauri/tauri.conf.json` (`version`) +
 - Catatan: updater di v1.0.22/v1.0.23 rusak — user HARUS unduh v1.0.24
   manual dari halaman rilis. Setelah install v1.0.24, Setting →
   "Periksa sekarang" jalan normal saat ada rilis lebih baru.
+
+## v1.0.25 — Diagnostik Token di dashboard Windows
+
+- Laporan user 9 Des 12:15 WIB (Windows): "token nya belum terbaca".
+  Masalah yang SAMA belum pernah terpecahkan sejak Android v1.0.5
+  (5 Des) — pembacaan token live tidak pernah berhasil, dan diagnostik
+  Android tidak pernah dilaporkan user. Penyebab diduga bentuk respons
+  `fetchSubscriptionAction` tidak cocok dengan parser, tapi TANPA BUKTI:
+  kegagalan sebelumnya diam total (tidak ada logging Rust, tidak ada
+  UI diagnostik di Windows).
+- Yang ditambahkan (HANYA diagnostik — parser TIDAK diubah):
+  `TokenDiagnostic { stage, reason, shape }` di `AccountStatus`
+  (`protocol.rs`); `fetch_account_status` kini mengembalikan
+  `Outcome::ok` berisi diagnostik untuk SEMUA kegagalan, dengan tahap
+  yang dibedakan: `cookie` (cookie gagal dibaca, dari `refresh_quota`
+  di `lib.rs`) | `auth` (auth_check gagal / sesi kedaluwarsa) |
+  `post` (POST Server Action gagal: jaringan / HTTP) | `discovery`
+  (ID action tidak ditemukan di bundle JS) | `parse` (respons diterima
+  tapi `map_subscription_value` tidak mengenalinya). `post_sub_action`
+  diganti `post_sub_action_raw` (kembalikan body mentah) supaya tahap
+  `post` vs `parse` bisa dibedakan.
+- `shape` = NAMA KEY JSON saja (top-level + key di dalam `usage` bila
+  ada, maks 10 key per tingkat, maks 300 karakter) — nilai TIDAK PERNAH
+  disalin, jadi cookie / auth_token / notary / isi body tidak mungkin
+  bocor lewat diagnostik. Unit test membuktikan nilai (string, angka,
+  epoch) tidak muncul di shape; respons tanpa `usage` dan `usage`
+  tanpa key dikenal sama-sama menghasilkan alasan `parse` + key yang ada.
+- Dashboard (`main.ts` `quotaBlock` + CSS `.diag`): bila token gagal
+  dibaca, di bawah "Token: belum terbaca" tampil alasan spesifik +
+  bentuk respons + petunjuk "Laporkan teks ini". Cara pakai: klik
+  "Cek token" di kartu akun → baca alasan di bawah "Token: belum
+  terbaca" → laporkan teks itu. Perbaikan parser menyusul SETELAH user
+  melaporkan isi diagnostiknya.
+- Android hanya bump versi (24→25, tanpa perubahan fungsional).
+- **Belum teruji live:** diagnostik hanya terbukti di CI (unit test
+  Rust + tsc + arg guard); tampilan + alasan di PC nyata baru terbukti
+  saat user menekan "Cek token" setelah install v1.0.25.

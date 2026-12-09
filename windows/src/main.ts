@@ -5,7 +5,7 @@ import "./styles.css";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 
-const VERSION_FALLBACK = "1.0.24";
+const VERSION_FALLBACK = "1.0.25";
 
 interface Account {
   id: string;
@@ -32,7 +32,12 @@ interface QuotaDetail {
   plan_used_percent?: number | null; extra_label?: string | null;
   extra_value?: string | null; extra_subtext?: string | null; extra_used_percent?: number | null;
 }
-interface AccountStatus { quota_text?: string | null; quota_percent?: number | null; quota_detail?: QuotaDetail | null; }
+interface TokenDiagnostic {
+  stage: "cookie" | "auth" | "post" | "discovery" | "parse" | string;
+  reason: string;
+  shape?: string | null;
+}
+interface AccountStatus { quota_text?: string | null; quota_percent?: number | null; quota_detail?: QuotaDetail | null; token_diagnostic?: TokenDiagnostic | null; }
 type Outcome<T> =
   | { Ok: T }
   | { NeedsAuth: string }
@@ -125,9 +130,17 @@ function shell(inner: string): string {
 function quotaBlock(acc: Account): string {
   const q = quotaByAccount[acc.id];
   if (q === "loading") return `<div class="sub">Token: memeriksa…</div>`;
-  if (q === "error" || !q) return `<div class="sub">Token: belum terbaca <button class="ghost small" data-quota="${acc.id}">Cek token</button></div>`;
+  // v1.0.25 Diagnostik Token: bila token gagal dibaca, tampilkan ALASAN
+  // spesifik + bentuk respons (nama key saja) di bawah "Token: belum
+  // terbaca" — user melaporkan teks ini supaya parser bisa diperbaiki.
+  // Tidak pernah ada nilai cookie/token/isi body di sini.
+  const diag = (q && q !== "error") ? q.token_diagnostic ?? null : null;
+  const diagHtml = diag
+    ? `<div class="diag"><div>Diagnostik: ${esc(diag.reason)}</div>${diag.shape ? `<div class="diag-shape">Bentuk respons: ${esc(diag.shape)}</div>` : ""}<div class="diag-hint">Laporkan teks ini (alasan + bentuk respons) — parser diperbaiki dari laporan ini.</div></div>`
+    : "";
+  if (q === "error" || !q) return `<div class="sub">Token: belum terbaca <button class="ghost small" data-quota="${acc.id}">Cek token</button></div>${diagHtml}`;
   const d = q.quota_detail;
-  if (!d) return `<div class="sub">Token: belum terbaca <button class="ghost small" data-quota="${acc.id}">Cek token</button></div>`;
+  if (!d) return `<div class="sub">Token: belum terbaca <button class="ghost small" data-quota="${acc.id}">Cek token</button></div>${diagHtml}`;
   const used = d.plan_used_percent ?? null;
   const remain = used === null ? null : 100 - used;
   const color = remain === null ? "var(--muted)" : remain > 50 ? "var(--green)" : remain > 20 ? "var(--yellow)" : "var(--red)";
@@ -163,7 +176,7 @@ function renderDashboard(): string {
   return shell(`
   <div class="view">
     <h2>Dashboard</h2>
-    <p class="hint">Maks ${10} akun. Login sekali per akun di tab-nya sendiri (cookie terisolasi per akun, satu window — ganti tab seperti Android). Token dibaca lewat Server Action — sama seperti Android.</p>
+    <p class="hint">Maks ${10} akun. Login sekali per akun di tab-nya sendiri (cookie terisolasi per akun, satu window — ganti tab seperti Android). Token dibaca lewat Server Action — sama seperti Android. Bila token belum terbaca, kartu akun menampilkan Diagnostik Token (alasan + bentuk respons) — laporkan teks itu supaya parser bisa diperbaiki.</p>
     ${accounts.length === 0 ? `<div class="notice">Belum ada akun. Tambah akun pertama, lalu login di tab yang terbuka (muse.ai).</div>` : ""}
     <div style="margin-bottom:12px"><button data-add-account>+ Tambah akun</button></div>
     <div class="grid">${cards}</div>
@@ -511,7 +524,11 @@ async function refreshQuota(id: string) {
   try {
     const res = await invoke<Outcome<AccountStatus>>("refresh_quota", { id });
     const ok = outcomeOk(res);
-    if (ok !== null) quotaByAccount[id] = ok;
+    if (ok !== null) {
+      quotaByAccount[id] = ok;
+      // v1.0.25: tahap auth gagal tetap diberi tahu lewat toast juga.
+      if (ok.token_diagnostic?.stage === "auth") toast("Sesi kedaluwarsa — login ulang akun itu (lihat Diagnostik di kartu akun).");
+    }
     else if ("NeedsAuth" in res) { quotaByAccount[id] = "error"; toast("Sesi kedaluwarsa — login ulang akun itu."); }
     else { quotaByAccount[id] = "error"; }
   } catch {

@@ -930,6 +930,45 @@ pub struct AccountStatus {
     pub quota_percent: Option<u8>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub quota_detail: Option<QuotaDetail>,
+    /// Diagnostik kegagalan pembacaan token (v1.0.25) — Some HANYA bila
+    /// quota_detail None. Alasan + bentuk struktur saja; TIDAK PERNAH
+    /// berisi nilai cookie / auth_token / notary / isi body respons.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub token_diagnostic: Option<TokenDiagnostic>,
+}
+
+/// Alasan spesifik + bentuk struktur respons saat token gagal dibaca
+/// (v1.0.25 — laporan user 9 Des 12:15 WIB "token nya belum terbaca";
+/// masalah yang sama sejak Android v1.0.5 tanpa bukti apa pun karena
+/// kegagalan sebelumnya diam total).
+///
+/// `stage` = tahap gagalnya: "cookie" (cookie tidak terbaca) | "auth"
+/// (auth_check gagal / sesi kedaluwarsa) | "post" (POST Server Action
+/// gagal: jaringan / HTTP) | "discovery" (ID action tidak ditemukan di
+/// bundle JS) | "parse" (respons diterima tapi parser tidak mengenalinya).
+///
+/// `shape` = NAMA KEY JSON saja (top-level + key di dalam `usage` bila
+/// ada), dipotong secukupnya — TANPA nilai apa pun, supaya user bisa
+/// melaporkan persis bentuk yang diterima tanpa membocorkan secret.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TokenDiagnostic {
+    pub stage: String,
+    pub reason: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shape: Option<String>,
+}
+
+impl TokenDiagnostic {
+    fn new(stage: &str, reason: impl Into<String>) -> Self {
+        TokenDiagnostic { stage: stage.to_string(), reason: reason.into(), shape: None }
+    }
+    fn with_shape(stage: &str, reason: impl Into<String>, shape: Option<String>) -> Self {
+        TokenDiagnostic { stage: stage.to_string(), reason: reason.into(), shape }
+    }
+}
+
+fn status_with_diagnostic(diag: TokenDiagnostic) -> AccountStatus {
+    AccountStatus { quota_text: None, quota_percent: None, quota_detail: None, token_diagnostic: Some(diag) }
 }
 
 fn str_field(v: &serde_json::Value, keys: &[&str]) -> Option<String> {
@@ -1080,6 +1119,77 @@ fn parse_subscription_response(body: &str) -> Option<(Option<String>, Option<u8>
     None
 }
 
+// ---------------------------------------------------------------------------
+// Diagnostik token (v1.0.25) — bentuk respons, NAMA KEY SAJA.
+// ---------------------------------------------------------------------------
+//
+// KEAMANAN: fungsi-fungsi ini HANYA membaca nama key JSON. Nilai
+// (string/angka/bool) TIDAK PERNAH disalin ke string hasil — jadi
+// cookie / auth_token / notary / isi body respons tidak mungkin
+// bocor lewat diagnostik, log, atau UI.
+
+/// Daftar nama key sebuah objek JSON, maks `max` nama, diurutkan
+/// alfabetis supaya stabil; kelebihan dihitung ("+N lagi").
+fn shape_key_list(obj: &serde_json::Map<String, serde_json::Value>, max: usize) -> String {
+    let mut keys: Vec<&str> = obj.keys().map(String::as_str).collect();
+    keys.sort_unstable();
+    let shown: Vec<&str> = keys.iter().take(max).copied().collect();
+    if keys.len() > max {
+        format!("{}. +{} lagi", shown.join(", "), keys.len() - max)
+    } else {
+        shown.join(", ")
+    }
+}
+
+/// Bentuk satu nilai JSON sebagai string ringkas — hanya nama key +
+/// jenis struktur, tanpa nilai. Contoh:
+/// `{subscription, ...} > subscription{usage, ...} > usage{state, percentUsed}`.
+fn describe_value_shape(val: &serde_json::Value) -> String {
+    const MAX_KEYS: usize = 10;
+    const MAX_LEN: usize = 300;
+    let mut parts: Vec<String> = Vec::new();
+    match val {
+        serde_json::Value::Object(map) => {
+            parts.push(format!("obj{{{}}}", shape_key_list(map, MAX_KEYS)));
+            // Turun satu-dua tingkat ke node yang relevan dengan parser:
+            // `subscription` lalu `usage` di dalamnya.
+            if let Some(sub) = val.get("subscription").and_then(|v| v.as_object()) {
+                parts.push(format!("subscription{{{}}}", shape_key_list(sub, MAX_KEYS)));
+                if let Some(u) = sub.get("usage").and_then(|v| v.as_object()) {
+                    parts.push(format!("usage{{{}}}", shape_key_list(u, MAX_KEYS)));
+                }
+            } else if let Some(u) = val.get("usage").and_then(|v| v.as_object()) {
+                parts.push(format!("usage{{{}}}", shape_key_list(u, MAX_KEYS)));
+            }
+        }
+        serde_json::Value::Array(arr) => {
+            let first = arr.first().map(describe_value_shape).unwrap_or_else(|| "?".to_string());
+            parts.push(format!("array[{} item] pertama: {first}", arr.len()));
+        }
+        _ => parts.push("bukan objek/array JSON".to_string()),
+    }
+    let joined = parts.join(" > ");
+    if joined.len() > MAX_LEN {
+        format!("{}…", joined.chars().take(MAX_LEN - 1).collect::<String>())
+    } else {
+        joined
+    }
+}
+
+/// Bentuk respons mentah Server Action: ambil baris JSON pertama yang
+/// bisa diparse lalu gambarkan strukturnya (nama key saja). None bila
+/// tidak ada satu pun baris JSON (respons kosong / bukan JSON).
+fn summarize_response_shape(body: &str) -> Option<String> {
+    for line in body.lines() {
+        let trimmed = line.trim();
+        let Some(start) = trimmed.find(['{', '[']) else { continue };
+        if let Ok(val) = serde_json::from_str::<serde_json::Value>(&trimmed[start..]) {
+            return Some(describe_value_shape(&val));
+        }
+    }
+    None
+}
+
 fn extract_sub_action_id_from_script(js: &str) -> Option<String> {
     let needle = "fetchSubscriptionAction";
     let pos = js.find(needle)?;
@@ -1125,25 +1235,55 @@ async fn discover_sub_action_id(client: &reqwest::Client, cookie_header: &str) -
     None
 }
 
-async fn post_sub_action(client: &reqwest::Client, cookie_header: &str, action_id: &str) -> Option<(Option<String>, Option<u8>, QuotaDetail)> {
+/// Alasan POST Server Action gagal — dibedakan jaringan vs HTTP,
+/// tanpa body (body TIDAK PERNAH masuk pesan error).
+enum SubPostError {
+    Network,
+    Http(u16),
+}
+
+impl SubPostError {
+    fn reason(&self) -> String {
+        match self {
+            SubPostError::Network => "POST fetchSubscriptionAction gagal (jaringan)".to_string(),
+            SubPostError::Http(status) => format!("POST fetchSubscriptionAction gagal (HTTP {status})"),
+        }
+    }
+}
+
+/// POST mentah ke Server Action: kembalikan body apa adanya supaya
+/// pemanggil bisa membedakan "jaringan/HTTP gagal" (stage `post`)
+/// dari "respons diterima tapi tidak dikenali parser" (stage `parse`)
+/// dan menggambarkan bentuknya. Sebelum v1.0.25 fungsi ini langsung
+/// mengembalikan None untuk SEMUA kegagalan — gagalnya diam total.
+async fn post_sub_action_raw(client: &reqwest::Client, cookie_header: &str, action_id: &str) -> Result<String, SubPostError> {
     let mut h = muse_headers(cookie_header);
     h.insert(reqwest::header::ACCEPT, reqwest::header::HeaderValue::from_static("text/x-component"));
     h.insert(reqwest::header::CONTENT_TYPE, reqwest::header::HeaderValue::from_static("text/plain;charset=UTF-8"));
     if let Ok(v) = reqwest::header::HeaderValue::from_str(action_id) {
         h.insert(reqwest::header::HeaderName::from_static("next-action"), v);
     }
-    let resp = client.post(format!("{MUSE_ORIGIN}/")).headers(h).body("[{\"includeAgreement\":true}]").send().await.ok()?;
+    let resp = client
+        .post(format!("{MUSE_ORIGIN}/"))
+        .headers(h)
+        .body("[{\"includeAgreement\":true}]")
+        .send()
+        .await
+        .map_err(|_| SubPostError::Network)?;
     if !resp.status().is_success() {
-        return None;
+        return Err(SubPostError::Http(resp.status().as_u16()));
     }
-    let body = resp.text().await.ok()?;
-    parse_subscription_response(&body)
+    resp.text().await.map_err(|_| SubPostError::Network)
 }
 
 pub async fn fetch_account_status(state: &AuthState, client: &reqwest::Client, cookie_header: &str) -> Outcome<AccountStatus> {
     match auth_check(client, cookie_header).await {
-        Outcome::NeedsAuth(m) => return Outcome::needs_auth(m),
-        Outcome::FallbackWebView(m) => return Outcome::fallback(m),
+        Outcome::NeedsAuth(m) => {
+            return Outcome::ok(status_with_diagnostic(TokenDiagnostic::new("auth", m)));
+        }
+        Outcome::FallbackWebView(m) => {
+            return Outcome::ok(status_with_diagnostic(TokenDiagnostic::new("auth", m)));
+        }
         _ => {}
     }
     let action_id = state
@@ -1152,22 +1292,57 @@ pub async fn fetch_account_status(state: &AuthState, client: &reqwest::Client, c
         .ok()
         .and_then(|g| g.clone())
         .unwrap_or_else(|| DEFAULT_SUB_ACTION_ID.to_string());
-    let mut parsed = post_sub_action(client, cookie_header, &action_id).await;
-    if parsed.is_none() {
-        if let Some(fresh) = discover_sub_action_id(client, cookie_header).await {
-            if fresh != action_id {
-                if let Ok(mut g) = state.sub_action_id.lock() {
-                    *g = Some(fresh.clone());
+    // POST 1: action ID yang di-cache.
+    let body = match post_sub_action_raw(client, cookie_header, &action_id).await {
+        Ok(b) => b,
+        Err(e) => {
+            return Outcome::ok(status_with_diagnostic(TokenDiagnostic::new("post", e.reason())));
+        }
+    };
+    if let Some((qt, qp, qd)) = parse_subscription_response(&body) {
+        return Outcome::ok(AccountStatus { quota_text: qt, quota_percent: qp, quota_detail: Some(qd), token_diagnostic: None });
+    }
+    // Respons diterima tapi parser tidak mengenalinya — simpan bentuknya.
+    let shape = summarize_response_shape(&body);
+    // Discovery: cari ID action segar di bundle JS.
+    match discover_sub_action_id(client, cookie_header).await {
+        Some(fresh) if fresh != action_id => {
+            if let Ok(mut g) = state.sub_action_id.lock() {
+                *g = Some(fresh.clone());
+            }
+            match post_sub_action_raw(client, cookie_header, &fresh).await {
+                Ok(body2) => {
+                    if let Some((qt, qp, qd)) = parse_subscription_response(&body2) {
+                        return Outcome::ok(AccountStatus { quota_text: qt, quota_percent: qp, quota_detail: Some(qd), token_diagnostic: None });
+                    }
+                    let shape2 = summarize_response_shape(&body2).or(shape);
+                    return Outcome::ok(status_with_diagnostic(TokenDiagnostic::with_shape(
+                        "parse",
+                        "Respons action diterima tapi bentuknya tidak dikenali parser (tidak ada objek usage yang dikenal)",
+                        shape2,
+                    )));
                 }
-                parsed = post_sub_action(client, cookie_header, &fresh).await;
+                Err(e) => {
+                    return Outcome::ok(status_with_diagnostic(TokenDiagnostic::new("post", e.reason())));
+                }
             }
         }
+        Some(_) => {
+            // Discovery berhasil tapi ID-nya sama — parse-lah yang gagal.
+            return Outcome::ok(status_with_diagnostic(TokenDiagnostic::with_shape(
+                "parse",
+                "Respons action diterima tapi bentuknya tidak dikenali parser (tidak ada objek usage yang dikenal)",
+                shape,
+            )));
+        }
+        None => {
+            return Outcome::ok(status_with_diagnostic(TokenDiagnostic::with_shape(
+                "discovery",
+                "ID action fetchSubscriptionAction tidak ditemukan di bundle JS (discovery gagal) — respons pertama tetap tidak bisa diparse",
+                shape,
+            )));
+        }
     }
-    let (quota_text, quota_percent, quota_detail) = match parsed {
-        Some((qt, qp, qd)) => (qt, qp, Some(qd)),
-        None => (None, None, None),
-    };
-    Outcome::ok(AccountStatus { quota_text, quota_percent, quota_detail })
 }
 
 #[cfg(test)]
@@ -1204,6 +1379,58 @@ mod tests {
             extract_sub_action_id_from_script("createServerReference)(\"40e0249eeae158685b6a8d0c3b203f53dd4f2c7d63\",\"x\",\"fetchSubscriptionAction\")").as_deref(),
             Some("40e0249eeae158685b6a8d0c3b203f53dd4f2c7d63")
         );
+    }
+
+    #[test]
+    fn token_diag_shape_lists_keys_never_values() {
+        // Respons TANPA objek `usage` (kasus yang selama ini gagal diam):
+        // parser harus None, tapi shape harus menyebut nama key-nya.
+        let body = "1:{\"subscription\":{\"subscriptionType\":\"PAID\",\"token_rahasia\":\"tok_ABC123XYZ\",\"tier\":{\"name\":\"Plus\"}}}\n";
+        assert!(parse_subscription_response(body).is_none(), "tanpa usage, parser harus gagal");
+        let shape = summarize_response_shape(body).expect("shape harus ada");
+        assert!(shape.contains("subscription"), "shape harus menyebut key subscription, dapat: {shape}");
+        assert!(!shape.contains("tok_ABC123XYZ"), "NILAI tidak boleh bocor ke shape, dapat: {shape}");
+        assert!(!shape.contains("PAID"), "nilai string pun tidak boleh bocor, dapat: {shape}");
+        assert!(shape.contains("tier"), "shape harus menyebut key di dalam subscription, dapat: {shape}");
+    }
+
+    #[test]
+    fn token_diag_usage_without_known_keys_lists_usage_keys() {
+        // `usage` ADA tapi tanpa key yang dikenal parser (state /
+        // percentUsed / quotaStatus, ...): parse gagal, shape harus
+        // menunjukkan key apa saja yang sebenarnya ada di `usage`.
+        let body = "1:{\"subscription\":{\"usage\":{\"remainingTokens\":12345,\"resetEpoch\":1799999999}}}\n";
+        assert!(parse_subscription_response(body).is_none(), "usage tanpa key dikenal harus gagal parse");
+        let shape = summarize_response_shape(body).expect("shape harus ada");
+        assert!(shape.contains("usage{remainingTokens, resetEpoch}"), "shape harus memuat key usage, dapat: {shape}");
+        assert!(!shape.contains("12345"), "nilai angka tidak boleh bocor, dapat: {shape}");
+        assert!(!shape.contains("1799999999"), "nilai epoch tidak boleh bocor, dapat: {shape}");
+    }
+
+    #[test]
+    fn token_diag_shape_for_non_json_is_none() {
+        assert!(summarize_response_shape("").is_none(), "body kosong -> tanpa shape");
+        assert!(summarize_response_shape("bukan json sama sekali").is_none(), "bukan JSON -> tanpa shape");
+    }
+
+    #[test]
+    fn token_diag_valid_response_shape_mentions_usage() {
+        let body = "1:{\"subscription\":{\"subscriptionType\":\"FREE\",\"usage\":{\"state\":\"ACTIVE\",\"percentUsed\":10}}}\n";
+        assert!(parse_subscription_response(body).is_some(), "respons valid harus tetap terparse");
+        let shape = summarize_response_shape(body).expect("shape harus ada");
+        assert!(shape.contains("usage{percentUsed, state}"), "shape respons valid menyebut usage, dapat: {shape}");
+    }
+
+    #[test]
+    fn token_diag_post_error_reasons_distinguish_network_vs_http() {
+        assert_eq!(SubPostError::Network.reason(), "POST fetchSubscriptionAction gagal (jaringan)");
+        assert_eq!(SubPostError::Http(403).reason(), "POST fetchSubscriptionAction gagal (HTTP 403)");
+        assert_eq!(SubPostError::Http(401).reason(), "POST fetchSubscriptionAction gagal (HTTP 401)");
+        // Diagnostik terserialisasi apa adanya ke frontend (snake_case).
+        let diag = TokenDiagnostic::with_shape("parse", "alasan tes", Some("obj{a, b}".to_string()));
+        let json = serde_json::to_string(&diag).expect("diagnostik harus terserialisasi");
+        assert!(json.contains("\"stage\":\"parse\""), "stage harus ikut, dapat: {json}");
+        assert!(json.contains("\"shape\":\"obj{a, b}\""));
     }
 
     #[test]
