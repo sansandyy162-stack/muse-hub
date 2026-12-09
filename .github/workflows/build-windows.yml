@@ -1,0 +1,66 @@
+name: Build Muse Hub Windows
+
+# Installer Windows (Tauri 2, NSIS .exe) — tanpa code-signing
+# (free tier saja; SmartScreen akan muncul saat pertama install).
+# Build HANYA di runner windows-latest: VM ini tidak punya Rust.
+# Aset rilis WAJIB bernama MuseHub-<versi>-setup.exe (dinamai ulang
+# di sini supaya stabil — nama bawaan Tauri mengandung spasi).
+# Rilis dibuat agen via `gh release create` (pola yang sama dengan
+# Android): SATU rilis vX.Y.Z membawa app-release.apk + installer ini.
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - "windows/**"
+      - ".github/workflows/build-windows.yml"
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: windows-latest
+    defaults:
+      run:
+        working-directory: windows
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node 24
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: npm
+          cache-dependency-path: windows/package-lock.json
+
+      - name: Setup Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Install frontend deps
+        run: npm ci
+
+      - name: Run Rust unit tests (protocol)
+        run: cargo test --manifest-path src-tauri/Cargo.toml
+
+      - name: Build Tauri app (NSIS)
+        run: npm run tauri build
+
+      - name: Rename installer ke nama aset stabil
+        shell: pwsh
+        run: |
+          $exe = Get-ChildItem -Path src-tauri/target/release/bundle/nsis -Filter *-setup.exe | Select-Object -First 1
+          if (-not $exe) { throw "Installer NSIS tidak ditemukan di src-tauri/target/release/bundle/nsis" }
+          $version = (Get-Content src-tauri/tauri.conf.json -Raw | ConvertFrom-Json).version
+          $dest = "MuseHub-$version-setup.exe"
+          Copy-Item $exe.FullName $dest
+          Get-FileHash $dest -Algorithm SHA256 | Format-List
+          Get-Item $dest | Select-Object Name, Length
+
+      - name: Upload Windows installer artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: MuseHub-windows-installer
+          path: windows/MuseHub-*-setup.exe
+          if-no-files-found: error

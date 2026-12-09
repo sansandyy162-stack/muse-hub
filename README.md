@@ -11,8 +11,9 @@ terkompilasi** sampai ada yang berhasil menjalankan `./gradlew assembleDebug`.
 - **Stack:** Kotlin + Jetpack Compose (Material 3), minSdk 28, targetSdk 34,
   compileSdk 34, AGP 8.5.2, Kotlin 2.0.20, Gradle 8.14.3 (wrapper disalin
   dari repo lama `muse-multi-account` — hanya wrapper, bukan kode aplikasi).
-- **Kerja lokal saja:** JANGAN push/upload ke GitHub, jangan buat rilis,
-  jangan sentuh repo Circle-Muse.
+- **Kerja lokal saja:** JANGAN sentuh repo Circle-Muse, muse-multi-account,
+  atau muse-multi-account-windows. Rilis dibuat via `gh release create`
+  (pola proyek ini sejak v1.0.0 — CI hanya mengunggah artifact).
 
 ## Cara build (di mesin yang ada Java + Android SDK)
 
@@ -143,3 +144,29 @@ muse-hub/
   perangkat (tidak ada emulator di VM).
 - `muse.ai` diblokir dari VM ini — tampilan WebView, Server Action,
   dan deteksi DOM hanya bisa dibuktikan live di HP user.
+
+## Muse Hub Windows (v1.0.22 — rilis gabungan pertama)
+
+Satu repo, satu rilis, dua installer: setiap rilis GitHub membawa
+`app-release.apk` (Android) DAN `MuseHub-<versi>-setup.exe` (Windows),
+nomor versi SAMA. Detail lengkap: `docs/windows/muse-hub-windows.md`.
+
+- **Stack:** Tauri 2 (Rust + WebView2 + Vite + TypeScript vanilla),
+  di `windows/`. Dependensi dipin sama dengan ldjx7
+  (tauri =2.12.6, snow 0.9, tokio-tungstenite 0.26, reqwest 0.13).
+- **Fitur MVP:** dashboard 10 akun (login WebView terisolasi per akun
+  via `data_directory`), Agent Hub rooms (relay paralel stateless
+  lewat protokol Noise native — port `protocol_muse.rs` + Kotlin
+  Android), @mention, balas, antrean FIFO, jawaban streaming +
+  "mengetik…", approval Sentinel (tidak pernah auto-decide), kuota
+  via Server Action, File Download, Setting + cek update (filter
+  `.exe` — cerminkan filter `.apk` Android).
+- **Build:** HANYA di GitHub Actions (`windows-latest`,
+  `.github/workflows/build-windows.yml`) — VM ini tidak punya Rust.
+  Validasi lokal yang bisa: `cd windows && npm ci && npm run build`
+  (tsc + vite saja). Rilis dibuat agen via `gh release create`
+  dengan KEDUA aset.
+- **Batas jujur:** installer TIDAK ditandatangani (SmartScreen muncul
+  saat pertama install); isolasi akun + jalur native Rust BELUM teruji
+  live di Windows sungguhan; jalur native tidak punya input
+  gambar/file; WebView adalah fallback permanen.

@@ -1,0 +1,252 @@
+# Muse Hub Windows
+
+- **Status:** v1.0.22 (rilis gabungan pertama: Android + Windows)
+- **Framework:** Tauri 2 (Rust + WebView2 + frontend Vite + TypeScript vanilla)
+- **Repo:** `sansandyy162-stack/muse-hub` (PUBLIK — tetap publik)
+- **Rilis:** https://github.com/sansandyy162-stack/muse-hub/releases
+- **Satu repo, satu rilis, dua installer:** setiap rilis membawa
+  `app-release.apk` (Android) DAN `MuseHub-<versi>-setup.exe` (Windows),
+  nomor versi SAMA di kedua platform.
+
+## Kenapa Tauri 2
+
+- Referensi desktop yang sudah dipelajari tim adalah ldjx7
+  (`multi-agent-account-manager`, Tauri 2) — pola yang sama dipakai di
+  sini: WebView sebagai tempat login + fallback permanen, protokol
+  Noise native sebagai mode ringan, `data_directory` per akun.
+- Alternatif yang dipertimbangkan: Electron (ukuran installer jauh
+  lebih besar — Chromium dibundel; Tauri memakai WebView2 sistem) dan
+  .NET WPF/WinUI (protokol Noise harus ditulis dari nol tanpa crate
+  `snow`; tim sudah punya port Kotlin + referensi Rust ldjx7).
+- Versi dependensi dipin sama dengan ldjx7 yang terverifikasi:
+  `tauri =2.12.6`, `tauri-build =2.7.5`, `snow 0.9`,
+  `tokio-tungstenite 0.26`, `reqwest 0.13`, `@tauri-apps/api/cli 2.12.5`,
+  `vite ^6.2.0`, `typescript ^5.7.3`.
+- **Keputusan installer: NSIS `.exe`, bukan MSI.** Alasan: NSIS adalah
+  target yang dipakai ldjx7; satu file `.exe` yang familiar bagi user
+  (klik-dua-kali, wizard biasa); MSI butuh WiX di CI dan memberi
+  sedikit keuntungan untuk aplikasi single-user ini. Nama aset
+  distabilkan di CI menjadi `MuseHub-<versi>-setup.exe` (nama bawaan
+  Tauri mengandung spasi).
+
+## Arsitektur
+
+```
+windows/
+├── package.json / vite.config.ts / tsconfig.json / index.html
+├── src/
+│   ├── main.ts        # UI: Dashboard, Agent Hub rooms, chat, File Download, Setting
+│   └── styles.css     # dark neon (palet Android) + tema terang
+└── src-tauri/
+    ├── Cargo.toml / tauri.conf.json / build.rs
+    ├── capabilities/default.json
+    ├── icons/         # ikon neon "M" (dibuat lokal dengan PIL)
+    └── src/
+        ├── main.rs / lib.rs      # AppState + semua Tauri command + round runner
+        ├── protocol.rs           # Protobuf + Noise XX + REST + WS + event parser + kuota
+        ├── store.rs              # akun / room / setting (JSON atomik di app data dir)
+        ├── relay.rs              # prompt giliran + @mention + antrean FIFO (logika murni)
+        ├── cookies.rs            # profil WebView2 per akun + baca cookie
+        └── update.rs             # cek update (filter .exe) + unduh + buka installer
+```
+
+### Protokol native (port dari ldjx7 + Kotlin Android yang TERBUKTI live)
+
+`protocol.rs` adalah port Rust dari `protocol_muse.rs` ldjx7 dan
+`core/native/` Kotlin (Muse Hub Android v1.0.8+):
+
+- Header peniru browser dibekukan sama seperti ldjx7 (Chrome 136,
+  platform `"macOS"`) — sengaja TIDAK diubah ke `"Windows"` tanpa
+  bukti live.
+- `auth_check` → `vm/wake` (fire-and-forget) → `lease-vm`
+  (`standard` lalu `hatch_vm`) → `token` → `noise-notary-token`
+  (cadangan). Cache kredensial 240 detik, kunci SHA-256 cookie.
+  CVM (`notary_token` diawali `delegation.`) → fallback WebView.
+- Noise: crate `snow 0.9`, pola `Noise_XX_25519_AESGCM_SHA256`,
+  `StatelessTransportState`, nonce manual mulai 0/0, chunk maks
+  65.489 byte (`Chunk{chunk_id, index, total, bytes}`).
+- Amplop Protobuf tulisan tangan (tanpa `.proto`, tanpa protoc):
+  `ServiceRequest {1: service, 2: frame}`,
+  `ServiceFrame {1: stream_id, 2: AppRequest, 3: Response,
+  4: BodyChunk, 5: Reset}`, `AppRequest {1: verb, 2: path,
+  3: headers, 4: body, 5: stream}`. Divergensi ldjx7 yang
+  didokumentasikan di Kotlin (writer field 2 vs reader field 1)
+  dipertahankan: decoder menerima keduanya, field 2 didahulukan.
+- Urutan percobaan konek R4 (bukti live Android v1.0.8): URL default
+  dulu (timeout 12 dtk), gateway lease sebagai fallback terakhir
+  (timeout pendek 5 dtk). Bila gagal karena 401/403, kredensial
+  di-refresh sekali.
+- Kirim: `POST /chat/subscribe` (stream 1, `{"delta_stream": true}`)
+  → `POST /chat/stream` (`items`, `node_id` UUID,
+  `capabilities: ["delta_stream"]`). Terima: `delta.text_append`
+  (streaming, emit tiap ≥8 karakter / 40 ms) → `delta.message_done`
+  + settle 2 detik → selesai; `agent.status` idle + message_done =
+  selesai. Approval dicek berkala tiap 2,5 detik saat teks diam ≥2
+  detik, lewat `GET /approvals` (Sentinel); keputusan user
+  diteruskan apa adanya via `POST /approvals/{id}/decide`
+  (`allow` → `allow_once`, `allow_always_scoped` → `allow_always`).
+  **Keputusan approval TIDAK PERNAH auto-decide.**
+- Batas waktu streaming: hard 240 dtk, idle 90 dtk (diperpanjang 75
+  dtk tiap ada event).
+- Kuota jalur TERPISAH (Server Action `fetchSubscriptionAction`,
+  `next-action` + parse RSC, discovery ID dari `/_next/static/*.js`
+  bila ID hardcode gagal) — sama seperti Android.
+- Unit test Rust (`cargo test`): round-trip Protobuf + pola Noise +
+  resolusi URL WS + parse RSC kuota + rakit chunk (port test ldjx7).
+
+### Relay Agent Hub (port RelayEngine Android)
+
+- TIDAK ADA chatId native. Relay STATELESS: tiap giliran = koneksi
+  Noise baru → subscribe → kirim prompt (brief + ringkasan +
+  transkrip terakhir + pesan baru) → terima balasan → tutup.
+- 1 round = SATU siaran paralel ke semua anggota sekaligus (satu
+  task Tokio per anggota). Tanpa leader, tanpa memori room.
+- Prompt giliran: konteks anggota + peran (ditentukan admin, teks
+  bebas, boleh kosong) + riwayat (30 entri terakhir; rollover bila
+  transkrip > 12.000 karakter: ringkasan + 5 entri terakhir).
+- @mention: `@all` → semua; `@Nama` / `@id-akun` → hanya yang
+  disebut (batas kata: `@Budi` ≠ `@Budiman`); tanpa mention yang
+  cocok → semua (broadcast).
+- Balasan: klik tombol "Balas" di pesan anggota (hover) — di desktop
+  TIDAK ADA swipe-kiri (itu gestur sentuh Android); konteks balasan
+  masuk prompt ("kamu satu-satunya anggota yang dituju kali ini")
+  dan hanya anggota itu yang mendapat giliran.
+- Antrean FIFO: pesan admin masuk antrean per room; round memproses
+  antrean satu pesan dalam satu waktu per room.
+- Lampiran: jalur native TIDAK punya input gambar/file — prompt hanya
+  membawa catatan metadata lampiran (ikut Android v1.0.20).
+
+### Akun & isolasi — VERDIK
+
+- Satu profil WebView2 per akun: login window dan session window
+  dibuat dengan `WebviewWindowBuilder::data_directory`
+  (`<app-data>/profiles/<account-id>`). Baca cookie memakai pola
+  ldjx7: webview yang sudah terbuka dipakai dulu; bila tidak ada,
+  dibuat child webview TERSEMBUNYI di main window dengan
+  `data_directory` yang sama (`about:blank`), lalu `cookies_for_url`
+  untuk `https://muse.ai/`, lalu ditutup lagi.
+- **Verdik isolasi: TERIMPLEMENTASI mengikuti pola ldjx7 yang
+  terbukti di kodenya, dan `data_directory` adalah API resmi Tauri 2
+  untuk UserDataFolder WebView2 per webview. Isolasi penuh di Windows
+  sungguhan BELUM teruji live dari build ini** (belum ada yang login
+  2 akun bersamaan di PC Windows dan membuktikan sesi tidak bocor).
+  Itu uji pertama yang harus dilakukan user (lihat "Cara mengetes").
+  Jangan klaim isolasi terbukti sampai uji itu lolos.
+- Maks 10 akun (sama seperti Android). Hapus akun = tutup window-nya
+  + hapus folder profilnya (cookie ikut terhapus).
+- Nama akun: manual (boleh diubah di Dashboard). Email tidak dibaca
+  otomatis dari `accountscenter.meta.com` di MVP ini (ldjx7 bisa;
+  di sini ditunda — nama manual sudah cukup).
+
+### Cek update Windows
+
+- Baca API rilis publik yang sama dengan Android. Pilih aset
+  installer WINDOWS secara eksplisit berdasarkan ekstensi `.exe`
+  (cerminkan filter `.apk` Android — aset `.apk` di rilis yang sama
+  sengaja dilewati). Bila tidak ada `.exe` → fallback `html_url`.
+- Cara MANUAL (unduh → buka installer) adalah default. Plugin
+  updater Tauri TIDAK dipakai — update otomatis yang aman butuh
+  signing; tanpa sertifikat, unduh + buka manual adalah cara yang
+  jujur.
+- Perbandingan versi per segmen angka (port `UpdateChecker` Android),
+  cache hasil cek terakhir tidak dipakai di Windows MVP (cek manual
+  selalu ke jaringan; cek otomatis saat buka aplikasi max 1x/24 jam
+  belum diimplementasikan — lihat "Tidak masuk MVP").
+
+## Build + rilis
+
+Build lokal di VM ini TIDAK MUNGKIN (tidak ada Rust/cargo) — semua
+build Windows HANYA di GitHub Actions runner `windows-latest`.
+
+```bash
+# Validasi lokal yang BISA dilakukan (tanpa Rust):
+cd windows
+npm ci
+npm run build        # tsc + vite build — frontend saja
+```
+
+CI (`.github/workflows/build-windows.yml`): trigger push main
+(`windows/**` + workflow itu sendiri) atau manual.
+`npm ci` → `cargo test` (unit test protokol) → `npm run tauri build`
+(NSIS) → installer dinamai ulang menjadi `MuseHub-<versi>-setup.exe`
+→ upload artifact `MuseHub-windows-installer`.
+
+Rilis gabungan (pola yang sama dengan Android — CI hanya mengunggah
+artifact; rilis dibuat agen):
+
+```bash
+gh run download <run-id-android> -n MuseHub-apk -D /tmp/rel
+gh run download <run-id-windows> -n MuseHub-windows-installer -D /tmp/rel
+# verifikasi SHA-256 kedua file, lalu:
+gh release create v1.0.22 /tmp/rel/app-release.apk /tmp/rel/MuseHub-1.0.22-setup.exe \
+  --title "v1.0.22" --notes "..."
+```
+
+Nomor versi: `windows/src-tauri/tauri.conf.json` (`version`) +
+`windows/package.json` (`version`) + `app/build.gradle.kts`
+(`versionCode`/`versionName`) harus SAMA di setiap rilis.
+
+## Batas yang jujur
+
+1. **SmartScreen:** installer TIDAK ditandatangani (tanpa
+   code-signing berbayar). Windows akan menampilkan peringatan
+   SmartScreen saat pertama install ("Windows melindungi PC Anda" →
+   klik "Info selengkapnya" → "Jalankan saja"). Ini batas yang
+   diketahui dan dilaporkan apa adanya; jangan disembunyikan dari user.
+2. **Isolasi akun:** terimplementasi mengikuti pola ldjx7, BELUM
+   teruji live di Windows sungguhan (lihat "Verdik isolasi" di atas).
+3. **Protokol native belum teruji live dari build Windows ini.**
+   Kode adalah port dari implementasi Kotlin yang TERBUKTI live di
+   Android (PoC 5 Des 23:12 WIB, siaran paralel 6 Des), tapi jalur
+   Rust (`snow` + `tokio-tungstenite`) belum pernah kirim satu pesan
+   pun sampai rilis ini. Uji live pertama (kirim "OK" dari 1 akun)
+   adalah penentu — bila gagal, aplikasi tetap berguna lewat WebView
+   (fallback permanen).
+4. **API privat tanpa kontrak:** semua endpoint Muse (`/api/hatch/*`,
+   `/v1/noise`, `/chat/*`, Server Action kuota) tidak berdokumen dan
+   bisa berubah kapan saja; CVM bisa menutup jalur Noise sepenuhnya.
+   Setiap kegagalan protokol bermuara ke WebView — WebView tidak
+   pernah dihapus.
+5. **Tanpa input gambar/file di jalur native** (metadata lampiran
+   saja) — berlaku juga di Windows.
+6. **Rate-limit:** tidak ada proxy per akun di MVP ini (Android juga
+   tidak punya); pola trafik 10 akun dari satu IP bisa memicu
+   pembatasan Meta. Mitigasi ldjx7 (proxy per akun, jeda antar akun)
+   belum diimplementasikan.
+
+## Tidak masuk MVP
+
+- Plugin updater Tauri (butuh signing).
+- Cek update otomatis 1x/24 jam + cache (baru cek manual di Setting).
+- Deteksi nama/email otomatis dari `accountscenter.meta.com`.
+- Notifikasi desktop (Windows toast) saat agen selesai menjawab.
+- Upload lampiran (`/fs/write` chunked) + unduh media balasan
+  (`fetch_media_as_data_url`) — balasan teks saja di MVP.
+- Proxy per akun + jeda antar akun (anti-rate-limit ldjx7).
+- Monitor RAM/CPU (ada di Android) — belum ada di Windows.
+- Mode terang/gelap: ada toggle tema (tersimpan di setting).
+- Diagnostik token / layar diagnostik native (ada di Android v1.0.5+).
+- Auto-sleep sesi nganggur (ada di Android, default 30 mnt).
+- Swipe-kiri untuk balas (gestur sentuh; di desktop diganti tombol
+  "Balas" saat hover).
+
+## Cara mengetes (di PC Windows)
+
+1. Unduh `MuseHub-1.0.22-setup.exe` dari
+   https://github.com/sansandyy162-stack/muse-hub/releases —
+   bila SmartScreen muncul, klik "Info selengkapnya" → "Jalankan saja".
+2. Install (current user, tanpa admin) → buka Muse Hub.
+3. Dashboard → "+ Tambah akun" → login di window muse.ai yang
+   terbuka → tekan "Cek login" (harus jadi badge hijau "Login").
+4. **Uji isolasi:** tambah akun ke-2, login dengan akun berbeda,
+   lalu buka "Chat WebView" akun 1 dan akun 2 bergantian — pastikan
+   masing-masing menampilkan sesi akunnya sendiri (tidak tertukar).
+5. Agent Hub → "+ Buat room" → pilih 2 anggota + peran → kirim pesan
+   (coba `@all` dan `@Nama`) → tiap anggota menjawab paralel dengan
+   jawaban streaming + "mengetik…".
+6. Coba approval: minta agen melakukan sesuatu yang butuh izin —
+   dialog approval harus muncul dan keputusan user diteruskan.
+7. Setting → "Periksa sekarang" — harus menemukan rilis v1.0.22
+   sebagai versi terbaru (atau update bila ada rilis lebih baru).
+8. Bila jalur native gagal: pesan gagal tercatat di transkrip dan
+   "Chat WebView" akun itu tetap bisa dipakai manual.

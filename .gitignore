@@ -12,3 +12,8 @@ keystore.properties
 *.keystore
 *.jks
 app/build/
+# Muse Hub Windows (Tauri 2) — jangan commit hasil build / deps.
+windows/node_modules/
+windows/dist/
+windows/src-tauri/target/
+windows/MuseHub-*-setup.exe
