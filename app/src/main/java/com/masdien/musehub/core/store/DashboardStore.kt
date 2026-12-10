@@ -69,6 +69,9 @@ object DashboardStore {
         val extraText: String = "",
         val checkedAt: Long = 0L,
         val planName: String = "",
+        /** Diagnostik jalur in-page terakhir (v1.0.30) — teks ringkas
+         *  nama action + tahap + alasan, tanpa nilai sensitif. */
+        val diagnostic: String = "",
     )
 
     private fun tokenFile(context: Context, slotId: String) =
@@ -80,6 +83,7 @@ object DashboardStore {
         put("extraText", t.extraText)
         put("checkedAt", t.checkedAt)
         put("planName", t.planName)
+        put("diagnostic", t.diagnostic)
     }.toString()
 
     private fun tokenFromJson(s: String): TokenInfo? = try {
@@ -90,12 +94,13 @@ object DashboardStore {
             extraText = j.optString("extraText", ""),
             checkedAt = j.optLong("checkedAt", 0L),
             planName = j.optString("planName", ""),
+            diagnostic = j.optString("diagnostic", ""),
         )
     } catch (e: Exception) {
         null
     }
 
-    /** Format pipe lama (prefs) — "remainingPct|resetText|extraText|checkedAt|planName". */
+    /** Format pipe lama (prefs) — "remainingPct|resetText|extraText|checkedAt|planName|diagnostic". */
     private fun tokenToPipe(t: TokenInfo): String =
         listOf(
             t.remainingPct.toString(),
@@ -103,6 +108,7 @@ object DashboardStore {
             t.extraText.replace("|", "/"),
             t.checkedAt.toString(),
             t.planName.replace("|", "/"),
+            t.diagnostic.replace("|", "/"),
         ).joinToString("|")
 
     private fun tokenFromPipe(s: String): TokenInfo? = try {
@@ -113,6 +119,7 @@ object DashboardStore {
             extraText = p[2],
             checkedAt = p[3].toLongOrNull() ?: 0L,
             planName = if (p.size > 4) p[4] else "",
+            diagnostic = if (p.size > 5) p[5] else "",
         )
     } catch (e: Exception) {
         null

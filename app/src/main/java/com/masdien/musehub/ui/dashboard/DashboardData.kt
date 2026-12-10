@@ -79,6 +79,7 @@ fun loadDashboardAccounts(context: Context, onlyOpenSessions: Boolean = false): 
             avatarBitmap = bitmap,
             rawExtraText = token.extraText,
             tokenCheckedAt = token.checkedAt,
+            tokenDiagnostic = token.diagnostic,
             lastReplySnippet = stats.lastReplySnippet,
             lastReplyAt = stats.lastReplyAt,
         )

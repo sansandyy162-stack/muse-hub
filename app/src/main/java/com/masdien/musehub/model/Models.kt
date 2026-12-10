@@ -36,6 +36,9 @@ data class Account(
     val rawExtraText: String = "",
     /** Kapan token terakhir berhasil dibaca (epoch ms, 0 = belum pernah). */
     val tokenCheckedAt: Long = 0L,
+    /** Diagnostik jalur in-page terakhir (v1.0.30) — teks ringkas nama
+     *  action + tahap + alasan, tanpa nilai sensitif. */
+    val tokenDiagnostic: String = "",
     /** Cuplikan balasan terakhir (max 140 karakter, dari NotifyBridge). */
     val lastReplySnippet: String = "",
     /** Kapan balasan terakhir selesai (epoch ms, 0 = belum ada). */

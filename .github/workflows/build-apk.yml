@@ -56,6 +56,13 @@ jobs:
           keyPassword=${{ secrets.ANDROID_KEY_PASSWORD }}
           EOF
 
+      # v1.0.30: mock Turbopack untuk payload in-page TokenJs — ekstrak
+      # TOKEN_JS dari TokenJs.kt dan jalankan skenario mock Node (baca
+      # token via callServer, aksi berganti nama, negatif 409).
+      # Runner ubuntu-latest sudah bawa Node.
+      - name: Test TokenJs in-page payload (Node mock Turbopack)
+        run: node app/scripts/test-token-inpage.mjs
+
       - name: Run unit tests (M1 Noise)
         run: ./gradlew testDebugUnitTest --no-daemon
 

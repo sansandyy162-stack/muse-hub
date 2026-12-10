@@ -9,6 +9,7 @@ import android.content.IntentFilter
 import android.content.pm.PackageManager
 import android.os.Build
 import android.os.Bundle
+import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
@@ -302,6 +303,24 @@ fun MuseHubRoot() {
                             }
                         },
                         onRefreshTokens = {
+                            // v1.0.30: refresh TIDAK BOLEH diam — broadcast
+                            // hanya sampai ke akun yang warm; akun login
+                            // yang dingin tidak menerima apa-apa. Beri
+                            // tahu user akun mana yang tidak terjangkau
+                            // refresh ini (buka akunnya dulu), dan beri
+                            // umpan balik bahwa pengecekan sedang jalan.
+                            val warm = DashboardStore.getWarmOpenSessions(context)
+                            val loggedIn = accounts.filter { it.isLoggedIn }
+                            val cold = loggedIn.filter { it.id !in warm }
+                            Toast.makeText(
+                                context,
+                                refreshTokensMessage(
+                                    coldNames = cold.map { it.displayName },
+                                    warmLoggedInCount = loggedIn.size - cold.size,
+                                    loggedInCount = loggedIn.size,
+                                ),
+                                Toast.LENGTH_LONG,
+                            ).show()
                             scope.launch {
                                 ServerActionTokenProvider(context).refreshAll()
                             }
@@ -448,4 +467,29 @@ private fun rememberRooms(): List<com.masdien.musehub.core.relay.RelayRoom.Room>
         }
     }
     return rooms
+}
+
+/**
+ * Pesan toast saat tombol refresh token di dashboard ditekan (v1.0.30).
+ *
+ * Broadcast refresh hanya sampai ke akun yang warm; akun login yang
+ * dingin tidak menerima apa-apa dan bar-nya tidak akan berubah — user
+ * harus diberi tahu (bukan dibiarkan menekan refresh berulang kali
+ * tanpa hasil). Pure — unit-testable.
+ */
+internal fun refreshTokensMessage(
+    coldNames: List<String>,
+    warmLoggedInCount: Int,
+    loggedInCount: Int,
+): String {
+    if (loggedInCount == 0) return "Belum ada akun yang login."
+    if (coldNames.isEmpty()) return "Mengecek token $warmLoggedInCount akun…"
+    val shown = coldNames.take(3).joinToString(", ")
+    val more = if (coldNames.size > 3) " +${coldNames.size - 3} lagi" else ""
+    val coldPart = "Akun $shown$more belum dibuka — buka akunnya dulu supaya token bisa dicek."
+    return if (warmLoggedInCount > 0) {
+        "Mengecek token $warmLoggedInCount akun. $coldPart"
+    } else {
+        coldPart
+    }
 }

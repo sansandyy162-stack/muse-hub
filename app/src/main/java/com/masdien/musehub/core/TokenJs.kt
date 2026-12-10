@@ -4,9 +4,14 @@ package com.masdien.musehub.core
  * TOKEN_JS — baca token Muse dari dalam WebView akun yang sedang login.
  *
  * Dipanen dari Circle-Muse v0.28–v0.36 (audit-harvest.md §2, §7.2).
- * Jalur utama: Server Action `fetchSubscriptionAction` (POST `/` +
- * header `Next-Action`) — TIDAK perlu membuka menu Settings.
- * Jalur cadangan: DOM 4 fase, hanya bila Server Action gagal.
+ * Jalur utama (v1.0.30): Turbopack in-page — pindai
+ * `globalThis.TURBOPACK` di halaman yang sudah login, panggil aksi
+ * kuota dari konteks halaman (port IN_PAGE_QUOTA_JS Windows v1.0.29).
+ * Server Action POST lama (`fetchSubscriptionAction` ke `/` + header
+ * `Next-Action`) MATI di server — HTTP 409 "Server Action unavailable",
+ * terbukti Windows v1.0.25–v1.0.28; POST kini hanya cadangan sesudah
+ * in-page gagal.
+ * Jalur cadangan: DOM 4 fase, hanya bila in-page + POST gagal.
  *
  * Perilaku yang dijaga dari audit:
  * - `rawFetch` = `window.__museRawFetch`, fetch asli yang disimpan
@@ -36,7 +41,9 @@ package com.masdien.musehub.core
  * Kontrak bridge yang dipakai JS ini:
  * - `MuseTokenBridge.onTokenFound(remainingPct, resetText, extraText,
  *   isUsagePage, planName)` / `.onTokenStage(stage)` /
- *   `.onTokenCheckSucceeded()` / `.onTokenDomFallback()` (TokenBridge).
+ *   `.onTokenCheckSucceeded()` / `.onTokenDomFallback()` /
+ *   `.onTokenDiagnostic(diagText)` (TokenBridge; diagnostik in-page
+ *   v1.0.30 — teks ringkas nama action + tahap + alasan, tanpa nilai).
  * - `MuseAccountBridge.onSessionStatus(vmState, vmName, expired)` /
  *   `.onDetectedName(name)` / `.onAvatarFound(url)` — bridge ini
  *   BELUM ada di Muse Hub saat file ini ditulis; semua pemanggilan
@@ -388,11 +395,260 @@ object TokenJs {
   }
 
   // ------------------------------------------------------------------
-  // Jalur utama: fetchSubscriptionAction (§2.1)
+  // Jalur in-page Turbopack (v1.0.30) — port IN_PAGE_QUOTA_JS Windows.
+  // Server Action POST mati di server (HTTP 409 "Server Action
+  // unavailable", terbukti Windows v1.0.25–v1.0.28 untuk akun Elio):
+  // baca kuota dari DALAM halaman yang sudah login — pindai
+  // globalThis.TURBOPACK, panggil aksi kuota dari konteks halaman.
+  // Hasil tidak pernah keluar dari JS kecuali nilai token ter-parse
+  // lewat bridge (sama seperti jalur POST); diagnostik hanya nama
+  // action + tahap + alasan — TIDAK PERNAH menyalin nilai cookie,
+  // token, atau isi hasil (payload ini juga tidak membaca penyimpanan
+  // web apa pun).
   // ------------------------------------------------------------------
-  function fetchQuotaDirect(isManual) {
-    if (window.__museQuotaFetching && window.__museQuotaPromise) return window.__museQuotaPromise;
-    window.__museQuotaFetching = true;
+  var INPAGE_TIMEOUT_MS = 10000;
+  var INPAGE_DEFAULT_ACTION_ID = '40e0249eeae158685b6a8d0c3b203f53dd4f2c7d63';
+
+  function inPageDiagText(stage, names, via, err) {
+    var t = 'in-page: ' + stage;
+    if (via) t += ' via=' + via;
+    if (names && names.length) t += ' | aksi: ' + names.slice(0, 8).join(', ');
+    if (err) t += ' | ' + String(err).slice(0, 200);
+    return t;
+  }
+  function reportInPageDiag(diagStage, names, via, err) {
+    try {
+      var txt = inPageDiagText(diagStage, names, via, err);
+      window.__museInPageDiag = txt;
+      callTokenBridge('onTokenDiagnostic', [txt]);
+    } catch (e) {}
+    try { stage('inpage_' + diagStage); } catch (e2) {}
+  }
+
+  // Cari node langganan dalam hasil pemanggilan in-page — cerminkan
+  // pickQuotaNode Windows: hasil callServer/preload adalah objek
+  // langganan itu SENDIRI (punya `usage` ber-state), bukan selalu
+  // terbungkus `{subscription: ...}` seperti teks RSC (di sanalah
+  // findSubscriptionIn lama bekerja).
+  function findInPageSubNode(v, depth) {
+    if (!v || typeof v !== 'object' || depth > 4) return null;
+    if (v.subscription && typeof v.subscription === 'object') return v.subscription;
+    var u = v.usage;
+    if (u && typeof u === 'object' && (('state' in u) || ('percentUsed' in u) ||
+        ('percent_used' in u) || ('quotaStatus' in u) || ('quota_status' in u))) return v;
+    if (Array.isArray(v)) {
+      for (var i = 0; i < v.length; i++) { var r = findInPageSubNode(v[i], depth + 1); if (r) return r; }
+    } else {
+      for (var k in v) {
+        if (!Object.prototype.hasOwnProperty.call(v, k)) continue;
+        var r2 = findInPageSubNode(v[k], depth + 1);
+        if (r2) return r2;
+      }
+    }
+    return null;
+  }
+
+  // Pindai runtime Turbopack halaman + panggil aksi kuota dari konteks
+  // halaman. Resolve: objek token ter-parse (bentuk yang sama dengan
+  // parseSubscriptionObject). Reject: Error('inpage_<tahap>').
+  function fetchQuotaInPage() {
+    return new Promise(function(resolve, reject) {
+      var done = false;
+      var timer = setTimeout(function() { fail('timeout', [], '', 'melebihi 10 dtk'); }, INPAGE_TIMEOUT_MS);
+      function fail(stage, names, via, err) {
+        if (done) return; done = true;
+        clearTimeout(timer);
+        reportInPageDiag(stage, names || [], via || '', err || '');
+        reject(new Error('inpage_' + stage));
+      }
+      function ok(parsed, names, via) {
+        if (done) return; done = true;
+        clearTimeout(timer);
+        reportInPageDiag('ok', names || [], via || '', '');
+        resolve(parsed);
+      }
+      (async function() {
+        try {
+          var host = location.hostname || '';
+          if (host !== 'muse.ai' && host.slice(-8) !== '.muse.ai') { fail('wrong_host', [], '', host.slice(0, 80)); return; }
+          var names = [];
+          var actionList = [];
+          var subId = null, subModId = null, preloadModId = null;
+          function noteName(nm) {
+            if (typeof nm !== 'string') return;
+            if (nm.length < 4 || nm.length > 80) return;
+            if (!/Action$/.test(nm)) return;
+            if (names.indexOf(nm) === -1 && names.length < 8) names.push(nm);
+          }
+          function noteAction(id, nm) {
+            noteName(nm);
+            if (!id || !nm) return;
+            for (var ai = 0; ai < actionList.length; ai++) { if (actionList[ai].id === id) return; }
+            actionList.push({ id: id, name: nm });
+            if (nm === 'fetchSubscriptionAction' && !subId) subId = id;
+          }
+          function scanText(txt, prevNum) {
+            if (!txt || typeof txt !== 'string') return;
+            if (txt.indexOf('createServerReference') === -1 && txt.indexOf('preloadHatchSettingsData') === -1) return;
+            var re = /createServerReference\)\("([0-9a-f]{32,64})"[^)]*"([^"]+)"\)/g;
+            var m;
+            while ((m = re.exec(txt)) !== null) {
+              noteAction(m[1], m[2]);
+              if (m[2] === 'fetchSubscriptionAction' && typeof prevNum === 'number') subModId = prevNum;
+            }
+            var idx = 0;
+            while (true) {
+              var pos = txt.indexOf('createServerReference', idx);
+              if (pos === -1) break;
+              idx = pos + 1;
+              var win = txt.slice(pos, pos + 400);
+              var q = /"([^"]{4,80})"/g; var qm;
+              while ((qm = q.exec(win)) !== null) {
+                var cand = qm[1];
+                if (/^[0-9a-f]{32,64}$/.test(cand)) continue;
+                noteName(cand);
+                if (cand === 'fetchSubscriptionAction' && !subId) {
+                  var before = win.slice(0, qm.index);
+                  var hm = before.match(/"([0-9a-f]{32,64})"/);
+                  if (hm) { subId = hm[1]; noteAction(hm[1], cand); }
+                }
+              }
+            }
+            if (txt.indexOf('preloadHatchSettingsData') !== -1) {
+              var mp = txt.match(/\.A\((\d+)\)\.then\(\(\{preloadHatchSettingsData\b/);
+              if (mp) preloadModId = parseInt(mp[1], 10);
+            }
+          }
+          function scanFn(fn, prevNum) {
+            var src = '';
+            try { src = Function.prototype.toString.call(fn); } catch (e) { return; }
+            scanText(src, prevNum);
+          }
+          function scanChunk(chunk) {
+            if (!Array.isArray(chunk)) return;
+            for (var i = 0; i < chunk.length; i++) {
+              var item = chunk[i];
+              if (Array.isArray(item)) { scanChunk(item); continue; }
+              if (typeof item === 'function') scanFn(item, (i > 0 && typeof chunk[i - 1] === 'number') ? chunk[i - 1] : null);
+            }
+          }
+          var tp = globalThis.TURBOPACK;
+          var tpIsArray = Array.isArray(tp);
+          if (tpIsArray) {
+            tp.forEach(scanChunk);
+            await new Promise(function(res) { setTimeout(res, 1200); });
+            tp = globalThis.TURBOPACK;
+            tpIsArray = Array.isArray(tp);
+          }
+          if (!tpIsArray && tp && tp.c && typeof tp.c.values === 'function') {
+            try {
+              var it = tp.c.values();
+              for (var mod of it) {
+                if (!mod || !mod.exports) continue;
+                var vals = Object.values(mod.exports);
+                for (var vi = 0; vi < vals.length; vi++) {
+                  if (typeof vals[vi] === 'function') scanFn(vals[vi], null);
+                }
+              }
+            } catch (e) {}
+          }
+          if (!tp) { fail('no_turbopack', names, '', ''); return; }
+          var ctx = null;
+          try {
+            if (!tpIsArray && tp && typeof tp.push === 'function') {
+              tp.push(['__musehub_init__', 999999991, function(c) { window.__musehubTp = c; }]);
+              tp.push(['__musehub_run__', { otherChunks: [], runtimeModuleIds: [999999991] }]);
+              ctx = window.__musehubTp || null;
+            }
+          } catch (e) {}
+          if (!subId && !subModId && !preloadModId) {
+            try {
+              var scripts = Array.prototype.slice.call(document.querySelectorAll('script[src*="/_next/static/"]')).slice(0, 24);
+              for (var si = 0; si < scripts.length; si++) {
+                var srcUrl = scripts[si].src;
+                if (!srcUrl) continue;
+                try {
+                  var txt = await rawFetch(srcUrl, { cache: 'force-cache' }).then(function(r) { return r.text(); });
+                  scanText(txt, null);
+                  if (subId || preloadModId) break;
+                } catch (e) {}
+              }
+            } catch (e) {}
+          }
+          var res = null, called = false, callErr = '', via = '';
+          function tryCall(fn, arg) {
+            return fn(arg).then(function(r) { res = r; called = true; })
+              .catch(function(e) { callErr = String((e && (e.message || e)) || e).slice(0, 200); });
+          }
+          if (ctx && subModId !== null && typeof ctx.i === 'function') {
+            try {
+              var mod = ctx.i(subModId);
+              var fn = mod && (mod.f || mod.default || Object.values(mod).find(function(x) { return typeof x === 'function'; }));
+              if (typeof fn === 'function') { await tryCall(fn, { includeAgreement: true }); if (called) via = 'module'; }
+            } catch (e) { callErr = String((e && (e.message || e)) || e).slice(0, 200); }
+          }
+          if (!called && ctx && preloadModId !== null && typeof ctx.A === 'function') {
+            try {
+              var preMod = await ctx.A(preloadModId).catch(function() { return null; });
+              if (preMod && typeof preMod.preloadHatchSettingsData === 'function') {
+                var preRes = await Promise.resolve(preMod.preloadHatchSettingsData()).catch(function() { return null; });
+                if (preRes) { res = preRes; called = true; via = 'preload'; }
+              }
+            } catch (e) { callErr = String((e && (e.message || e)) || e).slice(0, 200); }
+          }
+          if (!called && ctx && ctx.c && typeof ctx.c.values === 'function') {
+            var callServerFn = null;
+            try {
+              for (var m of ctx.c.values()) {
+                if (m && m.exports && typeof m.exports.callServer === 'function') { callServerFn = m.exports.callServer; break; }
+              }
+            } catch (e) {}
+            if (callServerFn) {
+              // Urutan: fetchSubscriptionAction dulu, lalu aksi lain
+              // yang namanya mengandung subscription/quota/usage —
+              // aksi kuota bisa berganti nama (terbukti 0x di bundle).
+              var tryIds = [];
+              if (subId) tryIds.push(subId);
+              for (var ai2 = 0; ai2 < actionList.length; ai2++) {
+                var a = actionList[ai2];
+                if (tryIds.indexOf(a.id) !== -1) continue;
+                if (/subscription|quota|usage/i.test(a.name)) tryIds.push(a.id);
+              }
+              if (tryIds.length === 0) tryIds.push(INPAGE_DEFAULT_ACTION_ID);
+              for (var ti = 0; ti < tryIds.length; ti++) {
+                var id = tryIds[ti];
+                await tryCall(function(arg) { return callServerFn(id, [arg]); }, { includeAgreement: true });
+                if (!called) continue;
+                var nodeCheck = null;
+                try { nodeCheck = findInPageSubNode(res, 0); } catch (e3) {}
+                if (nodeCheck) { via = 'callserver'; break; }
+                called = false; res = null; callErr = '';
+              }
+            }
+          }
+          if (!called) {
+            fail(!ctx ? 'no_runtime' : (callErr ? 'call_failed' : (names.length === 0 ? 'no_action' : 'no_call_path')), names, '', callErr);
+            return;
+          }
+          var sub = null;
+          try { sub = findInPageSubNode(res, 0); } catch (e) {}
+          if (!sub) { fail('no_quota_node', names, via, ''); return; }
+          var parsed = parseSubscriptionObject(sub);
+          if (!parsed) { fail('no_quota_node', names, via, ''); return; }
+          ok(parsed, names, via);
+        } catch (e) {
+          fail('eval_error', [], '', String((e && (e.message || e)) || e).slice(0, 200));
+        }
+      })();
+    });
+  }
+
+  // ------------------------------------------------------------------
+  // Jalur cadangan: fetchSubscriptionAction POST (§2.1) — dipakai
+  // hanya bila in-page gagal. Server Action ini MATI di server
+  // (HTTP 409), jadi jangan jadikan jalur utama lagi.
+  // ------------------------------------------------------------------
+  function fetchQuotaPost() {
     var p = resolveSubscriptionActionId().then(function(actionId) {
       var ctrl = null, timer = null;
       var fetchP;
@@ -440,6 +696,16 @@ object TokenJs {
         throw err;
       });
     });
+    return p;
+  }
+
+  // Orkestrator (v1.0.30): in-page dulu (POST mati di server, 409),
+  // gagal -> POST lama, gagal -> DOM (di pemanggil). Dua panggilan
+  // bersamaan (auto-sync + "Cek token" manual) berbagi satu promise.
+  function fetchQuota() {
+    if (window.__museQuotaFetching && window.__museQuotaPromise) return window.__museQuotaPromise;
+    window.__museQuotaFetching = true;
+    var p = fetchQuotaInPage().catch(function() { return fetchQuotaPost(); });
     window.__museQuotaPromise = p.then(function(v) {
       window.__museQuotaFetching = false;
       return v;
@@ -630,10 +896,10 @@ object TokenJs {
   }
 
   // ------------------------------------------------------------------
-  // Entry point: SA dulu, gagal -> DOM (§2.4)
+  // Entry point: in-page dulu, gagal -> POST, gagal -> DOM (§2.4)
   // ------------------------------------------------------------------
   window.__museRequestTokenCheck = function() {
-    fetchQuotaDirect(true).then(function(parsed) {
+    fetchQuota().then(function(parsed) {
       deliverToken(parsed, isUsageDialogOpen());
     }).catch(function() {
       callTokenBridge('onTokenDomFallback', []);
@@ -646,7 +912,7 @@ object TokenJs {
     if (window.__museInitialSyncScheduled) return;
     window.__museInitialSyncScheduled = true;
     setTimeout(function() {
-      fetchQuotaDirect(false).then(function(parsed) {
+      fetchQuota().then(function(parsed) {
         deliverToken(parsed, isUsageDialogOpen());
       }).catch(function() {
         // Senyap: DOM fallback hanya lewat cek manual ("Cek token").

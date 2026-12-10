@@ -410,13 +410,19 @@ fun AccountCard(
                 } else {
                     "belum pernah"
                 }
+                val inPageText = if (account.tokenDiagnostic.isNotBlank()) {
+                    "\n\nJalur in-page (Turbopack): ${account.tokenDiagnostic}"
+                } else {
+                    ""
+                }
                 Text(
                     text = "Free: $freeText" +
                         "\nExtra mentah: $extraRaw" +
                         "\nExtra ter-parse: $extraParsed" +
                         "\nTerakhir dicek: $checkedText" +
-                        "\n\nKalau Extra tetap belum terbaca, kirim teks " +
-                        "mentah di atas supaya parser bisa diperbaiki.",
+                        inPageText +
+                        "\n\nKalau token tetap tidak berubah sesudah refresh, " +
+                        "kirim teks di atas supaya jalur pembacaannya bisa diperbaiki.",
                     style = MaterialTheme.typography.bodyMedium,
                 )
             },

@@ -110,8 +110,30 @@ class TokenBridge(
     }
 
     // ------------------------------------------------------------------
-    // @JavascriptInterface — persis audit §2.6 (4 method)
+    // @JavascriptInterface — audit §2.6 (4 method) + onTokenDiagnostic
+    // (v1.0.30: diagnostik jalur in-page — teks ringkas nama action +
+    // tahap + alasan, tanpa nilai sensitif).
     // ------------------------------------------------------------------
+
+    /**
+     * Diagnostik jalur in-page dari JS (`reportInPageDiag`). Disimpan
+     * ke [DashboardStore] tanpa mengubah nilai token yang tersimpan —
+     * dialog diagnostik dashboard membacanya lewat [TokenInfo].
+     */
+    @JavascriptInterface
+    fun onTokenDiagnostic(diag: String) {
+        mainHandler.post {
+            val clean = sanitizeTokenDiagnostic(diag)
+            if (clean.isBlank()) return@post
+            val stored = DashboardStore.getToken(appContext, slotId)
+            if (clean == stored.diagnostic) return@post
+            DashboardStore.saveToken(
+                appContext,
+                slotId,
+                stored.copy(diagnostic = clean),
+            )
+        }
+    }
 
     /**
      * Hasil pembacaan token. `remainingPct` di-coerce ke -1..100;
@@ -158,6 +180,7 @@ class TokenBridge(
                     extraText = extraText,
                     checkedAt = System.currentTimeMillis(),
                     planName = planName,
+                    diagnostic = stored.diagnostic,
                 )
                 saveIfChanged(merged, stored)
                 return@post
@@ -169,6 +192,7 @@ class TokenBridge(
                 extraText = extraText,
                 checkedAt = System.currentTimeMillis(),
                 planName = planName,
+                diagnostic = stored.diagnostic,
             )
             saveIfChanged(info, stored)
 
@@ -286,11 +310,44 @@ class TokenBridge(
             stage == "dom_menu_closed" ->
                 "Token tidak terbaca: menu Settings tertutup. " +
                     "Buka sendiri Settings → General."
+            stage.startsWith("inpage_") ->
+                "Token tidak terbaca (${inPageStageMessage(stage)}). " +
+                    "Buka sendiri Settings → General."
             stage.startsWith("sa_") ->
                 "Token tidak terbaca (Server Action gagal: $stage). " +
                     "Buka sendiri Settings → General."
             else ->
                 "Token tidak terbaca. Buka sendiri Settings → General."
+        }
+
+        /** Batas panjang teks diagnostik token yang disimpan (v1.0.30). */
+        const val MAX_TOKEN_DIAGNOSTIC_CHARS = 1500
+
+        /**
+         * Bersihkan teks diagnostik in-page sebelum disimpan: ratakan
+         * whitespace + potong. Pure — unit-testable.
+         */
+        fun sanitizeTokenDiagnostic(diag: String): String {
+            val flat = diag.replace(Regex("\\s+"), " ").trim()
+            return if (flat.length <= MAX_TOKEN_DIAGNOSTIC_CHARS) flat
+            else flat.take(MAX_TOKEN_DIAGNOSTIC_CHARS)
+        }
+
+        /**
+         * Alasan manusiawi per tahap gagal jalur in-page (v1.0.30).
+         * Pure — unit-testable.
+         */
+        fun inPageStageMessage(stage: String): String = when (stage) {
+            "inpage_no_turbopack" -> "halaman tidak memuat Turbopack"
+            "inpage_wrong_host" -> "tab tidak sedang di muse.ai"
+            "inpage_no_runtime" -> "runtime Turbopack tidak bisa diakses"
+            "inpage_no_action" -> "aksi langganan tidak ditemukan di halaman"
+            "inpage_no_call_path" -> "aksi ditemukan tapi tidak bisa dipanggil"
+            "inpage_call_failed" -> "pemanggilan aksi dari halaman gagal"
+            "inpage_no_quota_node" -> "aksi terpanggil tapi tanpa data langganan"
+            "inpage_timeout" -> "jalur in-page kehabisan waktu"
+            "inpage_eval_error" -> "evaluasi JS di halaman gagal"
+            else -> "jalur in-page gagal"
         }
     }
 }
