@@ -28,6 +28,22 @@ package com.masdien.musehub.core
  * menyerah di tiap fase, dan tahap `dom_ok`. Setiap nilai yang
  * disimpan mencatat asalnya (`__museQuotaOrigin`: in-page / post /
  * dom) — dikirim ke bridge sebagai argumen ke-6 `onTokenFound`.
+ * v1.0.33: Server Action DEFINITIF mati — screenshot v1.0.32
+ * (10 Des 19:53): pemindaian 0 nama action + `sa_try_406cd444` juga
+ * HTTP 409 + DOM mentok `dom_phase_0` dua kali. Perbaikan: diagnosis
+ * fase DOM 0 yang sebenarnya (`domPhase0Probe`: URL segmen pertama,
+ * judul, hitungan tiap selector entry + tombol + nav + dialog +
+ * panjang body) dilaporkan ke jejak; fase 0 memindai ulang teks
+ * halaman tiap tick (teks /settings bisa muncul belakangan saat
+ * hydrate) + kandidat entry `a[href*="/settings"]` dan
+ * `[data-testid*="setting"]`; fase 1–3 melaporkan probe ringkas saat
+ * deadline; Kotlin menavigasi WebView ke /settings bila fase 0 gagal
+ * (sekali per cek, hanya bila tab tidak aktif) dan mengembalikan tab
+ * sesudah cek — JS melewati SA bila flag `__museSkipSaCheck` disetel
+ * Kotlin sesudah halaman /settings dimuat. Pindaian RSC inline
+ * (self.__next_f) SENGAJA tidak dikejar: payload inline ter-escape
+ * sebagai string, jadi parseRscText (dibangun untuk stream RSC mentah
+ * dari POST) tidak berlaku langsung — tanpa bukti live, jangan tebak.
  * Jalur cadangan: DOM 4 fase, hanya bila in-page + POST gagal.
  *
  * Perilaku yang dijaga dari audit:
@@ -849,7 +865,17 @@ object TokenJs {
     // v1.0.32: cek baru dimulai — Kotlin mereset jejak diagnostik
     // (kecuali retry sesudah reload segar, yang satu cek logis).
     callTokenBridge('onTokenCheckStarted', []);
-    var p = fetchQuotaInPage().catch(function() { return fetchQuotaPost(); });
+    var p;
+    if (window.__museSkipSaCheck) {
+      // v1.0.33: halaman /settings sesudah navigasi Kotlin — Server
+      // Action sudah terbukti mati untuk kedua ID (409), jangan buang
+      // 10 dtk timeout in-page + rantai POST; langsung ke DOM
+      // (pemanggil menangkap reject ini lalu startDomCheck).
+      stage('sa_skipped_settings');
+      p = Promise.reject(new Error('sa_skipped'));
+    } else {
+      p = fetchQuotaInPage().catch(function() { return fetchQuotaPost(); });
+    }
     window.__museQuotaPromise = p.then(function(v) {
       window.__museQuotaFetching = false;
       return v;
@@ -1007,8 +1033,82 @@ object TokenJs {
   }
   window.__museParseSettingsQuotaText = parseSettingsQuotaText;
 
+  // v1.0.33: satu pintu pindai teks halaman — dialog Usage, lalu teks
+  // halaman pengaturan (pola ketat). Dipakai startDomCheck, tick fase
+  // 0, dan pindaian terakhir tiap fase — supaya ketiga tempat itu
+  // konsisten dan tidak ada yang tertinggal.
+  function scanPageForQuota() {
+    try {
+      var direct = parseUsageDialogText();
+      if (direct) return direct;
+      var bodyTxt = (document.body && (document.body.innerText || document.body.textContent)) || '';
+      return parseSettingsQuotaText(bodyTxt);
+    } catch (e) { return null; }
+  }
+
+  // v1.0.33: diagnosis fase DOM 0 yang sebenarnya — dilaporkan ke
+  // jejak (bukan ditebak): segmen pertama URL + judul halaman +
+  // hitungan tiap selector entry (total/terlihat) + tombol + nav +
+  // dialog + panjang body. Hanya nama selector + angka — TIDAK PERNAH
+  // menyalin teks halaman, cookie, atau token.
+  function countSel(sel) {
+    var all = qAll(sel), vis = 0;
+    for (var i = 0; i < all.length; i++) {
+      try {
+        var r = all[i].getBoundingClientRect();
+        if (r.width > 0 && r.height > 0) vis++;
+      } catch (e) {}
+    }
+    return all.length + '/' + vis;
+  }
+  function domPhase0Probe() {
+    var parts = [];
+    try {
+      var seg = '';
+      try { seg = (location.pathname || '/').split('/')[1] || ''; } catch (e2) {}
+      parts.push('url=' + (location.hostname || '?') + '/' + seg);
+    } catch (e) { parts.push('url=?'); }
+    try { parts.push('title=' + String(document.title || '').slice(0, 60)); } catch (e) {}
+    parts.push('dock-more=' + countSel('[data-testid="hatch-dock-more"]'));
+    parts.push('settings-btn=' + countSel('button[aria-label="Settings"], button[aria-label="設定"], button[aria-label="设置"]'));
+    parts.push('dock*=' + countSel('[data-testid*="dock"]'));
+    parts.push('more*=' + countSel('[data-testid*="more"]'));
+    parts.push('profile*=' + countSel('[data-testid*="profile"]'));
+    parts.push('settings-link=' + countSel('a[href*="/settings"], a[href*="settings"]'));
+    parts.push('buttons=' + countSel('button'));
+    parts.push('nav=' + countSel('nav, aside, [role="navigation"]'));
+    parts.push('dialog=' + countSel('[role="dialog"]'));
+    var bodyLen = 0;
+    try { bodyLen = ((document.body && (document.body.innerText || document.body.textContent)) || '').length; } catch (e) {}
+    parts.push('body=' + bodyLen + 'kar');
+    return 'dom0: ' + parts.join(' | ');
+  }
+  // v1.0.33: probe ringkas fase 1–3 saat deadline — apa yang dicari
+  // vs apa yang ditemukan (menu terbuka? tab ada? dialog ada?).
+  function domPhaseProbe(phase) {
+    if (phase === 1) return 'dom1: menu=' + qAll('[role="menu"], [role="menuitem"]').length + ' | buttons=' + qAll('button').length;
+    if (phase === 2) return 'dom2: tab=' + qAll('[role="tab"]').length + ' | buttons=' + qAll('button').length;
+    var dlg = qAll('[role="dialog"]').length;
+    var hasUsage = false;
+    try { hasUsage = /usage/i.test((document.body && (document.body.innerText || document.body.textContent)) || ''); } catch (e) {}
+    return 'dom3: dialog=' + dlg + ' | usage-teks=' + (hasUsage ? 'ya' : 'tidak');
+  }
+  function reportDomDiag(text) {
+    try { callTokenBridge('onTokenDiagnostic', [text]); } catch (e) {}
+  }
+
   function domPhaseTick(phase) {
     if (phase === 0) {
+      // v1.0.33: teks kuota bisa muncul belakangan (halaman /settings
+      // masih hydrate sesudah navigasi Kotlin) — pindai ulang tiap
+      // tick sebelum mengklik apa pun.
+      var tickParsed = scanPageForQuota();
+      if (tickParsed) {
+        stopDomCheck();
+        stage('dom_ok');
+        deliverToken(tickParsed, true, 'dom');
+        return true;
+      }
       // Fase 0: cari + klik pintu masuk Settings (8 dtk).
       var cands = [];
       var dockMore = document.querySelector('[data-testid="hatch-dock-more"]');
@@ -1026,6 +1126,9 @@ object TokenJs {
       });
       if (bottomBtns.length) cands.push(bottomBtns[0]);
       cands = cands.concat(qAll('[data-testid*="profile"], [aria-label*="rofil"], [aria-label*="Profile"]'));
+      // v1.0.33: tautan langsung ke /settings bila ada di halaman
+      // (sidebar/link) + testid setting apa pun.
+      cands = cands.concat(qAll('a[href*="/settings"], [data-testid*="setting"]'));
       var el = firstVisible(cands);
       if (el && press(el)) { runDomPhase(1); return false; }
       return false;
@@ -1081,19 +1184,25 @@ object TokenJs {
         // mungkin sudah menampilkan angka (mis. menu terbuka sendiri
         // atau user sedang di halaman pengaturan).
         var lastTry = null;
-        try {
-          lastTry = parseUsageDialogText() ||
-            parseSettingsQuotaText((document.body && (document.body.innerText || document.body.textContent)) || '');
-        } catch (e) {}
+        try { lastTry = scanPageForQuota(); } catch (e) {}
         if (lastTry) {
           window.__museQuotaOrigin = 'dom';
           stage('dom_ok');
           deliverToken(lastTry, true, 'dom');
           return;
         }
-        if (phase === 0) stage('dom_entry_missing');
-        else if (phase === 1 || phase === 2) stage('dom_menu_closed');
-        else stage('dom_dialog_no_data');
+        // v1.0.33: laporkan diagnosis fase yang gagal ke jejak —
+        // JANGAN menebak kenapa entry/menu/dialog hilang.
+        if (phase === 0) {
+          reportDomDiag(domPhase0Probe());
+          stage('dom_entry_missing');
+        } else if (phase === 1 || phase === 2) {
+          reportDomDiag(domPhaseProbe(phase));
+          stage('dom_menu_closed');
+        } else {
+          reportDomDiag(domPhaseProbe(phase));
+          stage('dom_dialog_no_data');
+        }
         window.__museDomRunning = false;
       }
     }, 400);
@@ -1105,8 +1214,7 @@ object TokenJs {
     // sebelum mengklik apa pun. Ini satu-satunya jalur yang TIDAK
     // bergantung pada Server Action sama sekali.
     try {
-      var direct = parseUsageDialogText() ||
-        parseSettingsQuotaText((document.body && (document.body.innerText || document.body.textContent)) || '');
+      var direct = scanPageForQuota();
       if (direct) {
         window.__museQuotaOrigin = 'dom';
         stage('dom_ok');

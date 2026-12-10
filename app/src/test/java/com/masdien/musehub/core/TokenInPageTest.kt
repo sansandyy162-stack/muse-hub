@@ -292,4 +292,72 @@ class TokenInPageTest {
         assertEquals("tidak diketahui", TokenBridge.originLabel(""))
         assertEquals("tidak diketahui", TokenBridge.originLabel("asal_tidak_dikenal"))
     }
+
+    // --- v1.0.33: diagnosis DOM fase 0 + navigasi /settings ---
+
+    @Test
+    fun domPhase0ProbePayloadPresent() {
+        val js = TokenJs.TOKEN_JS
+        listOf(
+            "domPhase0Probe",
+            "dom0: ' + parts.join(' | ')",
+            "scanPageForQuota",
+            "__museSkipSaCheck",
+            "sa_skipped_settings",
+            "a[href*=\"/settings\"]",
+            "reportDomDiag(domPhase0Probe())",
+        ).forEach { marker ->
+            assertTrue("TOKEN_JS harus memuat $marker", js.contains(marker))
+        }
+        assertTrue(
+            "fase 0 harus memindai ulang teks tiap tick (hydrate /settings)",
+            js.contains("var tickParsed = scanPageForQuota();"),
+        )
+        assertTrue(
+            "deadline fase 1/2/3 harus melaporkan probe ringkas",
+            js.contains("reportDomDiag(domPhaseProbe(phase));"),
+        )
+    }
+
+    @Test
+    fun isSettingsUrlCases() {
+        assertTrue(TokenBridge.isSettingsUrl("https://muse.ai/settings"))
+        assertTrue(TokenBridge.isSettingsUrl("https://muse.ai/settings/billing"))
+        assertTrue(TokenBridge.isSettingsUrl("https://muse.ai/settings?tab=usage"))
+        assertTrue(TokenBridge.isSettingsUrl("https://app.muse.ai/settings"))
+        assertFalse(TokenBridge.isSettingsUrl("https://muse.ai/"))
+        assertFalse(TokenBridge.isSettingsUrl("https://muse.ai"))
+        assertFalse(TokenBridge.isSettingsUrl("https://muse.ai/chat/abc123"))
+        assertFalse(TokenBridge.isSettingsUrl("https://muse.ai/setting"))
+        assertFalse(TokenBridge.isSettingsUrl("https://muse.ai/settingsx"))
+        assertFalse(TokenBridge.isSettingsUrl("https://evil.com/settings"))
+        assertFalse(TokenBridge.isSettingsUrl("https://muse.ai.evil.com/settings"))
+        assertFalse(TokenBridge.isSettingsUrl(""))
+        assertFalse(TokenBridge.isSettingsUrl("muse.ai/settings"))
+    }
+
+    @Test
+    fun decideSettingsNavigationCases() {
+        // Semua syarat terpenuhi -> navigasi.
+        assertTrue(TokenBridge.decideSettingsNavigation(false, false, false))
+        // Tab sedang aktif -> jangan pindah halaman user.
+        assertFalse(TokenBridge.decideSettingsNavigation(true, false, false))
+        // Sudah di /settings -> jangan navigasi berulang.
+        assertFalse(TokenBridge.decideSettingsNavigation(false, true, false))
+        // Sudah dicoba di cek ini -> max 1x per cek.
+        assertFalse(TokenBridge.decideSettingsNavigation(false, false, true))
+        // Semua penghalang sekaligus -> tetap jangan.
+        assertFalse(TokenBridge.decideSettingsNavigation(true, true, true))
+    }
+
+    @Test
+    fun traceCapacityCases() {
+        assertEquals("jejak menampung 12 baris (v1.0.33)", 12, TokenBridge.MAX_TRACE_LINES)
+        assertEquals("diagnostik menampung 2000 karakter (v1.0.33)", 2000, TokenBridge.MAX_TOKEN_DIAGNOSTIC_CHARS)
+        assertEquals(
+            "teks sepanjang batas tetap utuh",
+            TokenBridge.MAX_TOKEN_DIAGNOSTIC_CHARS,
+            TokenBridge.sanitizeTokenDiagnostic("x".repeat(3000)).length,
+        )
+    }
 }

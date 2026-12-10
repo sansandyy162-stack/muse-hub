@@ -29,6 +29,17 @@
 // 10. (v1.0.32) DOM sesudah timeout in-page: in-page timeout 10 dtk
 //     -> POST 409 -> DOM fallback; teks settings muncul belakangan
 //     di body -> pindaian terakhir fase 0 membaca angka, asal 'dom'.
+// 11. (v1.0.33) Diagnosis fase DOM 0: tidak ada entry Settings di
+//     halaman -> jejak memuat baris "dom0:" (url + title + hitungan
+//     tiap selector + body), tahap dom_entry_missing, token TIDAK
+//     terbaca (tanpa angka palsu).
+// 12. (v1.0.33) Halaman /settings sesudah navigasi Kotlin (flag
+//     __museSkipSaCheck): SA dilewati (tahap sa_skipped_settings,
+//     tanpa diag in-page, tanpa sa_try_*) -> DOM membaca teks
+//     settings langsung, asal 'dom'.
+// 13. (v1.0.33) Tick fase 0 memindai ulang teks: teks settings muncul
+//     belakangan (hydrate) -> tick fase 0 membacanya sebelum deadline
+//     8 dtk, tanpa dom_entry_missing.
 import fs from 'node:fs';
 import vm from 'node:vm';
 import path from 'node:path';
@@ -54,7 +65,9 @@ for (const s of ['fetchQuotaInPage', 'globalThis.TURBOPACK', 'createServerRefere
   'onTokenRequestFreshReload', 'parseSettingsQuotaText', '__museParseSettingsQuotaText',
   '__museReloadInfo', 'pageAgeText', 'bundleTag',
   'FALLBACK_SUB_ACTION_ID', 'noteTriedId', 'postWithId', 'dom_ok',
-  '__museQuotaOrigin', 'onTokenCheckStarted']) {
+  '__museQuotaOrigin', 'onTokenCheckStarted', '__museSkipSaCheck',
+  'sa_skipped_settings', 'domPhase0Probe', 'dom0: ', 'scanPageForQuota',
+  'a[href*="/settings"]']) {
   check(`payload memuat ${s}`, TOKEN_JS.includes(s));
 }
 for (const s of ['localStorage', 'sessionStorage', 'document.cookie']) {
@@ -93,7 +106,7 @@ function makeSandbox({ turbopack, fetchImpl }) {
   };
   const sandbox = {
     console,
-    location: { hostname: 'muse.ai' },
+    location: { hostname: 'muse.ai', pathname: '/' },
     document: {
       title: '',
       querySelector: () => null,
@@ -472,6 +485,79 @@ function mockCallServerReject(sandbox, hexId, actionName, errMsg) {
   check('sk10: DOM fallback berjalan (onTokenDomFallback)',
     calls.onTokenDomFallback.length > 0);
   check('sk10: tahap dom_ok dilaporkan',
+    calls.onTokenStage.includes('dom_ok'), `tahap: ${calls.onTokenStage.join(',')}`);
+}
+
+// --- Skenario 11 (v1.0.33): diagnosis fase DOM 0 ---
+{
+  const { sandbox, calls } = makeSandbox({
+    fetchImpl: () => Promise.resolve({ ok: false, status: 409, text: async () => '' }),
+  });
+  // Tanpa Turbopack + tanpa entry Settings di halaman (querySelectorAll
+  // selalu []): DOM mentok fase 0 seperti screenshot user 10 Des 19:53.
+  loadTokenJs(sandbox);
+  vm.runInContext('window.__museRequestTokenCheck()', sandbox);
+  const gotMissing = await waitFor(() => calls.onTokenStage.includes('dom_entry_missing'), 20000);
+  check('sk11: DOM mentok fase 0 (dom_entry_missing)', gotMissing,
+    `tahap: ${calls.onTokenStage.join(',')}`);
+  check('sk11: jejak memuat baris dom0: dengan url + probe',
+    calls.onTokenDiagnostic.some((t) => t.startsWith('dom0:') && t.includes('url=muse.ai/')
+      && t.includes('dock-more=0/0') && t.includes('settings-btn=0/0')
+      && t.includes('buttons=0/0') && t.includes('body=0kar')),
+    `diag: ${calls.onTokenDiagnostic.join(' || ')}`);
+  check('sk11: token TIDAK terbaca (tanpa angka palsu)', calls.onTokenFound.length === 0);
+}
+
+// --- Skenario 12 (v1.0.33): halaman /settings sesudah navigasi Kotlin ---
+{
+  const SETTINGS_TEXT = 'Token usage this week\n42% used\nResets on Dec 11, 2026\nAdditional usage\n1% used (30M tokens left)';
+  const { sandbox, calls } = makeSandbox({
+    fetchImpl: () => Promise.resolve({ ok: false, status: 409, text: async () => '' }),
+  });
+  sandbox.location.pathname = '/settings';
+  sandbox.document.body.innerText = SETTINGS_TEXT;
+  // Flag yang disetel Kotlin sesudah halaman /settings dimuat.
+  sandbox.__museSkipSaCheck = true;
+  loadTokenJs(sandbox);
+  vm.runInContext('window.__museRequestTokenCheck()', sandbox);
+  const got = await waitFor(() => calls.onTokenFound.length > 0);
+  check('sk12: token terbaca dari teks /settings (SA dilewati)', got);
+  if (got) {
+    const a = calls.onTokenFound[0];
+    check('sk12: sisa free 58%', a[0] === 58, `dapat ${a[0]}`);
+    check('sk12: extraText dari teks settings', a[2] === '1% used (30M tokens left)', `dapat ${a[2]}`);
+    check('sk12: asal nilai dom', a[5] === 'dom', `dapat ${a[5]}`);
+  }
+  check('sk12: tahap sa_skipped_settings dilaporkan',
+    calls.onTokenStage.includes('sa_skipped_settings'), `tahap: ${calls.onTokenStage.join(',')}`);
+  check('sk12: in-page TIDAK dijalankan (tanpa diag in-page)',
+    !calls.onTokenDiagnostic.some((t) => t.startsWith('in-page:')));
+  check('sk12: POST TIDAK dijalankan (tanpa tahap sa_try_*)',
+    !calls.onTokenStage.some((s) => s.startsWith('sa_try_')));
+  check('sk12: DOM fallback berjalan (onTokenDomFallback)',
+    calls.onTokenDomFallback.length > 0);
+}
+
+// --- Skenario 13 (v1.0.33): tick fase 0 memindai ulang teks yang muncul belakangan ---
+{
+  const SETTINGS_TEXT = 'Token usage this week\n42% used\nResets on Dec 11, 2026\nAdditional usage\n1% used (30M tokens left)';
+  const { sandbox, calls } = makeSandbox({
+    fetchImpl: () => Promise.resolve({ ok: false, status: 409, text: async () => '' }),
+  });
+  sandbox.__museSkipSaCheck = true;
+  loadTokenJs(sandbox);
+  // Teks settings muncul belakangan (hydrate halaman /settings).
+  setTimeout(() => { sandbox.document.body.innerText = SETTINGS_TEXT; }, 2000);
+  vm.runInContext('window.__museRequestTokenCheck()', sandbox);
+  const got = await waitFor(() => calls.onTokenFound.length > 0, 10000);
+  check('sk13: token terbaca via tick fase 0 sesudah teks muncul', got);
+  if (got) {
+    check('sk13: sisa free 58%', calls.onTokenFound[0][0] === 58);
+    check('sk13: asal nilai dom', calls.onTokenFound[0][5] === 'dom');
+  }
+  check('sk13: tanpa dom_entry_missing (fase 0 berhasil sebelum deadline)',
+    !calls.onTokenStage.includes('dom_entry_missing'), `tahap: ${calls.onTokenStage.join(',')}`);
+  check('sk13: tahap dom_ok dilaporkan',
     calls.onTokenStage.includes('dom_ok'), `tahap: ${calls.onTokenStage.join(',')}`);
 }
 

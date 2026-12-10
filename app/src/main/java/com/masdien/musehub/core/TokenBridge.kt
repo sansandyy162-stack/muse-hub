@@ -74,6 +74,30 @@ import org.json.JSONObject
  *   retry sesudah reload segar). Setiap nilai tersimpan mencatat
  *   asalnya (`TokenInfo.origin`: in-page / post / dom).
  *
+ * v1.0.33 — Server Action DEFINITIF mati + DOM mentok fase 0:
+ * - Screenshot v1.0.32 (10 Des 19:53): pemindaian 0 nama action +
+ *   `sa_try_406cd444` juga HTTP 409 + DOM mentok `dom_phase_0` dua
+ *   kali. Satu-satunya jalur tersisa adalah DOM — dan fase 0-nya
+ *   tidak pernah lolos entry.
+ * - Bila fase 0 gagal ([onTokenStage] menerima `dom_entry_missing`),
+ *   [navigateToSettingsForTokenCheck] menavigasi WebView akun ke
+ *   `/settings` SELAMA cek ini (sekali per cek, hanya bila tab TIDAK
+ *   sedang aktif, dan tidak bila sudah di /settings). Sesudah halaman
+ *   /settings dimuat ([notePageLoaded]), JS dilewati SA-nya
+ *   (`window.__museSkipSaCheck`, tanpa buang 10 dtk timeout in-page)
+ *   dan cek diulang — pindaian teks /settings langsung yang bekerja.
+ *   Sesudah cek selesai (sukses via [onTokenFound] atau gagal
+ *   terminal), [restoreAfterSettingsCheck] mengembalikan tab ke
+ *   halaman chat via `goBack()` (hanya bila URL masih /settings).
+ * - JS melaporkan diagnosis fase 0 yang sebenarnya ke jejak
+ *   (`dom0: url + title + hitungan selector + body`) — keputusan
+ *   perbaikan DOM berikutnya dibaca dari jejak itu, bukan ditebak.
+ * - Keputusan v1.0.31 yang menolak navigasi paksa ke /settings
+ *   DIEVALUASI ULANG di sini: klik-klik 4 fase memang tidak bisa
+ *   mencapai UI Usage karena entry-nya hilang (dom_phase_0 dua kali),
+ *   jadi navigasi langsung adalah jalurnya — dengan pengaman tab
+ *   aktif + sekali per cek + kembali sesudah cek.
+ *
  * Semua callback `@JavascriptInterface` jalan di thread JS WebView,
  * bukan main thread — semua kerja di sini di-post ke main thread.
  */
@@ -110,6 +134,16 @@ class TokenBridge(
     private var reloadAttemptedThisCheck: Boolean = false
     private var lastReloadAtMs: Long = 0L
     private var reloadCacheBypassActive: Boolean = false
+    /** Navigasi ke /settings untuk cek token sedang menunggu (v1.0.33). */
+    private var pendingSettingsCheck: Boolean = false
+    /** Navigasi /settings sudah dicoba di cek ini (max 1x per cek). */
+    private var settingsNavAttemptedThisCheck: Boolean = false
+    /** Navigasi /settings aktif — tab perlu dikembalikan sesudah cek. */
+    private var settingsNavActive: Boolean = false
+    /** Retry sesudah navigasi /settings adalah SATU cek logis (v1.0.33):
+     *  jejak TIDAK direset saat cek ulang itu dimulai (mirip retry
+     *  sesudah reload segar via [reloadAttemptedThisCheck]). */
+    private var keepTraceForRetry: Boolean = false
 
     /**
      * Jejak cek token terakhir (v1.0.32): baris-baris in-page + POST +
@@ -160,6 +194,18 @@ class TokenBridge(
                 setReloadInfoMarker("reload: ya (umur halaman: $preReloadPageAgeText)")
                 mainHandler.postDelayed({ requestTokenCheckInternal(0) }, 1000L)
             }
+            // v1.0.33: halaman /settings selesai dimuat sesudah navigasi
+            // cek token — lewati SA (sudah terbukti mati dua ID) supaya
+            // cek langsung ke DOM teks /settings; cek diulang otomatis
+            // sesudah halaman hydrate (flag disetel SEBELUM auto-sync
+            // 1,5 dtk, jadi auto-sync pun melewati SA).
+            if (pendingSettingsCheck) {
+                pendingSettingsCheck = false
+                try {
+                    webView?.evaluateJavascript("window.__museSkipSaCheck = true;", null)
+                } catch (e: Exception) { /* abaikan */ }
+                mainHandler.postDelayed({ requestTokenCheckInternal(0) }, 1000L)
+            }
         }
     }
 
@@ -186,6 +232,8 @@ class TokenBridge(
     fun requestTokenCheck() {
         mainHandler.post {
             reloadAttemptedThisCheck = false
+            settingsNavAttemptedThisCheck = false
+            keepTraceForRetry = false
             // v1.0.32: cek baru = jejak baru.
             diagTrace.clear()
             requestTokenCheckInternal(attempt = 0)
@@ -306,6 +354,8 @@ class TokenBridge(
                     origin = origin.ifBlank { stored.origin },
                 )
                 saveIfChanged(merged, stored)
+                // v1.0.33: nilai (parsial) terbaca di /settings → tab kembali ke chat.
+                restoreAfterSettingsCheck()
                 return@post
             }
 
@@ -328,15 +378,19 @@ class TokenBridge(
                 else "Token $name: sisa $pct%"
                 Toast.makeText(appContext, msg, Toast.LENGTH_SHORT).show()
             }
+            // v1.0.33: token terbaca di /settings → tab kembali ke chat.
+            restoreAfterSettingsCheck()
         }
     }
 
     /** Cek token baru dimulai (JS) — jejak direset, kecuali retry
-     *  sesudah reload segar (satu cek logis dengan cek sebelumnya). */
+     *  sesudah reload segar atau navigasi /settings (satu cek logis
+     *  dengan cek sebelumnya). */
     @JavascriptInterface
     fun onTokenCheckStarted() {
         mainHandler.post {
-            if (!reloadAttemptedThisCheck) diagTrace.clear()
+            if (!reloadAttemptedThisCheck && !keepTraceForRetry) diagTrace.clear()
+            keepTraceForRetry = false
         }
     }
 
@@ -349,6 +403,22 @@ class TokenBridge(
             // sudah dibawa baris diagnostik in-page sendiri).
             if (stage.startsWith("sa_") || stage.startsWith("dom_")) {
                 pushTraceLine("tahap: $stage")
+            }
+            // v1.0.33: DOM mentok fase 0 (entry Settings tidak ketemu)
+            // → coba baca kuota langsung dari /settings. Navigasi
+            // sekali per cek, hanya bila tab tidak aktif; bila
+            // navigasi TIDAK terjadi dan tab sedang di /settings,
+            // berarti cek terminal di halaman /settings itu sendiri →
+            // kembalikan tab ke chat.
+            if (stage == "dom_entry_missing") {
+                val navigated = navigateToSettingsForTokenCheck()
+                if (!navigated && settingsNavActive) {
+                    restoreAfterSettingsCheck()
+                }
+            } else if (settingsNavActive &&
+                (stage == "dom_menu_closed" || stage == "dom_dialog_no_data")
+            ) {
+                restoreAfterSettingsCheck()
             }
         }
     }
@@ -408,7 +478,7 @@ class TokenBridge(
         if (clean.isBlank()) return
         if (diagTrace.lastOrNull() == clean) return
         diagTrace.addLast(clean)
-        while (diagTrace.size > 8) diagTrace.removeFirst()
+        while (diagTrace.size > MAX_TRACE_LINES) diagTrace.removeFirst()
         storeTrace()
     }
 
@@ -480,6 +550,63 @@ class TokenBridge(
                 "window.__museReloadInfo = ${JSONObject.quote(info)};",
                 null,
             )
+        } catch (e: Exception) { /* abaikan */ }
+    }
+
+    /**
+     * v1.0.33: navigasi ke /settings untuk cek token — DOM 4 fase
+     * mentok di fase 0 (entry Settings tidak ketemu di halaman chat),
+     * jadi baca kuota langsung dari halaman pengaturannya. Hanya bila
+     * tab TIDAK sedang aktif (user bisa kehilangan draf chat bila
+     * halamannya pindah mendadak), belum dicoba di cek ini, dan belum
+     * di /settings. True = navigasi dimulai (cek diulang sesudah load
+     * via [notePageLoaded]); false = lanjut tanpa navigasi.
+     */
+    private fun navigateToSettingsForTokenCheck(): Boolean {
+        val wv = webView ?: return false
+        val url = wv.url.orEmpty()
+        if (!decideSettingsNavigation(isForeground(), isSettingsUrl(url), settingsNavAttemptedThisCheck)) {
+            when {
+                isForeground() -> pushTraceLine("navigasi /settings dilewati — tab sedang aktif")
+                isSettingsUrl(url) -> pushTraceLine("navigasi /settings dilewati — sudah di /settings")
+                settingsNavAttemptedThisCheck -> pushTraceLine("navigasi /settings dilewati — sudah dicoba di cek ini")
+            }
+            return false
+        }
+        return try {
+            settingsNavAttemptedThisCheck = true
+            settingsNavActive = true
+            pendingSettingsCheck = true
+            keepTraceForRetry = true
+            pushTraceLine("navigasi /settings: ya")
+            wv.loadUrl("https://muse.ai/settings")
+            true
+        } catch (e: Exception) {
+            settingsNavActive = false
+            pendingSettingsCheck = false
+            pushTraceLine("navigasi /settings gagal")
+            false
+        }
+    }
+
+    /**
+     * v1.0.33: kembalikan tab ke halaman chat sesudah cek di /settings
+     * selesai. Hanya bila navigasi /settings aktif DAN URL masih di
+     * /settings (user belum pindah sendiri) — `goBack()` mengembalikan
+     * halaman chat dari riwayat. Sekali panggil = flag mati, jadi
+     * pemanggilan ganda aman.
+     */
+    private fun restoreAfterSettingsCheck() {
+        val wv = webView ?: return
+        if (!settingsNavActive) return
+        settingsNavActive = false
+        val url = wv.url.orEmpty()
+        if (!isSettingsUrl(url)) return
+        try {
+            if (wv.canGoBack()) {
+                pushTraceLine("kembali ke chat sesudah cek /settings")
+                wv.goBack()
+            }
         } catch (e: Exception) { /* abaikan */ }
     }
 
@@ -556,8 +683,11 @@ class TokenBridge(
                 "Token tidak terbaca. Buka sendiri Settings → General."
         }
 
-        /** Batas panjang teks diagnostik token yang disimpan (v1.0.30). */
-        const val MAX_TOKEN_DIAGNOSTIC_CHARS = 1500
+        /** Batas panjang teks diagnostik token yang disimpan (v1.0.30; v1.0.33: 2000 — jejak kini memuat probe fase DOM 0 + navigasi /settings). */
+        const val MAX_TOKEN_DIAGNOSTIC_CHARS = 2000
+
+        /** Max baris jejak cek token yang disimpan (v1.0.32: 8; v1.0.33: 12 — jejak kini memuat probe fase DOM 0 + navigasi /settings). */
+        const val MAX_TRACE_LINES = 12
 
         /** Halaman dianggap basi bila dimuat lebih dari ini (v1.0.31). */
         const val PAGE_STALE_MS = 30L * 60L * 1000L
@@ -609,6 +739,33 @@ class TokenBridge(
             return if (flat.length <= MAX_TOKEN_DIAGNOSTIC_CHARS) flat
             else flat.take(MAX_TOKEN_DIAGNOSTIC_CHARS)
         }
+
+        /**
+         * True bila URL adalah halaman pengaturan muse.ai (v1.0.33) —
+         * pure, unit-testable. Host harus muse.ai; path harus
+         * `/settings` (boleh sub-path / query). Dipakai supaya
+         * navigasi /settings tidak berulang saat sudah di sana.
+         */
+        fun isSettingsUrl(url: String): Boolean {
+            val lower = url.lowercase()
+            val afterScheme = lower.substringAfter("://", "")
+            if (afterScheme.isEmpty() || afterScheme == lower) return false
+            val host = afterScheme.substringBefore("/", "")
+            if (host != "muse.ai" && !host.endsWith(".muse.ai")) return false
+            val path = afterScheme.substringAfter("/", "")
+            return path == "settings" || path.startsWith("settings/") || path.startsWith("settings?")
+        }
+
+        /**
+         * Keputusan navigasi ke /settings untuk cek token (v1.0.33) —
+         * pure, unit-testable. True hanya bila tab TIDAK sedang aktif,
+         * belum di /settings, dan belum dicoba di cek ini.
+         */
+        fun decideSettingsNavigation(
+            foreground: Boolean,
+            alreadyOnSettings: Boolean,
+            attempted: Boolean,
+        ): Boolean = !foreground && !alreadyOnSettings && !attempted
 
         /**
          * Label manusiawi asal nilai token (v1.0.32) — pure.
