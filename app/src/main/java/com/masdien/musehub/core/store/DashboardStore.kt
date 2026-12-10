@@ -70,8 +70,12 @@ object DashboardStore {
         val checkedAt: Long = 0L,
         val planName: String = "",
         /** Diagnostik jalur in-page terakhir (v1.0.30) — teks ringkas
-         *  nama action + tahap + alasan, tanpa nilai sensitif. */
+         *  nama action + tahap + alasan, tanpa nilai sensitif.
+         *  v1.0.32: jejak lengkap cek terakhir (in-page + POST + DOM). */
         val diagnostic: String = "",
+        /** Jalur yang berhasil membaca nilai ini (v1.0.32): 'in-page'
+         *  / 'post' / 'dom'; "" = tidak diketahui (data lama). */
+        val origin: String = "",
     )
 
     private fun tokenFile(context: Context, slotId: String) =
@@ -84,6 +88,7 @@ object DashboardStore {
         put("checkedAt", t.checkedAt)
         put("planName", t.planName)
         put("diagnostic", t.diagnostic)
+        put("origin", t.origin)
     }.toString()
 
     private fun tokenFromJson(s: String): TokenInfo? = try {
@@ -95,12 +100,13 @@ object DashboardStore {
             checkedAt = j.optLong("checkedAt", 0L),
             planName = j.optString("planName", ""),
             diagnostic = j.optString("diagnostic", ""),
+            origin = j.optString("origin", ""),
         )
     } catch (e: Exception) {
         null
     }
 
-    /** Format pipe lama (prefs) — "remainingPct|resetText|extraText|checkedAt|planName|diagnostic". */
+    /** Format pipe lama (prefs) — "remainingPct|resetText|extraText|checkedAt|planName|diagnostic|origin". */
     private fun tokenToPipe(t: TokenInfo): String =
         listOf(
             t.remainingPct.toString(),
@@ -109,6 +115,7 @@ object DashboardStore {
             t.checkedAt.toString(),
             t.planName.replace("|", "/"),
             t.diagnostic.replace("|", "/"),
+            t.origin.replace("|", "/"),
         ).joinToString("|")
 
     private fun tokenFromPipe(s: String): TokenInfo? = try {
@@ -120,6 +127,7 @@ object DashboardStore {
             checkedAt = p[3].toLongOrNull() ?: 0L,
             planName = if (p.size > 4) p[4] else "",
             diagnostic = if (p.size > 5) p[5] else "",
+            origin = if (p.size > 6) p[6] else "",
         )
     } catch (e: Exception) {
         null

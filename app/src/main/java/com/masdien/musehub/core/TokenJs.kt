@@ -18,6 +18,16 @@ package com.masdien.musehub.core
  * + fallback DOM baca teks halaman pengaturan
  * (`parseSettingsQuotaText`, tanpa klik) + diagnostik umur halaman,
  * tag bundle, info reload, dan ID action yang dipakai.
+ * v1.0.32: ID fallback lama v1.0.21 (`406cd444...`, terakhir berhasil
+ * baca 7 Des) dicoba EKSPLISIT — in-page sebagai kandidat kedua
+ * sesudah default 40e0249e yang mati, dan POST sebagai kandidat kedua
+ * sesudah ID hasil resolusi runtime. Pemindaian 0 nama action
+ * dilaporkan eksplisit (`pemindaian: 0 nama action`) + jejak semua ID
+ * yang dicoba (`dicoba: id=hasil`). DOM 4 fase diperkuat: pindai
+ * langsung teks halaman dulu (tanpa klik), pindaian terakhir sebelum
+ * menyerah di tiap fase, dan tahap `dom_ok`. Setiap nilai yang
+ * disimpan mencatat asalnya (`__museQuotaOrigin`: in-page / post /
+ * dom) — dikirim ke bridge sebagai argumen ke-6 `onTokenFound`.
  * Jalur cadangan: DOM 4 fase, hanya bila in-page + POST gagal.
  *
  * Perilaku yang dijaga dari audit:
@@ -47,10 +57,14 @@ package com.masdien.musehub.core
  *
  * Kontrak bridge yang dipakai JS ini:
  * - `MuseTokenBridge.onTokenFound(remainingPct, resetText, extraText,
- *   isUsagePage, planName)` / `.onTokenStage(stage)` /
+ *   isUsagePage, planName, origin)` — origin v1.0.32: 'in-page' /
+ *   'post' / 'dom', asal nilai yang disimpan (dialog menampilkan
+ *   sumbernya) / `.onTokenStage(stage)` /
  *   `.onTokenCheckSucceeded()` / `.onTokenDomFallback()` /
  *   `.onTokenDiagnostic(diagText)` (TokenBridge; diagnostik in-page
- *   v1.0.30 — teks ringkas nama action + tahap + alasan, tanpa nilai).
+ *   v1.0.30 — teks ringkas nama action + tahap + alasan, tanpa nilai)
+ *   / `.onTokenCheckStarted()` (v1.0.32 — reset jejak per cek) /
+ *   `.onTokenRequestFreshReload()` (v1.0.31 — minta reload segar).
  * - `MuseAccountBridge.onSessionStatus(vmState, vmName, expired)` /
  *   `.onDetectedName(name)` / `.onAvatarFound(url)` — bridge ini
  *   BELUM ada di Muse Hub saat file ini ditulis; semua pemanggilan
@@ -454,10 +468,31 @@ object TokenJs {
   var INPAGE_TIMEOUT_MS = 10000;
   var INPAGE_DEFAULT_ACTION_ID = '40e0249eeae158685b6a8d0c3b203f53dd4f2c7d63';
 
+  // v1.0.32: jejak ID action yang dicoba (8 hex pertama + hasil) —
+  // supaya diagnostik menunjukkan SEMUA kandidat, bukan hanya ID
+  // terakhir. Diisi jalur in-page + POST; dibaca inPageDiagText.
+  // Asal nilai yang disimpan: 'in-page' / 'post' / 'dom' — dikirim
+  // ke bridge sebagai argumen ke-6 onTokenFound (deliverToken).
+  var TRIED_IDS = [];
+  function noteTriedId(id, result) {
+    try {
+      var shortId = String(id || '').slice(0, 8) || '?';
+      var entry = shortId + '=' + result;
+      if (TRIED_IDS.indexOf(entry) === -1) TRIED_IDS.push(entry);
+      if (TRIED_IDS.length > 6) TRIED_IDS = TRIED_IDS.slice(-6);
+    } catch (e) {}
+  }
+
   function inPageDiagText(stage, names, via, err) {
     var t = 'in-page: ' + stage;
     if (via) t += ' via=' + via;
     if (names && names.length) t += ' | aksi: ' + names.slice(0, 8).join(', ');
+    // v1.0.32: jumlah nama action dari pemindaian — 0 pun dilaporkan
+    // eksplisit, supaya "pemindaian tidak menemukan apa pun" terlihat
+    // (bukti screenshot v1.0.31: reload sudah terjadi tapi ID tetap
+    // 40e0249e = pemindaian tidak pernah menemukan action).
+    t += ' | pemindaian: ' + ((names && names.length) || 0) + ' nama action';
+    if (TRIED_IDS.length) t += ' | dicoba: ' + TRIED_IDS.join(', ');
     // v1.0.31: ID action yang dipakai (8 hex pertama — cukup untuk
     // membedakan ID sebelum/sesudah reload), umur halaman, tag bundle,
     // dan info reload dari Kotlin (window.__museReloadInfo).
@@ -513,6 +548,9 @@ object TokenJs {
       function fail(stage, names, via, err) {
         if (done) return; done = true;
         clearTimeout(timer);
+        // v1.0.32: bila timeout saat pemanggilan berjalan, catat ID
+        // yang sedang dicoba sebagai 'timeout' (jejak, bukan kosong).
+        if (stage === 'timeout' && window.__museUsedActionId) noteTriedId(window.__museUsedActionId, 'timeout');
         // v1.0.31: pemanggilan ditolak "not found" = ID action di
         // bundle halaman ini tidak dikenal server — minta Kotlin
         // reload segar (bypass cache) lalu cek ulang otomatis.
@@ -528,6 +566,8 @@ object TokenJs {
       function ok(parsed, names, via) {
         if (done) return; done = true;
         clearTimeout(timer);
+        // v1.0.32: nilai ini berasal dari jalur in-page.
+        window.__museQuotaOrigin = 'in-page';
         reportInPageDiag('ok', names || [], via || '', '');
         resolve(parsed);
       }
@@ -655,6 +695,8 @@ object TokenJs {
                 // gagal pun memuat ID yang dicoba, bukan kosong.
                 if (subId) window.__museUsedActionId = subId;
                 await tryCall(fn, { includeAgreement: true });
+                // v1.0.32: jejak hasil pemanggilan modul.
+                if (subId) noteTriedId(subId, called ? 'ok' : 'gagal');
                 if (called) { via = 'module'; }
               }
             } catch (e) { callErr = String((e && (e.message || e)) || e).slice(0, 200); }
@@ -686,16 +728,23 @@ object TokenJs {
                 if (tryIds.indexOf(a.id) !== -1) continue;
                 if (/subscription|quota|usage/i.test(a.name)) tryIds.push(a.id);
               }
+              // v1.0.32: ID default mati (40e0249e, port Windows)
+              // JANGAN jadi satu-satunya kandidat tanpa jejak; bila
+              // pemindaian tidak menemukan action apa pun, coba
+              // default + ID fallback lama v1.0.21 (406cd444) — ID
+              // yang terakhir berhasil membaca token (7 Des).
               if (tryIds.length === 0) tryIds.push(INPAGE_DEFAULT_ACTION_ID);
+              if (tryIds.indexOf(FALLBACK_SUB_ACTION_ID) === -1) tryIds.push(FALLBACK_SUB_ACTION_ID);
               for (var ti = 0; ti < tryIds.length; ti++) {
                 var id = tryIds[ti];
                 // v1.0.31: catat ID saat DICOBA (lihat jalur module).
                 window.__museUsedActionId = id;
                 await tryCall(function(arg) { return callServerFn(id, [arg]); }, { includeAgreement: true });
-                if (!called) continue;
+                if (!called) { noteTriedId(id, 'gagal'); continue; }
                 var nodeCheck = null;
                 try { nodeCheck = findInPageSubNode(res, 0); } catch (e3) {}
-                if (nodeCheck) { via = 'callserver'; break; }
+                if (nodeCheck) { noteTriedId(id, 'ok'); via = 'callserver'; break; }
+                noteTriedId(id, 'tanpa-data');
                 called = false; res = null; callErr = '';
               }
             }
@@ -721,56 +770,74 @@ object TokenJs {
   // Jalur cadangan: fetchSubscriptionAction POST (§2.1) — dipakai
   // hanya bila in-page gagal. Server Action ini MATI di server
   // (HTTP 409), jadi jangan jadikan jalur utama lagi.
+  // v1.0.32: POST mencoba RANTAI kandidat — ID hasil resolusi
+  // runtime dulu, lalu ID fallback lama v1.0.21 (406cd444). Satu ID
+  // mati (40e0249e) tidak boleh menghentikan seluruh rantai.
   // ------------------------------------------------------------------
-  function fetchQuotaPost() {
-    var p = resolveSubscriptionActionId().then(function(actionId) {
-      var ctrl = null, timer = null;
-      var fetchP;
-      try {
-        if (typeof AbortController !== 'undefined') {
-          ctrl = new AbortController();
-          timer = setTimeout(function() { try { ctrl.abort(); } catch (e) {} }, SA_TIMEOUT_MS);
-        }
-        fetchP = rawFetch('/', {
-          method: 'POST',
-          credentials: 'include',
-          headers: {
-            'Accept': 'text/x-component',
-            'Content-Type': 'text/plain;charset=UTF-8',
-            'Next-Action': actionId
-          },
-          body: JSON.stringify([{ includeAgreement: false }]),
-          signal: ctrl ? ctrl.signal : undefined
-        });
-      } catch (e) {
-        fetchP = Promise.reject(e);
+  function postWithId(actionId) {
+    // v1.0.32: jejak ID yang dicoba lewat POST (tahap sa_try_*).
+    stage('sa_try_' + String(actionId).slice(0, 8));
+    var ctrl = null, timer = null;
+    var fetchP;
+    try {
+      if (typeof AbortController !== 'undefined') {
+        ctrl = new AbortController();
+        timer = setTimeout(function() { try { ctrl.abort(); } catch (e) {} }, SA_TIMEOUT_MS);
       }
-      var timeoutP = new Promise(function(_, rej) {
-        setTimeout(function() { rej(new Error('sa_timeout')); }, SA_TIMEOUT_MS);
+      fetchP = rawFetch('/', {
+        method: 'POST',
+        credentials: 'include',
+        headers: {
+          'Accept': 'text/x-component',
+          'Content-Type': 'text/plain;charset=UTF-8',
+          'Next-Action': actionId
+        },
+        body: JSON.stringify([{ includeAgreement: false }]),
+        signal: ctrl ? ctrl.signal : undefined
       });
-      return Promise.race([fetchP, timeoutP]).then(function(res) {
-        if (timer) clearTimeout(timer);
-        if (!res || !res.ok) {
-          stage('sa_http_' + (res ? res.status : 0));
-          throw new Error('sa_http');
-        }
-        return res.text();
-      }).then(function(text) {
-        var sub = parseRscText(text);
-        if (!sub) { stage('sa_no_subscription'); throw new Error('sa_no_subscription'); }
-        var parsed = parseSubscriptionObject(sub);
-        if (!parsed) { stage('sa_no_subscription'); throw new Error('sa_no_subscription'); }
-        stage('sa_ok');
-        return parsed;
-      }).catch(function(err) {
-        if (timer) clearTimeout(timer);
-        if (err && err.message === 'sa_timeout') stage('sa_timeout');
-        else if (err && err.name === 'AbortError') stage('sa_timeout');
-        else if (err && err.message && err.message.indexOf('sa_') !== 0) stage('sa_fetch_error');
-        throw err;
-      });
+    } catch (e) {
+      fetchP = Promise.reject(e);
+    }
+    var timeoutP = new Promise(function(_, rej) {
+      setTimeout(function() { rej(new Error('sa_timeout')); }, SA_TIMEOUT_MS);
     });
-    return p;
+    return Promise.race([fetchP, timeoutP]).then(function(res) {
+      if (timer) clearTimeout(timer);
+      if (!res || !res.ok) {
+        noteTriedId(actionId, 'post-gagal');
+        stage('sa_http_' + (res ? res.status : 0));
+        throw new Error('sa_http');
+      }
+      return res.text();
+    }).then(function(text) {
+      var sub = parseRscText(text);
+      if (!sub) { noteTriedId(actionId, 'post-tanpa-data'); stage('sa_no_subscription'); throw new Error('sa_no_subscription'); }
+      var parsed = parseSubscriptionObject(sub);
+      if (!parsed) { noteTriedId(actionId, 'post-tanpa-data'); stage('sa_no_subscription'); throw new Error('sa_no_subscription'); }
+      // v1.0.32: nilai ini berasal dari jalur POST.
+      window.__museQuotaOrigin = 'post';
+      noteTriedId(actionId, 'post-ok');
+      stage('sa_ok');
+      return parsed;
+    }).catch(function(err) {
+      if (timer) clearTimeout(timer);
+      if (err && err.message === 'sa_timeout') stage('sa_timeout');
+      else if (err && err.name === 'AbortError') stage('sa_timeout');
+      else if (err && err.message && err.message.indexOf('sa_') !== 0) stage('sa_fetch_error');
+      throw err;
+    });
+  }
+  function fetchQuotaPost() {
+    return resolveSubscriptionActionId().then(function(actionId) {
+      var ids = [];
+      if (actionId) ids.push(actionId);
+      if (ids.indexOf(FALLBACK_SUB_ACTION_ID) === -1) ids.push(FALLBACK_SUB_ACTION_ID);
+      var chain = Promise.reject(new Error('sa_no_id'));
+      ids.forEach(function(id) {
+        chain = chain.catch(function() { return postWithId(id); });
+      });
+      return chain;
+    });
   }
 
   // Orkestrator (v1.0.30): in-page dulu (POST mati di server, 409),
@@ -779,6 +846,9 @@ object TokenJs {
   function fetchQuota() {
     if (window.__museQuotaFetching && window.__museQuotaPromise) return window.__museQuotaPromise;
     window.__museQuotaFetching = true;
+    // v1.0.32: cek baru dimulai — Kotlin mereset jejak diagnostik
+    // (kecuali retry sesudah reload segar, yang satu cek logis).
+    callTokenBridge('onTokenCheckStarted', []);
     var p = fetchQuotaInPage().catch(function() { return fetchQuotaPost(); });
     window.__museQuotaPromise = p.then(function(v) {
       window.__museQuotaFetching = false;
@@ -804,13 +874,16 @@ object TokenJs {
     return false;
   }
 
-  function deliverToken(parsed, isUsagePage) {
+  function deliverToken(parsed, isUsagePage, origin) {
     // Kalau SA berhasil SETELAH mesin DOM mendahului: hentikan mesin DOM
     // + tutup menu yang sempat terbuka (§2.1).
     if (window.__museDomRunning) { stopDomCheck(); dismissUi(); }
+    // v1.0.32: asal nilai (in-page / post / dom) dikirim ke bridge
+    // sebagai argumen ke-6 — dialog diagnostik menampilkan sumbernya.
+    var org = origin || window.__museQuotaOrigin || '';
     callTokenBridge('onTokenFound', [
       parsed.remainingPct, parsed.resetText || '',
-      parsed.additionalText || '', !!isUsagePage, parsed.plan || ''
+      parsed.additionalText || '', !!isUsagePage, parsed.plan || '', org
     ]);
     callTokenBridge('onTokenCheckSucceeded', []);
   }
@@ -982,7 +1055,9 @@ object TokenJs {
     }
     if (parsed) {
       stopDomCheck();
-      deliverToken(parsed, true);
+      // v1.0.32: tahap DOM berhasil + asal nilai 'dom'.
+      stage('dom_ok');
+      deliverToken(parsed, true, 'dom');
       return true;
     }
     return false;
@@ -1002,6 +1077,20 @@ object TokenJs {
       if (done) { clearDomTimer(); return; }
       if (Date.now() >= domDeadline) {
         clearDomTimer();
+        // v1.0.32: satu pindaian terakhir sebelum menyerah — halaman
+        // mungkin sudah menampilkan angka (mis. menu terbuka sendiri
+        // atau user sedang di halaman pengaturan).
+        var lastTry = null;
+        try {
+          lastTry = parseUsageDialogText() ||
+            parseSettingsQuotaText((document.body && (document.body.innerText || document.body.textContent)) || '');
+        } catch (e) {}
+        if (lastTry) {
+          window.__museQuotaOrigin = 'dom';
+          stage('dom_ok');
+          deliverToken(lastTry, true, 'dom');
+          return;
+        }
         if (phase === 0) stage('dom_entry_missing');
         else if (phase === 1 || phase === 2) stage('dom_menu_closed');
         else stage('dom_dialog_no_data');
@@ -1011,6 +1100,20 @@ object TokenJs {
   }
   function startDomCheck() {
     if (window.__museDomRunning) return;
+    // v1.0.32: angka bisa SUDAH tampil di halaman ini (dialog Usage
+    // terbuka / user sedang di halaman pengaturan) — pindai dulu
+    // sebelum mengklik apa pun. Ini satu-satunya jalur yang TIDAK
+    // bergantung pada Server Action sama sekali.
+    try {
+      var direct = parseUsageDialogText() ||
+        parseSettingsQuotaText((document.body && (document.body.innerText || document.body.textContent)) || '');
+      if (direct) {
+        window.__museQuotaOrigin = 'dom';
+        stage('dom_ok');
+        deliverToken(direct, true, 'dom');
+        return;
+      }
+    } catch (e) {}
     window.__museDomRunning = true;
     runDomPhase(0);
   }

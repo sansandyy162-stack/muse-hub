@@ -19,6 +19,16 @@
 //     angka dari teks settings (positif) dan menolak teks tanpa konteks
 //     usage/token atau tanpa pola "% used" (negatif, tanpa angka palsu).
 //  7. Diagnostik memuat umur halaman + tag bundle.
+//  8. (v1.0.32) Pemindaian 0 nama action: callServer coba default
+//     40e0249e (ditolak "not found") lalu ID fallback lama 406cd444
+//     (berhasil) -> token terbaca, asal 'in-page', diagnostik memuat
+//     "pemindaian: 0 nama action" + "dicoba: 40e0249e=gagal, 406cd444=ok".
+//  9. (v1.0.32) Rantai POST: in-page gagal -> POST ID resolusi
+//     40e0249e kena 409 -> POST ID fallback 406cd444 berhasil (RSC)
+//     -> token terbaca, asal 'post', tahap sa_try_* tercatat.
+// 10. (v1.0.32) DOM sesudah timeout in-page: in-page timeout 10 dtk
+//     -> POST 409 -> DOM fallback; teks settings muncul belakangan
+//     di body -> pindaian terakhir fase 0 membaca angka, asal 'dom'.
 import fs from 'node:fs';
 import vm from 'node:vm';
 import path from 'node:path';
@@ -42,7 +52,9 @@ for (const s of ['fetchQuotaInPage', 'globalThis.TURBOPACK', 'createServerRefere
   'preloadHatchSettingsData', 'callServer', 'fetchSubscriptionAction',
   'onTokenDiagnostic', '__museInPageDiag', '__musehubTp', 'fetchQuotaPost',
   'onTokenRequestFreshReload', 'parseSettingsQuotaText', '__museParseSettingsQuotaText',
-  '__museReloadInfo', 'pageAgeText', 'bundleTag']) {
+  '__museReloadInfo', 'pageAgeText', 'bundleTag',
+  'FALLBACK_SUB_ACTION_ID', 'noteTriedId', 'postWithId', 'dom_ok',
+  '__museQuotaOrigin', 'onTokenCheckStarted']) {
   check(`payload memuat ${s}`, TOKEN_JS.includes(s));
 }
 for (const s of ['localStorage', 'sessionStorage', 'document.cookie']) {
@@ -77,6 +89,7 @@ function makeSandbox({ turbopack, fetchImpl }) {
   const calls = {
     onTokenFound: [], onTokenStage: [], onTokenCheckSucceeded: [],
     onTokenDomFallback: [], onTokenDiagnostic: [], onTokenRequestFreshReload: [],
+    onTokenCheckStarted: [],
   };
   const sandbox = {
     console,
@@ -85,6 +98,7 @@ function makeSandbox({ turbopack, fetchImpl }) {
       title: '',
       querySelector: () => null,
       querySelectorAll: () => [],
+      body: { innerText: '', textContent: '' },
     },
     fetch: fetchImpl,
     AbortController,
@@ -99,6 +113,7 @@ function makeSandbox({ turbopack, fetchImpl }) {
       onTokenDomFallback: () => calls.onTokenDomFallback.push(true),
       onTokenDiagnostic: (t) => calls.onTokenDiagnostic.push(t),
       onTokenRequestFreshReload: () => calls.onTokenRequestFreshReload.push(true),
+      onTokenCheckStarted: () => calls.onTokenCheckStarted.push(true),
     },
     MuseAccountBridge: {},
   };
@@ -169,6 +184,7 @@ function mockCallServerReject(sandbox, hexId, actionName, errMsg) {
     check('sk1: extraText kanonik', a[2] === '1% used (29B tokens left)', `dapat ${a[2]}`);
     check('sk1: plan Plus', a[4] === 'Plus', `dapat ${a[4]}`);
     check('sk1: ID action yang dipakai benar', sandbox.__seenAid1 === HEX, `dapat ${sandbox.__seenAid1}`);
+    check('sk1: asal nilai in-page', a[5] === 'in-page', `dapat ${a[5]}`);
   }
   check('sk1: diagnostik in-page ok',
     calls.onTokenDiagnostic.some((t) => t.startsWith('in-page: ok') && t.includes('via=callserver')
@@ -281,8 +297,9 @@ function mockCallServerReject(sandbox, hexId, actionName, errMsg) {
     calls.onTokenDiagnostic.some((t) => t.includes('was not found on the server')));
   check('sk5: diagnostik memuat umur halaman',
     calls.onTokenDiagnostic.some((t) => t.includes('umur:')));
-  check('sk5: diagnostik memuat ID action yang dicoba',
-    calls.onTokenDiagnostic.some((t) => t.includes('id=40e0249e')));
+  check('sk5: diagnostik memuat jejak kedua ID yang dicoba',
+    calls.onTokenDiagnostic.some((t) => t.includes('dicoba: 40e0249e=gagal, 406cd444=gagal')),
+    `diag: ${calls.onTokenDiagnostic.join(' || ')}`);
 
   // Sesudah reload segar (sandbox baru, ID baru) token terbaca.
   const fresh = makeSandbox({
@@ -329,6 +346,133 @@ function mockCallServerReject(sandbox, hexId, actionName, errMsg) {
     check('sk6: teks kosong -> null', parse('') === null);
     check('sk6: teks non-string -> null', parse(null) === null);
   }
+}
+
+// --- Skenario 8 (v1.0.32): pemindaian 0 nama -> default mati, lalu fallback lama ---
+{
+  const DEAD = '40e0249eeae158685b6a8d0c3b203f53dd4f2c7d63';
+  const LEGACY = '406cd44441421b58cea8309747129141947de9f499';
+  const { sandbox, calls } = makeSandbox({
+    fetchImpl: () => Promise.resolve({ ok: false, status: 409, text: async () => '' }),
+  });
+  // callServer TANPA marker createServerReference di sumbernya
+  // (pemindaian menemukan 0 nama action): tolak ID default dengan
+  // error Next.js "not found", terima ID fallback lama.
+  sandbox.__callServer8 = (aid, args) => {
+    if (aid === LEGACY) return Promise.resolve(sandbox.__SUB__);
+    return Promise.reject(new Error(`Server Action "${aid}" was not found on the server.`));
+  };
+  const modCache = new Map([[7, { exports: { callServer: sandbox.__callServer8 } }]]);
+  sandbox.TURBOPACK = {
+    c: modCache,
+    push: (item) => {
+      if (Array.isArray(item) && typeof item[2] === 'function') item[2](mockCtx(sandbox, modCache));
+    },
+  };
+  loadTokenJs(sandbox);
+  vm.runInContext('window.__museRequestTokenCheck()', sandbox);
+  const got = await waitFor(() => calls.onTokenFound.length > 0);
+  check('sk8: token terbaca via ID fallback lama sesudah default mati', got);
+  if (got) {
+    const a = calls.onTokenFound[0];
+    check('sk8: sisa free 58%', a[0] === 58, `dapat ${a[0]}`);
+    check('sk8: asal nilai in-page', a[5] === 'in-page', `dapat ${a[5]}`);
+  }
+  check('sk8: diagnostik menyebut pemindaian 0 nama action',
+    calls.onTokenDiagnostic.some((t) => t.includes('pemindaian: 0 nama action')));
+  check('sk8: diagnostik memuat jejak kedua ID yang dicoba',
+    calls.onTokenDiagnostic.some((t) => t.includes('dicoba: 40e0249e=gagal, 406cd444=ok')),
+    `diag: ${calls.onTokenDiagnostic.join(' || ')}`);
+  check('sk8: tidak minta reload segar (fallback berhasil)', calls.onTokenRequestFreshReload.length === 0);
+  check('sk8: sinyal reset jejak dikirim', calls.onTokenCheckStarted.length === 1);
+}
+
+// --- Skenario 9 (v1.0.32): rantai POST — ID resolusi 409, lalu fallback lama ---
+{
+  const DEAD = '40e0249eeae158685b6a8d0c3b203f53dd4f2c7d63';
+  const LEGACY = '406cd44441421b58cea8309747129141947de9f499';
+  const CHUNK_TEXT = `"${DEAD}","fetchSubscriptionAction"`;
+  const fetchImpl = (url, opts) => {
+    if (typeof url === 'string' && url.includes('_next/static/')) {
+      return Promise.resolve({ ok: true, text: async () => CHUNK_TEXT });
+    }
+    const actionId = opts && opts.headers && opts.headers['Next-Action'];
+    if (actionId === LEGACY) {
+      return Promise.resolve({
+        ok: true,
+        text: async () => '1:' + JSON.stringify({ subscription: SUB }),
+      });
+    }
+    return Promise.resolve({ ok: false, status: 409, text: async () => '' });
+  };
+  const { sandbox, calls } = makeSandbox({ fetchImpl });
+  sandbox.TURBOPACK = {
+    c: new Map(),
+    push: (item) => {
+      if (Array.isArray(item) && typeof item[2] === 'function') {
+        item[2]({ i: () => null, A: async () => null, c: new Map() });
+      }
+    },
+  };
+  sandbox.document.querySelectorAll = (sel) => (sel.includes('_next/static/')
+    ? [{ src: 'https://muse.ai/_next/static/chunks/abc.js' }] : []);
+  loadTokenJs(sandbox);
+  vm.runInContext('window.__museRequestTokenCheck()', sandbox);
+  const got = await waitFor(() => calls.onTokenFound.length > 0);
+  check('sk9: token terbaca via POST ID fallback sesudah 409', got);
+  if (got) {
+    const a = calls.onTokenFound[0];
+    check('sk9: sisa free 58%', a[0] === 58, `dapat ${a[0]}`);
+    check('sk9: asal nilai post', a[5] === 'post', `dapat ${a[5]}`);
+  }
+  check('sk9: tahap sa_try_ tercatat untuk kedua ID',
+    calls.onTokenStage.includes('sa_try_40e0249e') && calls.onTokenStage.includes('sa_try_406cd444'),
+    `tahap: ${calls.onTokenStage.join(',')}`);
+  check('sk9: tahap sa_http_409 lalu sa_ok',
+    calls.onTokenStage.includes('sa_http_409') && calls.onTokenStage.includes('sa_ok'),
+    `tahap: ${calls.onTokenStage.join(',')}`);
+  check('sk9: diagnostik in-page no_action (pemindaian kosong)',
+    calls.onTokenDiagnostic.some((t) => t.startsWith('in-page: no_action')
+      && t.includes('pemindaian: 0 nama action')));
+}
+
+// --- Skenario 10 (v1.0.32): DOM sesudah timeout in-page + POST 409 ---
+{
+  const SETTINGS_TEXT = 'Token usage this week\n42% used\nResets on Dec 11, 2026\nAdditional usage\n1% used (30M tokens left)';
+  const { sandbox, calls } = makeSandbox({
+    fetchImpl: () => Promise.resolve({ ok: false, status: 409, text: async () => '' }),
+  });
+  // callServer yang tidak pernah selesai -> timeout in-page 10 dtk.
+  sandbox.__callServer10 = () => new Promise(() => {});
+  const modCache = new Map([[7, { exports: { callServer: sandbox.__callServer10 } }]]);
+  sandbox.TURBOPACK = {
+    c: modCache,
+    push: (item) => {
+      if (Array.isArray(item) && typeof item[2] === 'function') item[2](mockCtx(sandbox, modCache));
+    },
+  };
+  loadTokenJs(sandbox);
+  // Teks settings muncul belakangan (t=13 dtk): pindaian langsung
+  // di awal DOM (~10 dtk) masih kosong, pindaian terakhir fase 0
+  // (~18 dtk) yang membacanya.
+  setTimeout(() => { sandbox.document.body.innerText = SETTINGS_TEXT; }, 13000);
+  vm.runInContext('window.__museRequestTokenCheck()', sandbox);
+  const got = await waitFor(() => calls.onTokenFound.length > 0, 26000);
+  check('sk10: token terbaca via DOM sesudah timeout in-page', got);
+  if (got) {
+    const a = calls.onTokenFound[0];
+    check('sk10: sisa free 58%', a[0] === 58, `dapat ${a[0]}`);
+    check('sk10: extraText dari teks settings', a[2] === '1% used (30M tokens left)', `dapat ${a[2]}`);
+    check('sk10: asal nilai dom', a[5] === 'dom', `dapat ${a[5]}`);
+  }
+  check('sk10: diagnostik in-page timeout + jejak ID',
+    calls.onTokenDiagnostic.some((t) => t.startsWith('in-page: timeout')
+      && t.includes('dicoba: 40e0249e=timeout')),
+    `diag: ${calls.onTokenDiagnostic.join(' || ')}`);
+  check('sk10: DOM fallback berjalan (onTokenDomFallback)',
+    calls.onTokenDomFallback.length > 0);
+  check('sk10: tahap dom_ok dilaporkan',
+    calls.onTokenStage.includes('dom_ok'), `tahap: ${calls.onTokenStage.join(',')}`);
 }
 
 if (failures > 0) {

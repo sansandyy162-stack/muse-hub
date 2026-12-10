@@ -80,6 +80,7 @@ fun loadDashboardAccounts(context: Context, onlyOpenSessions: Boolean = false): 
             rawExtraText = token.extraText,
             tokenCheckedAt = token.checkedAt,
             tokenDiagnostic = token.diagnostic,
+            tokenOrigin = token.origin,
             lastReplySnippet = stats.lastReplySnippet,
             lastReplyAt = stats.lastReplyAt,
         )

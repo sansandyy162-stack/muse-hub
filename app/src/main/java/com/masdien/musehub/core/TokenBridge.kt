@@ -60,6 +60,20 @@ import org.json.JSONObject
  * - Fallback DOM v1.0.31 juga membaca teks halaman pengaturan
  *   (`parseSettingsQuotaText` di TokenJs) tanpa klik.
  *
+ * v1.0.32 — ID fallback lama dicoba eksplisit + jejak + asal nilai:
+ * - JS mencoba ID fallback lama v1.0.21 (`406cd444...`, terakhir
+ *   berhasil baca 7 Des) sesudah ID default 40e0249e yang mati —
+ *   in-page (kandidat kedua callServer) dan POST (kandidat kedua
+ *   sesudah ID hasil resolusi runtime). Pemindaian 0 nama action
+ *   dilaporkan eksplisit + jejak semua ID yang dicoba.
+ * - DOM 4 fase diperkuat: pindai langsung teks halaman dulu (tanpa
+ *   klik), pindaian terakhir sebelum menyerah di tiap fase, tahap
+ *   `dom_ok`; DOM adalah satu-satunya jalur tanpa Server Action.
+ * - Jejak cek token ([diagTrace]): baris in-page + tahap POST/DOM
+ *   digabung jadi satu `diagnostic` (direset tiap cek baru, kecuali
+ *   retry sesudah reload segar). Setiap nilai tersimpan mencatat
+ *   asalnya (`TokenInfo.origin`: in-page / post / dom).
+ *
  * Semua callback `@JavascriptInterface` jalan di thread JS WebView,
  * bukan main thread — semua kerja di sini di-post ke main thread.
  */
@@ -96,6 +110,14 @@ class TokenBridge(
     private var reloadAttemptedThisCheck: Boolean = false
     private var lastReloadAtMs: Long = 0L
     private var reloadCacheBypassActive: Boolean = false
+
+    /**
+     * Jejak cek token terakhir (v1.0.32): baris-baris in-page + POST +
+     * DOM, ditampilkan dialog diagnostik sebagai SATU teks. Direset
+     * tiap cek baru ([requestTokenCheck]); retry sesudah reload segar
+     * TIDAK mereset (satu cek logis = satu jejak).
+     */
+    private val diagTrace = ArrayDeque<String>()
 
     // ------------------------------------------------------------------
     // API publik — dipakai ChatActivity
@@ -164,6 +186,8 @@ class TokenBridge(
     fun requestTokenCheck() {
         mainHandler.post {
             reloadAttemptedThisCheck = false
+            // v1.0.32: cek baru = jejak baru.
+            diagTrace.clear()
             requestTokenCheckInternal(attempt = 0)
         }
     }
@@ -194,9 +218,11 @@ class TokenBridge(
     // ------------------------------------------------------------------
 
     /**
-     * Diagnostik jalur in-page dari JS (`reportInPageDiag`). Disimpan
-     * ke [DashboardStore] tanpa mengubah nilai token yang tersimpan —
-     * dialog diagnostik dashboard membacanya lewat [TokenInfo].
+     * Diagnostik jalur in-page dari JS (`reportInPageDiag`). Masuk
+     * JEJAK cek token (v1.0.32) — bukan timpa nilai diagnostik lama:
+     * baris in-page + tahap POST + DOM digabung jadi satu teks yang
+     * dibaca dialog diagnostik lewat [TokenInfo]. Nilai token yang
+     * tersimpan tidak diubah di sini.
      */
     @JavascriptInterface
     fun onTokenDiagnostic(diag: String) {
@@ -218,13 +244,7 @@ class TokenBridge(
                     ?: Regex("id=([0-9a-f]{8})").find(clean)?.groupValues?.getOrNull(1)
                 clean = sanitizeTokenDiagnostic("$clean | ${reloadIdNote(preId, postId)}")
             }
-            val stored = DashboardStore.getToken(appContext, slotId)
-            if (clean == stored.diagnostic) return@post
-            DashboardStore.saveToken(
-                appContext,
-                slotId,
-                stored.copy(diagnostic = clean),
-            )
+            pushTraceLine(clean)
         }
     }
 
@@ -232,6 +252,10 @@ class TokenBridge(
      * Hasil pembacaan token. `remainingPct` di-coerce ke -1..100;
      * -1 = belum terbaca (audit §2.7 — JANGAN tampilkan angka palsu).
      * Dedupe terhadap nilai tersimpan: tulis hanya kalau berubah.
+     * v1.0.32: `origin` = jalur yang berhasil ('in-page' / 'post' /
+     * 'dom') — disimpan di [DashboardStore.TokenInfo.origin] supaya
+     * setiap nilai tersimpan tahu asalnya; diagnostik yang disimpan
+     * adalah jejak cek ini (bila ada), bukan jejak lama.
      */
     @JavascriptInterface
     fun onTokenFound(
@@ -240,6 +264,7 @@ class TokenBridge(
         extraText: String,
         isUsagePage: Boolean,
         planName: String = "",
+        origin: String = "",
     ) {
         mainHandler.post {
             // v1.0.31: token terbaca = bundle halaman ini bekerja.
@@ -257,10 +282,12 @@ class TokenBridge(
             Log.d(
                 TAG_TOKEN,
                 "slot=$slotId remaining=$pct extraText='$extraText' " +
-                    "plan='$planName' reset='$resetText'",
+                    "plan='$planName' reset='$resetText' origin='$origin'",
             )
 
             val stored = DashboardStore.getToken(appContext, slotId)
+            val traceText = diagTrace.joinToString("\n")
+            val diag = if (traceText.isNotBlank()) traceText else stored.diagnostic
             if (pct < 0) {
                 // Hanya data tambahan yang terbaca (free tidak ada):
                 // JANGAN timpa sisa free yang sudah tersimpan dengan -1.
@@ -275,7 +302,8 @@ class TokenBridge(
                     extraText = extraText,
                     checkedAt = System.currentTimeMillis(),
                     planName = planName,
-                    diagnostic = stored.diagnostic,
+                    diagnostic = diag,
+                    origin = origin.ifBlank { stored.origin },
                 )
                 saveIfChanged(merged, stored)
                 return@post
@@ -287,7 +315,8 @@ class TokenBridge(
                 extraText = extraText,
                 checkedAt = System.currentTimeMillis(),
                 planName = planName,
-                diagnostic = stored.diagnostic,
+                diagnostic = diag,
+                origin = origin.ifBlank { stored.origin },
             )
             saveIfChanged(info, stored)
 
@@ -302,10 +331,26 @@ class TokenBridge(
         }
     }
 
+    /** Cek token baru dimulai (JS) — jejak direset, kecuali retry
+     *  sesudah reload segar (satu cek logis dengan cek sebelumnya). */
+    @JavascriptInterface
+    fun onTokenCheckStarted() {
+        mainHandler.post {
+            if (!reloadAttemptedThisCheck) diagTrace.clear()
+        }
+    }
+
     /** Tahap terakhir (sa_*, dom_*) — untuk pesan watchdog yang spesifik. */
     @JavascriptInterface
     fun onTokenStage(stage: String) {
-        mainHandler.post { lastStage = stage }
+        mainHandler.post {
+            lastStage = stage
+            // v1.0.32: tahap POST + DOM masuk jejak (tahap in-page
+            // sudah dibawa baris diagnostik in-page sendiri).
+            if (stage.startsWith("sa_") || stage.startsWith("dom_")) {
+                pushTraceLine("tahap: $stage")
+            }
+        }
     }
 
     /** SA ok — matikan watchdog kalau "Cek token" manual sedang aktif. */
@@ -317,7 +362,10 @@ class TokenBridge(
     /** SA gagal → alur DOM mulai. Hanya catat tahap; tanpa toast. */
     @JavascriptInterface
     fun onTokenDomFallback() {
-        mainHandler.post { lastStage = "dom_fallback" }
+        mainHandler.post {
+            lastStage = "dom_fallback"
+            pushTraceLine("tahap: dom_fallback")
+        }
     }
 
     // ------------------------------------------------------------------
@@ -328,12 +376,17 @@ class TokenBridge(
      * Simpan bila ada field yang berubah (dedupe audit §2.6), lalu
      * teruskan state ke [onToken]. Callback tetap dipanggil walau
      * tidak ada perubahan — UI sudah punya nilai yang sama.
+     * v1.0.32: asal nilai + diagnostik ikut dibandingkan — bila angka
+     * sama tapi jalurnya berubah (mis. dulu POST, kini DOM), asal
+     * baru tetap disimpan.
      */
     private fun saveIfChanged(info: DashboardStore.TokenInfo, stored: DashboardStore.TokenInfo) {
         val changed = info.remainingPct != stored.remainingPct ||
             info.resetText != stored.resetText ||
             info.extraText != stored.extraText ||
-            info.planName != stored.planName
+            info.planName != stored.planName ||
+            info.origin != stored.origin ||
+            info.diagnostic != stored.diagnostic
         if (changed) DashboardStore.saveToken(appContext, slotId, info)
         onToken(
             TokenProvider.TokenState(
@@ -343,6 +396,30 @@ class TokenBridge(
                 lastReadAtMs = info.checkedAt,
             ),
         )
+    }
+
+    /**
+     * Tambah satu baris ke jejak cek token (v1.0.32): tanpa duplikat
+     * berurutan, max 8 baris; simpan ke store supaya dialog
+     * diagnostik selalu menampilkan jejak terbaru.
+     */
+    private fun pushTraceLine(line: String) {
+        val clean = sanitizeTokenDiagnostic(line)
+        if (clean.isBlank()) return
+        if (diagTrace.lastOrNull() == clean) return
+        diagTrace.addLast(clean)
+        while (diagTrace.size > 8) diagTrace.removeFirst()
+        storeTrace()
+    }
+
+    /** Simpan jejak saat ini sebagai `diagnostic` nilai tersimpan. */
+    private fun storeTrace() {
+        val text = diagTrace.joinToString("\n")
+        val capped = if (text.length <= MAX_TOKEN_DIAGNOSTIC_CHARS) text
+        else text.takeLast(MAX_TOKEN_DIAGNOSTIC_CHARS)
+        val stored = DashboardStore.getToken(appContext, slotId)
+        if (capped == stored.diagnostic) return
+        DashboardStore.saveToken(appContext, slotId, stored.copy(diagnostic = capped))
     }
 
     /**
@@ -531,6 +608,17 @@ class TokenBridge(
             val flat = diag.replace(Regex("\\s+"), " ").trim()
             return if (flat.length <= MAX_TOKEN_DIAGNOSTIC_CHARS) flat
             else flat.take(MAX_TOKEN_DIAGNOSTIC_CHARS)
+        }
+
+        /**
+         * Label manusiawi asal nilai token (v1.0.32) — pure.
+         * Dipakai dialog diagnostik ("Sumber nilai: ...").
+         */
+        fun originLabel(origin: String): String = when (origin) {
+            "in-page" -> "in-page (Turbopack)"
+            "post" -> "Server Action POST"
+            "dom" -> "DOM halaman"
+            else -> "tidak diketahui"
         }
 
         /**

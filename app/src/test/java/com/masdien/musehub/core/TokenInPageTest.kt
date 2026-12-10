@@ -210,4 +210,86 @@ class TokenInPageTest {
             TokenBridge.reloadIdNote(null, null),
         )
     }
+
+    // --- v1.0.32: ID fallback lama dicoba eksplisit + jejak + asal nilai ---
+
+    @Test
+    fun legacyFallbackIdTriedInPage() {
+        val js = TokenJs.TOKEN_JS
+        assertTrue(
+            "in-page harus mencoba ID fallback lama 406cd444 sesudah default",
+            js.contains("if (tryIds.indexOf(FALLBACK_SUB_ACTION_ID) === -1) tryIds.push(FALLBACK_SUB_ACTION_ID);"),
+        )
+        assertTrue(
+            "pemindaian 0 nama action harus dilaporkan eksplisit",
+            js.contains("pemindaian: ' + ((names && names.length) || 0) + ' nama action'"),
+        )
+        assertTrue(
+            "jejak ID yang dicoba harus ada",
+            js.contains("noteTriedId") && js.contains("dicoba: ' + TRIED_IDS.join(', ')"),
+        )
+        assertTrue(
+            "ID default mati tidak boleh jadi satu-satunya kandidat tanpa jejak",
+            js.contains("if (tryIds.length === 0) tryIds.push(INPAGE_DEFAULT_ACTION_ID);"),
+        )
+    }
+
+    @Test
+    fun postChainTriesLegacyFallback() {
+        val js = TokenJs.TOKEN_JS
+        assertTrue(
+            "POST harus memakai rantai kandidat postWithId",
+            js.contains("function postWithId(actionId)") &&
+                js.contains("chain = chain.catch(function() { return postWithId(id); });"),
+        )
+        assertTrue(
+            "POST harus mencatat tahap sa_try_ per ID yang dicoba",
+            js.contains("stage('sa_try_' + String(actionId).slice(0, 8));"),
+        )
+        assertTrue(
+            "POST sukses harus menandai asal 'post'",
+            js.contains("window.__museQuotaOrigin = 'post';"),
+        )
+        assertTrue(
+            "in-page sukses harus menandai asal 'in-page'",
+            js.contains("window.__museQuotaOrigin = 'in-page';"),
+        )
+    }
+
+    @Test
+    fun domFallbackRunsToCompletion() {
+        val js = TokenJs.TOKEN_JS
+        assertTrue(
+            "DOM harus memindai teks halaman dulu sebelum mengklik",
+            js.contains("function startDomCheck()") &&
+                js.contains("var direct = parseUsageDialogText() ||"),
+        )
+        assertTrue(
+            "DOM harus melakukan pindaian terakhir sebelum menyerah",
+            js.contains("var lastTry = null;") &&
+                js.contains("parseSettingsQuotaText((document.body"),
+        )
+        assertTrue(
+            "DOM sukses harus melaporkan tahap dom_ok + asal 'dom'",
+            js.contains("stage('dom_ok');") &&
+                js.contains("deliverToken(parsed, true, 'dom');"),
+        )
+        assertTrue(
+            "cek baru harus memberi sinyal reset jejak ke Kotlin",
+            js.contains("callTokenBridge('onTokenCheckStarted', []);"),
+        )
+        assertTrue(
+            "onTokenFound harus membawa asal sebagai argumen ke-6",
+            js.contains("parsed.additionalText || '', !!isUsagePage, parsed.plan || '', org"),
+        )
+    }
+
+    @Test
+    fun originLabelCases() {
+        assertEquals("in-page (Turbopack)", TokenBridge.originLabel("in-page"))
+        assertEquals("Server Action POST", TokenBridge.originLabel("post"))
+        assertEquals("DOM halaman", TokenBridge.originLabel("dom"))
+        assertEquals("tidak diketahui", TokenBridge.originLabel(""))
+        assertEquals("tidak diketahui", TokenBridge.originLabel("asal_tidak_dikenal"))
+    }
 }

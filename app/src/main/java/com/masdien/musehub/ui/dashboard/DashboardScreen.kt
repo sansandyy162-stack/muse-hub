@@ -54,6 +54,7 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
+import com.masdien.musehub.core.TokenBridge
 import com.masdien.musehub.model.Account
 import com.masdien.musehub.ui.components.AccountAvatar
 import com.masdien.musehub.ui.components.TokenBar
@@ -410,8 +411,16 @@ fun AccountCard(
                 } else {
                     "belum pernah"
                 }
-                val inPageText = if (account.tokenDiagnostic.isNotBlank()) {
-                    "\n\nJalur in-page (Turbopack): ${account.tokenDiagnostic}"
+                // v1.0.32: sumber nilai yang tersimpan (jalur yang
+                // berhasil) + jejak lengkap cek terakhir (in-page +
+                // POST + DOM), bukan hanya baris in-page.
+                val originText = if (account.tokenOrigin.isNotBlank()) {
+                    "\nSumber nilai: ${TokenBridge.originLabel(account.tokenOrigin)}"
+                } else {
+                    ""
+                }
+                val traceText = if (account.tokenDiagnostic.isNotBlank()) {
+                    "\n\nJejak cek token:\n${account.tokenDiagnostic}"
                 } else {
                     ""
                 }
@@ -420,7 +429,8 @@ fun AccountCard(
                         "\nExtra mentah: $extraRaw" +
                         "\nExtra ter-parse: $extraParsed" +
                         "\nTerakhir dicek: $checkedText" +
-                        inPageText +
+                        originText +
+                        traceText +
                         "\n\nKalau token tetap tidak berubah sesudah refresh, " +
                         "kirim teks di atas supaya jalur pembacaannya bisa diperbaiki.",
                     style = MaterialTheme.typography.bodyMedium,
