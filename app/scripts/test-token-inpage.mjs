@@ -12,9 +12,13 @@
 //     -> token terbaca juga (jalur re-read + callServer)
 //  3. Aksi kuota berganti nama (fetchUserSubscriptionAction, ID lain)
 //     -> tetap terbaca lewat callServer dengan ID itu
-//  4. Negatif: tanpa Turbopack/action + POST 409 -> inpage gagal,
-//     POST gagal 409, DOM fallback dimulai; payload tidak pernah
-//     menyentuh cookie/localStorage/sessionStorage.
+//  5. Bundle basi: in-page call ditolak "not found" -> JS minta reload
+//     segar (onTokenRequestFreshReload) + flag __museActionNotFound;
+//     sesudah reload (sandbox segar, ID baru) token terbaca dengan ID baru.
+//  6. Fallback DOM halaman pengaturan: parseSettingsQuotaText membaca
+//     angka dari teks settings (positif) dan menolak teks tanpa konteks
+//     usage/token atau tanpa pola "% used" (negatif, tanpa angka palsu).
+//  7. Diagnostik memuat umur halaman + tag bundle.
 import fs from 'node:fs';
 import vm from 'node:vm';
 import path from 'node:path';
@@ -36,12 +40,16 @@ function check(name, cond, extra = '') {
 // --- checks statis: marker + larangan ---
 for (const s of ['fetchQuotaInPage', 'globalThis.TURBOPACK', 'createServerReference',
   'preloadHatchSettingsData', 'callServer', 'fetchSubscriptionAction',
-  'onTokenDiagnostic', '__museInPageDiag', '__musehubTp', 'fetchQuotaPost']) {
+  'onTokenDiagnostic', '__museInPageDiag', '__musehubTp', 'fetchQuotaPost',
+  'onTokenRequestFreshReload', 'parseSettingsQuotaText', '__museParseSettingsQuotaText',
+  '__museReloadInfo', 'pageAgeText', 'bundleTag']) {
   check(`payload memuat ${s}`, TOKEN_JS.includes(s));
 }
 for (const s of ['localStorage', 'sessionStorage', 'document.cookie']) {
   check(`payload tidak memuat ${s}`, !TOKEN_JS.includes(s));
 }
+check("resolusi ID memakai cache 'reload' (bukan force-cache)",
+  TOKEN_JS.includes("cache: 'reload'") && !TOKEN_JS.includes("cache: 'force-cache'"));
 check('orkestrator in-page dulu lalu POST',
   TOKEN_JS.includes('fetchQuotaInPage().catch(function() { return fetchQuotaPost(); })'));
 check('tidak ada pemanggil fetchQuotaDirect tersisa', !TOKEN_JS.includes('fetchQuotaDirect('));
@@ -68,7 +76,7 @@ async function waitFor(cond, timeoutMs = 6000) {
 function makeSandbox({ turbopack, fetchImpl }) {
   const calls = {
     onTokenFound: [], onTokenStage: [], onTokenCheckSucceeded: [],
-    onTokenDomFallback: [], onTokenDiagnostic: [],
+    onTokenDomFallback: [], onTokenDiagnostic: [], onTokenRequestFreshReload: [],
   };
   const sandbox = {
     console,
@@ -90,6 +98,7 @@ function makeSandbox({ turbopack, fetchImpl }) {
       onTokenCheckSucceeded: () => calls.onTokenCheckSucceeded.push(true),
       onTokenDomFallback: () => calls.onTokenDomFallback.push(true),
       onTokenDiagnostic: (t) => calls.onTokenDiagnostic.push(t),
+      onTokenRequestFreshReload: () => calls.onTokenRequestFreshReload.push(true),
     },
     MuseAccountBridge: {},
   };
@@ -122,6 +131,16 @@ function mockCtx(sandbox, modCache) {
   };
 }
 
+// callServer tiruan yang MENOLAK dengan error Next.js "not found"
+// (kasus laporan user 10 Des 15:12 — ID bundle basi).
+function mockCallServerReject(sandbox, hexId, actionName, errMsg) {
+  const fnSrc = `(function callServer(aid, args) {
+  // createServerReference)("${hexId}","x","${actionName}")
+  return Promise.reject(new Error(${JSON.stringify(errMsg)}));
+})`;
+  return vm.runInContext(fnSrc, sandbox);
+}
+
 // --- Skenario 1: TURBOPACK objek + callServer fetchSubscriptionAction ---
 {
   const { sandbox, calls } = makeSandbox({
@@ -136,6 +155,9 @@ function mockCtx(sandbox, modCache) {
       if (Array.isArray(item) && typeof item[2] === 'function') item[2](mockCtx(sandbox, modCache));
     },
   };
+  // sk7: satu tag chunk agar bundleTag() terisi.
+  sandbox.document.querySelector = (sel) => (sel.includes('_next/static/chunks')
+    ? { src: 'https://muse.ai/_next/static/chunks/0yz_g-tr0rx-k.js' } : null);
   loadTokenJs(sandbox);
   vm.runInContext('window.__museRequestTokenCheck()', sandbox);
   const got = await waitFor(() => calls.onTokenFound.length > 0);
@@ -151,6 +173,12 @@ function mockCtx(sandbox, modCache) {
   check('sk1: diagnostik in-page ok',
     calls.onTokenDiagnostic.some((t) => t.startsWith('in-page: ok') && t.includes('via=callserver')
       && t.includes('fetchSubscriptionAction')));
+  check('sk1/sk7: diagnostik memuat umur halaman',
+    calls.onTokenDiagnostic.some((t) => t.includes('umur:')));
+  check('sk1/sk7: diagnostik memuat tag bundle',
+    calls.onTokenDiagnostic.some((t) => t.includes('bundle: 0yz_g-tr0rx-k.js')));
+  check('sk1/sk7: diagnostik memuat ID action yang dicoba',
+    calls.onTokenDiagnostic.some((t) => t.includes('id=40e0249e')));
 }
 
 // --- Skenario 2: TURBOPACK array -> objek (re-read) ---
@@ -224,6 +252,83 @@ function mockCtx(sandbox, modCache) {
   check('sk4: tahap sa_http_409 dilaporkan',
     calls.onTokenStage.includes('sa_http_409'), `tahap: ${calls.onTokenStage.join(',')}`);
   check('sk4: token TIDAK terbaca (tidak ada angka palsu)', calls.onTokenFound.length === 0);
+}
+
+// --- Skenario 5: bundle basi -> "not found" -> minta reload segar ---
+{
+  const { sandbox, calls } = makeSandbox({
+    fetchImpl: () => Promise.resolve({ ok: false, status: 409, text: async () => '' }),
+  });
+  const HEX = '40e0249eeae158685b6a8d0c3b203f53dd4f2c7d63';
+  const callServer = mockCallServerReject(sandbox, HEX, 'fetchSubscriptionAction',
+    'Server Action "40e0249eeae158685b6a8d0c3b203f53dd4f2c7d63" was not found on the server. Read more: https://nextjs.org/docs/messages/failed-to-find-server-action');
+  const modCache = new Map([[7, { exports: { callServer } }]]);
+  sandbox.TURBOPACK = {
+    c: modCache,
+    push: (item) => {
+      if (Array.isArray(item) && typeof item[2] === 'function') item[2](mockCtx(sandbox, modCache));
+    },
+  };
+  loadTokenJs(sandbox);
+  vm.runInContext('window.__museRequestTokenCheck()', sandbox);
+  const gotFallback = await waitFor(() => calls.onTokenDomFallback.length > 0, 8000);
+  check('sk5: in-page gagal -> POST 409 -> DOM fallback', gotFallback);
+  check('sk5: JS minta reload segar ke Kotlin', calls.onTokenRequestFreshReload.length === 1,
+    `dapat ${calls.onTokenRequestFreshReload.length}`);
+  check('sk5: flag __museActionNotFound disetel', sandbox.__museActionNotFound === true);
+  check('sk5: token TIDAK terbaca dari bundle basi', calls.onTokenFound.length === 0);
+  check('sk5: diagnostik memuat error server persis',
+    calls.onTokenDiagnostic.some((t) => t.includes('was not found on the server')));
+  check('sk5: diagnostik memuat umur halaman',
+    calls.onTokenDiagnostic.some((t) => t.includes('umur:')));
+  check('sk5: diagnostik memuat ID action yang dicoba',
+    calls.onTokenDiagnostic.some((t) => t.includes('id=40e0249e')));
+
+  // Sesudah reload segar (sandbox baru, ID baru) token terbaca.
+  const fresh = makeSandbox({
+    fetchImpl: () => Promise.resolve({ ok: true, text: async () => '' }),
+  });
+  const HEX2 = '9b51f2a0c4d78e9a1234567890abcdef12345678';
+  const callServer2 = mockCallServer(fresh.sandbox, HEX2, 'fetchSubscriptionAction', '__seenAid5b');
+  const modCache2 = new Map([[7, { exports: { callServer: callServer2 } }]]);
+  fresh.sandbox.TURBOPACK = {
+    c: modCache2,
+    push: (item) => {
+      if (Array.isArray(item) && typeof item[2] === 'function') item[2](mockCtx(fresh.sandbox, modCache2));
+    },
+  };
+  loadTokenJs(fresh.sandbox);
+  vm.runInContext('window.__museRequestTokenCheck()', fresh.sandbox);
+  const got2 = await waitFor(() => fresh.calls.onTokenFound.length > 0);
+  check('sk5: sesudah reload token terbaca dengan ID baru', got2);
+  if (got2) check('sk5: sesudah reload sisa free 58%', fresh.calls.onTokenFound[0][0] === 58);
+  check('sk5: sesudah reload diagnostik memuat ID baru',
+    fresh.calls.onTokenDiagnostic.some((t) => t.includes('id=9b51f2a0')));
+  check('sk5: sesudah reload TIDAK minta reload lagi', fresh.calls.onTokenRequestFreshReload.length === 0);
+}
+
+// --- Skenario 6: fallback DOM teks halaman pengaturan ---
+{
+  const { sandbox } = makeSandbox({
+    fetchImpl: () => Promise.resolve({ ok: true, text: async () => '' }),
+  });
+  loadTokenJs(sandbox);
+  const parse = sandbox.__museParseSettingsQuotaText;
+  check('sk6: hook parseSettingsQuotaText tersedia', typeof parse === 'function');
+  if (typeof parse === 'function') {
+    const ok = parse('Plan Pro\nToken usage this week\n42% used\nResets on Dec 11, 2026\nAdditional usage\n1% used (30M tokens left)');
+    check('sk6: teks settings valid -> remainingPct 58', ok && ok.remainingPct === 58, `dapat ${ok && ok.remainingPct}`);
+    check('sk6: teks settings valid -> resetText berisi tanggal', ok && ok.resetText.includes('Dec 11, 2026'), `dapat ${ok && ok.resetText}`);
+    check('sk6: teks settings valid -> extraUsedPct 1', ok && ok.extraUsedPct === 1, `dapat ${ok && ok.extraUsedPct}`);
+    check('sk6: tanpa kata usage -> null (tanpa angka palsu)',
+      parse('Plan Pro\n67% used\ntoken left') === null);
+    check('sk6: ada usage+token tanpa persen -> null',
+      parse('Token usage\nNo data available') === null);
+    check('sk6: ada persen tanpa kata usage -> null',
+      parse('Dashboard\n67% used\ntoken') === null);
+    check('sk6: teks kosong -> null', parse('') === null);
+    check('sk6: teks non-string -> null', parse(null) === null);
+  }
 }
 
 if (failures > 0) {

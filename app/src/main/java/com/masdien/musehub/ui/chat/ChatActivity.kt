@@ -184,7 +184,11 @@ open class ChatActivity : ComponentActivity() {
         DashboardStore.markSessionOpen(this, slotId)
         sessionMarkedOpen = true
 
-        tokenBridge = TokenBridge(this, slotId) { /* token baru: dashboard baca via DashboardStore */ }
+        tokenBridge = TokenBridge(
+            this,
+            slotId,
+            isForeground = { lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED) },
+        ) { /* token baru: dashboard baca via DashboardStore */ }
         notifyBridge = NotifyBridge(
             this,
             slotId,
@@ -420,6 +424,10 @@ open class ChatActivity : ComponentActivity() {
             val isLoginPage = u.contains("login") || u.contains("signin") ||
                 u.contains("sign-in") || u.contains("/auth")
             DashboardStore.setLoggedIn(this@ChatActivity, slotId, !isLoginPage)
+            // v1.0.31: catat waktu muat halaman untuk keputusan reload
+            // segar sebelum cek token (bundle basi) + cek ulang token
+            // bila reload segar sedang menunggu.
+            tokenBridge?.notePageLoaded()
             // Auto-fill email login (v1.0.3): hanya di halaman login dan
             // bila email tersimpan untuk slot ini (dialog tambah akun).
             // JS-nya defensif — kalau field/tombol tidak ketemu, halaman

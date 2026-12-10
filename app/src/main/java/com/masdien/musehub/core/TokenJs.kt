@@ -11,6 +11,13 @@ package com.masdien.musehub.core
  * `Next-Action`) MATI di server — HTTP 409 "Server Action unavailable",
  * terbukti Windows v1.0.25–v1.0.28; POST kini hanya cadangan sesudah
  * in-page gagal.
+ * v1.0.31: reload segar (bypass cache) sebelum cek bila halaman basi
+ * atau pemanggilan action terakhir ditolak "not found" (orkestrasi di
+ * TokenBridge; JS minta reload lewat `onTokenRequestFreshReload`) +
+ * resolusi ID dari chunk SEGAR (`cache: 'reload'`, bukan force-cache)
+ * + fallback DOM baca teks halaman pengaturan
+ * (`parseSettingsQuotaText`, tanpa klik) + diagnostik umur halaman,
+ * tag bundle, info reload, dan ID action yang dipakai.
  * Jalur cadangan: DOM 4 fase, hanya bila in-page + POST gagal.
  *
  * Perilaku yang dijaga dari audit:
@@ -62,6 +69,9 @@ object TokenJs {
 (function() {
   if (window.__museTokenJsInstalled) return;
   window.__museTokenJsInstalled = true;
+  // v1.0.31: cap waktu install — cadangan umur halaman bila
+  // performance.timeOrigin tidak tersedia.
+  window.__museTokenJsInstalledAt = Date.now();
 
   var FALLBACK_SUB_ACTION_ID = '406cd44441421b58cea8309747129141947de9f499';
   var SA_TIMEOUT_MS = 15000;
@@ -137,6 +147,39 @@ object TokenJs {
   }
 
   // ------------------------------------------------------------------
+  // Umur halaman + tag bundle (diagnostik v1.0.31)
+  // ------------------------------------------------------------------
+  // Umur halaman sejak navigasi — dari performance.timeOrigin bila
+  // ada, cadangan waktu install TOKEN_JS. Dipakai diagnostik untuk
+  // membedakan bundle basi (halaman dimuat berhari-hari lalu) dari
+  // action yang memang sudah dihapus server.
+  function pageAgeText() {
+    var t0 = 0;
+    try {
+      if (typeof performance !== 'undefined' && performance.timeOrigin) t0 = performance.timeOrigin;
+    } catch (e) {}
+    if (!t0) t0 = window.__museTokenJsInstalledAt || Date.now();
+    var ms = Date.now() - t0;
+    if (ms < 0) ms = 0;
+    if (ms < 60000) return 'baru saja';
+    var mnt = Math.floor(ms / 60000);
+    if (mnt < 60) return mnt + ' mnt';
+    var jam = Math.floor(mnt / 60);
+    if (jam < 48) return jam + ' jam';
+    return Math.floor(jam / 24) + ' hari';
+  }
+  // Tag file chunk pertama — sidik jari bundle yang dimuat halaman
+  // ini (berubah tiap deploy; bandingkan sebelum/sesudah reload).
+  function bundleTag() {
+    try {
+      var s = document.querySelector('script[src*="/_next/static/chunks/"]');
+      if (!s || !s.src) return '';
+      var file = String(s.src).split('/').pop().split('?')[0];
+      return file.slice(0, 24);
+    } catch (e) { return ''; }
+  }
+
+  // ------------------------------------------------------------------
   // Resolusi actionId Server Action saat runtime (§2.2)
   // ------------------------------------------------------------------
   function resolveSubscriptionActionId() {
@@ -150,7 +193,9 @@ object TokenJs {
     scripts.forEach(function(s) {
       chain = chain.then(function(found) {
         if (found) return found;
-        return rawFetch(s.src, { cache: 'force-cache' }).then(function(r) {
+        // v1.0.31: 'reload' (bukan force-cache) — ID harus dibaca dari
+        // chunk SEGAR, bukan cache HTTP yang bisa basi berhari-hari.
+        return rawFetch(s.src, { cache: 'reload' }).then(function(r) {
           return r.text();
         }).then(function(txt) {
           var m = txt.match(/["']([0-9a-f]{40,42})["'][^;\n]{0,120}"fetchSubscriptionAction"/);
@@ -413,6 +458,16 @@ object TokenJs {
     var t = 'in-page: ' + stage;
     if (via) t += ' via=' + via;
     if (names && names.length) t += ' | aksi: ' + names.slice(0, 8).join(', ');
+    // v1.0.31: ID action yang dipakai (8 hex pertama — cukup untuk
+    // membedakan ID sebelum/sesudah reload), umur halaman, tag bundle,
+    // dan info reload dari Kotlin (window.__museReloadInfo).
+    var uid = window.__museUsedActionId || '';
+    if (uid) t += ' | id=' + String(uid).slice(0, 8);
+    t += ' | umur: ' + pageAgeText();
+    var bt = bundleTag();
+    if (bt) t += ' | bundle: ' + bt;
+    var ri = window.__museReloadInfo || '';
+    if (ri) t += ' | ' + String(ri).slice(0, 160);
     if (err) t += ' | ' + String(err).slice(0, 200);
     return t;
   }
@@ -458,6 +513,15 @@ object TokenJs {
       function fail(stage, names, via, err) {
         if (done) return; done = true;
         clearTimeout(timer);
+        // v1.0.31: pemanggilan ditolak "not found" = ID action di
+        // bundle halaman ini tidak dikenal server — minta Kotlin
+        // reload segar (bypass cache) lalu cek ulang otomatis.
+        // Kotlin menjaga supaya reload hanya 1x per cek + tidak saat
+        // tab sedang aktif.
+        if (stage === 'call_failed' && /was not found on the server|failed-to-find-server-action/i.test(err || '')) {
+          try { window.__museActionNotFound = true; } catch (e2) {}
+          callTokenBridge('onTokenRequestFreshReload', []);
+        }
         reportInPageDiag(stage, names || [], via || '', err || '');
         reject(new Error('inpage_' + stage));
       }
@@ -568,7 +632,9 @@ object TokenJs {
                 var srcUrl = scripts[si].src;
                 if (!srcUrl) continue;
                 try {
-                  var txt = await rawFetch(srcUrl, { cache: 'force-cache' }).then(function(r) { return r.text(); });
+                  // v1.0.31: 'reload' (bukan force-cache) — pindai chunk
+                  // SEGAR, bukan cache HTTP yang bisa basi berhari-hari.
+                  var txt = await rawFetch(srcUrl, { cache: 'reload' }).then(function(r) { return r.text(); });
                   scanText(txt, null);
                   if (subId || preloadModId) break;
                 } catch (e) {}
@@ -584,7 +650,13 @@ object TokenJs {
             try {
               var mod = ctx.i(subModId);
               var fn = mod && (mod.f || mod.default || Object.values(mod).find(function(x) { return typeof x === 'function'; }));
-              if (typeof fn === 'function') { await tryCall(fn, { includeAgreement: true }); if (called) via = 'module'; }
+              if (typeof fn === 'function') {
+                // v1.0.31: catat ID saat DICOBA — supaya diagnostik
+                // gagal pun memuat ID yang dicoba, bukan kosong.
+                if (subId) window.__museUsedActionId = subId;
+                await tryCall(fn, { includeAgreement: true });
+                if (called) { via = 'module'; }
+              }
             } catch (e) { callErr = String((e && (e.message || e)) || e).slice(0, 200); }
           }
           if (!called && ctx && preloadModId !== null && typeof ctx.A === 'function') {
@@ -617,6 +689,8 @@ object TokenJs {
               if (tryIds.length === 0) tryIds.push(INPAGE_DEFAULT_ACTION_ID);
               for (var ti = 0; ti < tryIds.length; ti++) {
                 var id = tryIds[ti];
+                // v1.0.31: catat ID saat DICOBA (lihat jalur module).
+                window.__museUsedActionId = id;
                 await tryCall(function(arg) { return callServerFn(id, [arg]); }, { includeAgreement: true });
                 if (!called) continue;
                 var nodeCheck = null;
@@ -823,6 +897,43 @@ object TokenJs {
       };
     } catch (e) { return null; }
   }
+  // v1.0.31: baca angka kuota dari teks halaman pengaturan (tanpa
+  // klik). Ketat: butuh kata 'usage' + 'token' + pola 'X% used' dalam
+  // satu jendela teks — tanpa itu kembalikan null (belum terbaca),
+  // BUKAN angka tebakan. Urutan "% used" pertama dianggap pemakaian
+  // mingguan (sama seperti parseUsageDialogText), yang kedua label
+  // tambahan. Diekspos ke window hanya untuk test mock.
+  function parseSettingsQuotaText(text) {
+    if (!text || typeof text !== 'string') return null;
+    var low = text.toLowerCase();
+    var uIdx = low.indexOf('usage');
+    if (uIdx === -1) uIdx = low.indexOf('penggunaan');
+    if (uIdx === -1) return null;
+    var win = text.slice(Math.max(0, uIdx - 100), uIdx + 800);
+    if (!/token/i.test(win)) return null;
+    var used = win.match(/(\d+(?:\.\d+)?)\s*%\s*used/i);
+    if (!used) return null;
+    var usedPct = Math.round(parseFloat(used[1]));
+    if (usedPct < 0 || usedPct > 100) return null;
+    var reset = win.match(/resets?\s+on\s+([^\n\r]{1,80})/i);
+    var additionalText = '';
+    var addPct = null;
+    var afterFirst = win.slice(win.indexOf(used[0]) + used[0].length);
+    var used2 = afterFirst.match(/(\d+(?:\.\d+)?)\s*%\s*used/i);
+    if (used2) {
+      var segEnd = afterFirst.indexOf(used2[0]) + used2[0].length;
+      var leftM = afterFirst.slice(segEnd).match(/^\s*\(([^)]{1,60}tokens?[^)]*)\)/i);
+      additionalText = used2[0] + (leftM ? ' (' + leftM[1] + ')' : '');
+      addPct = pctFromLabel(additionalText);
+    }
+    return {
+      remainingPct: 100 - usedPct,
+      resetText: reset ? ('Reset ' + reset[1].trim()) : '',
+      plan: '', additionalText: additionalText, extraUsedPct: addPct, unlimited: false
+    };
+  }
+  window.__museParseSettingsQuotaText = parseSettingsQuotaText;
+
   function domPhaseTick(phase) {
     if (phase === 0) {
       // Fase 0: cari + klik pintu masuk Settings (8 dtk).
@@ -860,6 +971,15 @@ object TokenJs {
     }
     // Fase 3: tunggu dialog Usage terbaca (10 dtk).
     var parsed = parseUsageDialogText();
+    if (!parsed) {
+      // v1.0.31: angka bisa tampil langsung di halaman pengaturan
+      // (tanpa dialog) — pindai teks halaman dengan pola ketat.
+      try {
+        var bodyTxt = (document.body && (document.body.innerText || document.body.textContent)) || '';
+        parsed = parseSettingsQuotaText(bodyTxt);
+        if (parsed) stage('dom_settings_text');
+      } catch (e) {}
+    }
     if (parsed) {
       stopDomCheck();
       deliverToken(parsed, true);

@@ -5,9 +5,11 @@ import android.os.Handler
 import android.os.Looper
 import android.util.Log
 import android.webkit.JavascriptInterface
+import android.webkit.WebSettings
 import android.webkit.WebView
 import android.widget.Toast
 import com.masdien.musehub.core.store.DashboardStore
+import org.json.JSONObject
 
 /**
  * Sisi Kotlin pembaca token — dipanen dari Circle-Muse v0.28–v0.36
@@ -42,12 +44,29 @@ import com.masdien.musehub.core.store.DashboardStore
  *   tahap terakhir (`dom_dialog_no_data` / `dom_entry_missing` /
  *   `dom_menu_closed` / `sa_*` / generik).
  *
+ * v1.0.31 — reload segar sebelum cek token:
+ * - Halaman yang dimuat berhari-hari lalu menjalankan bundle JS basi;
+ *   ID action di bundle lama tidak dikenal server yang sudah redeploy
+ *   ("was not found on the server"). Sebelum cek, [maybeReloadForFreshBundle]
+ *   me-reload halaman bypass-cache bila umur halaman > [PAGE_STALE_MS]
+ *   atau pemanggilan terakhir ditolak "not found"; cek diulang otomatis
+ *   sesudah load ([notePageLoaded]). JS juga bisa minta reload lewat
+ *   bridge `onTokenRequestFreshReload` saat pemanggilan ditolak.
+ * - TIDAK reload bila tab sedang aktif (foreground) — user bisa
+ *   kehilangan draf chat yang belum terkirim; info itu masuk
+ *   diagnostik. Sekali reload per cek + jeda cooldown antar reload.
+ * - Diagnostik mencatat umur halaman, tag bundle, info reload, dan
+ *   apakah ID action berubah sesudah reload.
+ * - Fallback DOM v1.0.31 juga membaca teks halaman pengaturan
+ *   (`parseSettingsQuotaText` di TokenJs) tanpa klik.
+ *
  * Semua callback `@JavascriptInterface` jalan di thread JS WebView,
  * bukan main thread — semua kerja di sini di-post ke main thread.
  */
 class TokenBridge(
     context: Context,
     private val slotId: String,
+    private val isForeground: () -> Boolean = { true },
     private val onToken: (TokenProvider.TokenState) -> Unit,
 ) {
 
@@ -63,6 +82,20 @@ class TokenBridge(
     /** True selama "Cek token" manual menunggu hasil. */
     private var manualCheckActive = false
     private var watchdogRunnable: Runnable? = null
+
+    /** Waktu muat halaman terakhir (diisi [notePageLoaded]). */
+    private var pageLoadedAtMs: Long = 0L
+    /** Pemanggilan action terakhir ditolak server "not found". */
+    private var lastActionNotFound: Boolean = false
+    /** ID action (hex 40–64) terakhir yang dicoba — dari diagnostik. */
+    private var lastAttemptedActionId: String? = null
+    /** Info reload segar yang baru selesai — dipakai diagnostik berikutnya. */
+    private var preReloadActionId: String? = null
+    private var preReloadPageAgeText: String = ""
+    private var pendingReloadCheck: Boolean = false
+    private var reloadAttemptedThisCheck: Boolean = false
+    private var lastReloadAtMs: Long = 0L
+    private var reloadCacheBypassActive: Boolean = false
 
     // ------------------------------------------------------------------
     // API publik — dipakai ChatActivity
@@ -82,6 +115,29 @@ class TokenBridge(
                 bridgeAdded = true
             }
             webView.evaluateJavascript(TokenJs.TOKEN_JS, null)
+        }
+    }
+
+    /**
+     * Catat halaman baru selesai dimuat — panggil dari `onPageFinished`
+     * (v1.0.31). Halaman segar mereset dugaan bundle basi; bila cek
+     * sesudahnya tetap "not found", flag disetel lagi oleh diagnostik.
+     * Bila reload segar sedang menunggu, kembalikan cache mode normal
+     * lalu cek ulang token otomatis sesudah halaman hydrate.
+     */
+    fun notePageLoaded() {
+        mainHandler.post {
+            pageLoadedAtMs = System.currentTimeMillis()
+            lastActionNotFound = false
+            if (pendingReloadCheck) {
+                pendingReloadCheck = false
+                if (reloadCacheBypassActive) {
+                    reloadCacheBypassActive = false
+                    try { webView?.settings?.cacheMode = WebSettings.LOAD_DEFAULT } catch (e: Exception) { /* abaikan */ }
+                }
+                setReloadInfoMarker("reload: ya (umur halaman: $preReloadPageAgeText)")
+                mainHandler.postDelayed({ requestTokenCheckInternal(0) }, 1000L)
+            }
         }
     }
 
@@ -106,7 +162,29 @@ class TokenBridge(
      * inject ulang TOKEN_JS lalu panggil.
      */
     fun requestTokenCheck() {
-        mainHandler.post { requestTokenCheckInternal(attempt = 0) }
+        mainHandler.post {
+            reloadAttemptedThisCheck = false
+            requestTokenCheckInternal(attempt = 0)
+        }
+    }
+
+    /**
+     * v1.0.31: JS minta reload segar — pemanggilan action terakhir
+     * ditolak server "not found". Reload hanya 1x per cek + tidak
+     * saat tab sedang aktif + jeda cooldown; selebihnya abaikan.
+     */
+    @JavascriptInterface
+    fun onTokenRequestFreshReload() {
+        mainHandler.post {
+            if (reloadAttemptedThisCheck) return@post
+            if (isForeground()) {
+                setReloadInfoMarker("reload diminta tapi dilewati — tab sedang aktif")
+                return@post
+            }
+            val now = System.currentTimeMillis()
+            if (now - lastReloadAtMs < RELOAD_COOLDOWN_MS) return@post
+            performFreshReload()
+        }
     }
 
     // ------------------------------------------------------------------
@@ -123,8 +201,23 @@ class TokenBridge(
     @JavascriptInterface
     fun onTokenDiagnostic(diag: String) {
         mainHandler.post {
-            val clean = sanitizeTokenDiagnostic(diag)
+            var clean = sanitizeTokenDiagnostic(diag)
             if (clean.isBlank()) return@post
+            // v1.0.31: pemanggilan ditolak "not found" → bundle halaman
+            // ini basi; cek berikutnya reload segar dulu.
+            if (clean.contains("was not found on the server")) {
+                lastActionNotFound = true
+            }
+            extractActionIdHex(clean)?.let { lastAttemptedActionId = it }
+            // v1.0.31: diagnostik pertama sesudah reload segar — catat
+            // apakah ID action berubah (bukti bundle benar-benar segar).
+            val preId = preReloadActionId
+            if (preId != null) {
+                preReloadActionId = null
+                val postId = extractActionIdHex(clean)
+                    ?: Regex("id=([0-9a-f]{8})").find(clean)?.groupValues?.getOrNull(1)
+                clean = sanitizeTokenDiagnostic("$clean | ${reloadIdNote(preId, postId)}")
+            }
             val stored = DashboardStore.getToken(appContext, slotId)
             if (clean == stored.diagnostic) return@post
             DashboardStore.saveToken(
@@ -149,6 +242,8 @@ class TokenBridge(
         planName: String = "",
     ) {
         mainHandler.post {
+            // v1.0.31: token terbaca = bundle halaman ini bekerja.
+            lastActionNotFound = false
             var pct = remainingPct.coerceIn(-1, 100)
             val unlimited = extraText.contains("tanpa batas", ignoreCase = true) ||
                 extraText.contains("never expires", ignoreCase = true)
@@ -250,6 +345,67 @@ class TokenBridge(
         )
     }
 
+    /**
+     * v1.0.31: bila halaman sudah basi (>30 mnt) atau pemanggilan
+     * action terakhir ditolak "not found", reload segar bypass-cache
+     * sebelum cek — supaya pemindaian in-page membaca bundle saat ini,
+     * bukan cache berhari-hari. True = reload dimulai (cek diulang
+     * sesudah load); false = lanjut cek seperti biasa.
+     * TIDAK reload bila tab sedang aktif (user bisa kehilangan draf
+     * chat yang belum terkirim) — info itu masuk diagnostik lewat
+     * marker JS. Sekali reload per cek + jeda cooldown antar reload.
+     */
+    private fun maybeReloadForFreshBundle(): Boolean {
+        val now = System.currentTimeMillis()
+        val pageAgeMs = if (pageLoadedAtMs > 0L) now - pageLoadedAtMs else 0L
+        val needsReload = pageAgeMs > PAGE_STALE_MS || lastActionNotFound
+        if (!needsReload) return false
+        val cooldownLeft = RELOAD_COOLDOWN_MS - (now - lastReloadAtMs)
+        if (!decideFreshReload(pageAgeMs, lastActionNotFound, isForeground(), reloadAttemptedThisCheck, cooldownLeft)) {
+            if (isForeground()) {
+                setReloadInfoMarker("reload dilewati — tab sedang aktif (umur halaman: ${formatPageAge(pageAgeMs)})")
+            } else if (cooldownLeft > 0) {
+                setReloadInfoMarker("reload ditunda — baru reload ${formatPageAge(now - lastReloadAtMs)} lalu")
+            }
+            return false
+        }
+        return performFreshReload()
+    }
+
+    /** Reload bypass-cache + tandai cek ulang sesudah load. */
+    private fun performFreshReload(): Boolean {
+        val wv = webView ?: return false
+        val url = wv.url
+        if (url.isNullOrBlank() || !(url.startsWith("http://") || url.startsWith("https://"))) return false
+        val now = System.currentTimeMillis()
+        val ageText = formatPageAge(if (pageLoadedAtMs > 0L) now - pageLoadedAtMs else 0L)
+        return try {
+            wv.settings.cacheMode = WebSettings.LOAD_NO_CACHE
+            wv.reload()
+            preReloadActionId = lastAttemptedActionId
+            preReloadPageAgeText = ageText
+            lastActionNotFound = false
+            reloadAttemptedThisCheck = true
+            lastReloadAtMs = now
+            pendingReloadCheck = true
+            reloadCacheBypassActive = true
+            true
+        } catch (e: Exception) {
+            try { wv.settings.cacheMode = WebSettings.LOAD_DEFAULT } catch (e2: Exception) { /* abaikan */ }
+            false
+        }
+    }
+
+    /** Tulis info reload ke window supaya diagnostik JS membawanya. */
+    private fun setReloadInfoMarker(info: String) {
+        try {
+            webView?.evaluateJavascript(
+                "window.__museReloadInfo = ${JSONObject.quote(info)};",
+                null,
+            )
+        } catch (e: Exception) { /* abaikan */ }
+    }
+
     private fun startWatchdog() {
         cancelWatchdog()
         manualCheckActive = true
@@ -270,6 +426,9 @@ class TokenBridge(
 
     private fun requestTokenCheckInternal(attempt: Int) {
         val wv = webView ?: return
+        // v1.0.31: halaman basi / action terakhir "not found" → reload
+        // segar dulu; cek diulang otomatis sesudah load.
+        if (attempt == 0 && maybeReloadForFreshBundle()) return
         wv.evaluateJavascript("typeof window.__museRequestTokenCheck === 'function'") { result ->
             if (result == "true") {
                 wv.evaluateJavascript("window.__museRequestTokenCheck()", null)
@@ -322,6 +481,47 @@ class TokenBridge(
 
         /** Batas panjang teks diagnostik token yang disimpan (v1.0.30). */
         const val MAX_TOKEN_DIAGNOSTIC_CHARS = 1500
+
+        /** Halaman dianggap basi bila dimuat lebih dari ini (v1.0.31). */
+        const val PAGE_STALE_MS = 30L * 60L * 1000L
+
+        /** Jeda minimum antar reload segar per akun (v1.0.31). */
+        const val RELOAD_COOLDOWN_MS = 10L * 60L * 1000L
+
+        /**
+         * Keputusan reload segar — pure, unit-testable. True bila
+         * halaman basi atau action terakhir "not found", DAN tab tidak
+         * sedang aktif, DAN belum reload di cek ini, DAN cooldown habis.
+         */
+        fun decideFreshReload(
+            pageAgeMs: Long,
+            actionNotFound: Boolean,
+            foreground: Boolean,
+            attempted: Boolean,
+            cooldownLeftMs: Long,
+        ): Boolean =
+            (pageAgeMs > PAGE_STALE_MS || actionNotFound) && !foreground && !attempted && cooldownLeftMs <= 0
+
+        /** Format umur halaman untuk diagnostik — pure. */
+        fun formatPageAge(ageMs: Long): String {
+            if (ageMs < 60_000L) return "baru saja"
+            val mins = ageMs / 60_000L
+            if (mins < 60L) return "$mins mnt"
+            val hours = mins / 60L
+            if (hours < 48L) return "$hours jam"
+            return "${hours / 24L} hari"
+        }
+
+        /** ID action hex (40–64) pertama dari teks — pure. */
+        fun extractActionIdHex(text: String): String? =
+            Regex("[0-9a-f]{40,64}").find(text)?.value
+
+        /** Catatan perubahan ID sesudah reload segar — pure. */
+        fun reloadIdNote(preId: String?, postId: String?): String {
+            val pre = (preId ?: "").take(8).ifEmpty { "?" }
+            val post = (postId ?: "").take(8).ifEmpty { "tidak dilaporkan" }
+            return "ID $pre → $post"
+        }
 
         /**
          * Bersihkan teks diagnostik in-page sebelum disimpan: ratakan

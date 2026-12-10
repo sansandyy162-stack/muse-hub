@@ -124,4 +124,90 @@ class TokenInPageTest {
         assertNull(parseExtraUsedPercent("Tanpa batas"))
         assertEquals("29B", parseExtraTotalLabel("1% used (29B tokens left)"))
     }
+
+    // --- v1.0.31: reload segar + fallback DOM teks pengaturan ---
+
+    @Test
+    fun freshReloadPayloadPresent() {
+        val js = TokenJs.TOKEN_JS
+        listOf(
+            "onTokenRequestFreshReload",
+            "parseSettingsQuotaText",
+            "__museParseSettingsQuotaText",
+            "__museReloadInfo",
+            "pageAgeText",
+            "bundleTag",
+            "cache: 'reload'",
+        ).forEach { marker ->
+            assertTrue("TOKEN_JS harus memuat $marker", js.contains(marker))
+        }
+        assertFalse(
+            "resolusi ID tidak boleh memakai cache force-cache lagi",
+            js.contains("cache: 'force-cache'"),
+        )
+        assertTrue(
+            "JS harus minta reload saat pemanggilan ditolak not found",
+            js.contains("was not found on the server"),
+        )
+    }
+
+    @Test
+    fun formatPageAgeCases() {
+        assertEquals("baru saja", TokenBridge.formatPageAge(0L))
+        assertEquals("baru saja", TokenBridge.formatPageAge(59_000L))
+        assertEquals("45 mnt", TokenBridge.formatPageAge(45L * 60_000L))
+        assertEquals("2 jam", TokenBridge.formatPageAge(2L * 60L * 60_000L))
+        assertEquals("3 hari", TokenBridge.formatPageAge(3L * 24L * 60L * 60_000L))
+    }
+
+    @Test
+    fun extractActionIdHexCases() {
+        assertEquals(
+            "40e0249eeae158685b6a8d0c3b203f53dd4f2c7d63",
+            TokenBridge.extractActionIdHex(
+                "in-page: call_failed | Server Action \"40e0249eeae158685b6a8d0c3b203f53dd4f2c7d63\" was not found",
+            ),
+        )
+        assertNull(TokenBridge.extractActionIdHex("in-page: ok tanpa id"))
+        assertNull(TokenBridge.extractActionIdHex("id pendek 1234abcd"))
+    }
+
+    @Test
+    fun decideFreshReloadCases() {
+        // Halaman segar + tidak ada not-found -> tidak reload.
+        assertFalse(TokenBridge.decideFreshReload(5L * 60_000L, false, false, false, -1L))
+        // Tepat 30 menit -> belum basi (batas > 30 mnt).
+        assertFalse(TokenBridge.decideFreshReload(TokenBridge.PAGE_STALE_MS, false, false, false, -1L))
+        // 31 menit -> reload.
+        assertTrue(TokenBridge.decideFreshReload(TokenBridge.PAGE_STALE_MS + 1L, false, false, false, -1L))
+        // Action terakhir not-found -> reload walau halaman baru.
+        assertTrue(TokenBridge.decideFreshReload(0L, true, false, false, -1L))
+        // Tab sedang aktif -> jangan reload (draf user bisa hilang).
+        assertFalse(TokenBridge.decideFreshReload(2L * 60L * 60_000L, true, true, false, -1L))
+        // Sudah reload di cek ini -> jangan reload lagi.
+        assertFalse(TokenBridge.decideFreshReload(2L * 60L * 60_000L, true, false, true, -1L))
+        // Cooldown belum habis -> jangan reload.
+        assertFalse(TokenBridge.decideFreshReload(2L * 60L * 60_000L, true, false, false, 5L * 60_000L))
+        // Cooldown habis -> reload.
+        assertTrue(TokenBridge.decideFreshReload(2L * 60L * 60_000L, true, false, false, 0L))
+    }
+
+    @Test
+    fun reloadIdNoteCases() {
+        assertEquals(
+            "ID 40e0249e → 9b51f2a0",
+            TokenBridge.reloadIdNote(
+                "40e0249eeae158685b6a8d0c3b203f53dd4f2c7d63",
+                "9b51f2a0c4d78e9a1234567890abcdef12345678",
+            ),
+        )
+        assertEquals(
+            "ID 40e0249e → tidak dilaporkan",
+            TokenBridge.reloadIdNote("40e0249eeae158685b6a8d0c3b203f53dd4f2c7d63", null),
+        )
+        assertEquals(
+            "ID ? → tidak dilaporkan",
+            TokenBridge.reloadIdNote(null, null),
+        )
+    }
 }
