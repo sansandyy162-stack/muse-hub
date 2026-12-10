@@ -262,12 +262,18 @@ class TokenInPageTest {
         assertTrue(
             "DOM harus memindai teks halaman dulu sebelum mengklik",
             js.contains("function startDomCheck()") &&
-                js.contains("var direct = parseUsageDialogText() ||"),
+                js.contains("var direct = scanPageForQuota();"),
+        )
+        assertTrue(
+            "helper pindai harus coba dialog Usage dulu lalu teks settings",
+            js.contains("function scanPageForQuota()") &&
+                js.contains("var direct = parseUsageDialogText();") &&
+                js.contains("return parseSettingsQuotaText(bodyTxt);"),
         )
         assertTrue(
             "DOM harus melakukan pindaian terakhir sebelum menyerah",
             js.contains("var lastTry = null;") &&
-                js.contains("parseSettingsQuotaText((document.body"),
+                js.contains("try { lastTry = scanPageForQuota(); } catch (e) {}"),
         )
         assertTrue(
             "DOM sukses harus melaporkan tahap dom_ok + asal 'dom'",
