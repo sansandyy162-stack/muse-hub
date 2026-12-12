@@ -2,6 +2,7 @@ package com.masdien.musehub.ui.chat
 
 import android.annotation.SuppressLint
 import android.app.Activity
+import android.content.ActivityNotFoundException
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
@@ -12,8 +13,10 @@ import android.webkit.CookieManager
 import android.webkit.ValueCallback
 import android.webkit.WebChromeClient
 import android.webkit.WebChromeClient.FileChooserParams
+import android.webkit.WebResourceRequest
 import android.webkit.WebView
 import android.webkit.WebViewClient
+import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.OnBackPressedCallback
 import androidx.activity.compose.setContent
@@ -31,6 +34,7 @@ import com.masdien.musehub.core.AutoSleep
 import com.masdien.musehub.core.BadgeHelper
 import com.masdien.musehub.core.DownloadBridge
 import com.masdien.musehub.core.DownloadJs
+import com.masdien.musehub.core.ExternalLinkRouter
 import com.masdien.musehub.core.FilePermissionHelper
 import com.masdien.musehub.core.LoginAutofillJs
 import com.masdien.musehub.core.MuseAccountBridge
@@ -415,6 +419,87 @@ open class ChatActivity : ComponentActivity() {
     }
 
     private inner class ChatWebViewClient : WebViewClient() {
+        /**
+         * v1.0.34: link skema non-http(s) JANGAN dimuat di WebView —
+         * WebView tidak mengenal skema itu (ERR_UNKNOWN_URL_SCHEME,
+         * laporan user 12 Des 2026: whatsapp://hatch-link padahal WA
+         * terpasang). Lempar ke aplikasi yang tepat lewat intent;
+         * bila tidak ada penangan, toast dan jangan memuat apa pun.
+         * URL lengkap TIDAK PERNAH dicatat (token di query bisa
+         * bocor ke log) — hanya skema.
+         */
+        override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean {
+            if (!request.isForMainFrame) return false
+            return handleExternalLink(view, request.url.toString())
+        }
+
+        @Suppress("DEPRECATION")
+        override fun shouldOverrideUrlLoading(view: WebView, url: String): Boolean {
+            return handleExternalLink(view, url)
+        }
+
+        private fun handleExternalLink(view: WebView, url: String): Boolean {
+            return when (val route = ExternalLinkRouter.route(url)) {
+                ExternalLinkRouter.Route.LoadInWebView -> false
+                is ExternalLinkRouter.Route.OpenExternal -> {
+                    openExternal(view, route.url)
+                    true
+                }
+                is ExternalLinkRouter.Route.OpenIntent -> {
+                    openIntent(view, route)
+                    true
+                }
+                ExternalLinkRouter.Route.Ignore -> true
+            }
+        }
+
+        private fun openExternal(view: WebView, url: String) {
+            val scheme = ExternalLinkRouter.schemeOf(url)
+            try {
+                val intent = Intent(Intent.ACTION_VIEW, Uri.parse(url)).apply {
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                }
+                // SENGAJA tanpa resolveActivity: sejak Android 11,
+                // resolveActivity difilter aturan package-visibility
+                // dan bisa mengembalikan null padahal aplikasinya ada.
+                // startActivity tidak difilter — bila tidak ada
+                // penangan, ActivityNotFoundException yang bicara.
+                view.context.startActivity(intent)
+            } catch (e: Exception) {
+                android.util.Log.w("ExternalLink", "gagal membuka link skema=$scheme")
+                toastNoHandler()
+            }
+        }
+
+        private fun openIntent(view: WebView, route: ExternalLinkRouter.Route.OpenIntent) {
+            try {
+                val intent = Intent.parseUri(route.url, Intent.URI_INTENT_SCHEME).apply {
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                }
+                view.context.startActivity(intent)
+            } catch (e: ActivityNotFoundException) {
+                // Intent tidak bisa di-resolve — pakai fallback URL
+                // http(s) bila ada; kalau tidak, toast.
+                val fallback = route.fallbackUrl
+                if (fallback != null) {
+                    view.loadUrl(fallback)
+                } else {
+                    toastNoHandler()
+                }
+            } catch (e: Exception) {
+                android.util.Log.w("ExternalLink", "intent tidak valid")
+                toastNoHandler()
+            }
+        }
+
+        private fun toastNoHandler() {
+            Toast.makeText(
+                this@ChatActivity,
+                "Tidak ada aplikasi yang bisa membuka link ini",
+                Toast.LENGTH_SHORT,
+            ).show()
+        }
+
         override fun onPageFinished(view: WebView, url: String?) {
             super.onPageFinished(view, url)
             // Status login TERAKHIR DIKETAHUI (heuristik URL saja —
