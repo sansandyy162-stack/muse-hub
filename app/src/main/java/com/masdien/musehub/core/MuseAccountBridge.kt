@@ -43,6 +43,56 @@ class MuseAccountBridge(
         DashboardStore.setDetectedName(appContext, slotId, name)
     }
 
+    /**
+     * Email sesi live dari halaman (v1.0.35, bug 6) — dari respons
+     * `/api/session` (`source="session"`, tepercaya) atau halaman
+     * /settings (`source="settings"`, sudah distabilkan 2 pindai di
+     * JS). Email ini MENANG atas email tersimpan yang diketik manual
+     * saat tambah akun: kartu dashboard + auto-fill login memakai
+     * email sesi yang sebenarnya.
+     *
+     * Bila identitas sesi BERGANTI (email terdeteksi berubah dari
+     * nilai lama, atau pertama kali terdeteksi tapi berbeda dari
+     * email tersimpan), token tersimpan DIINVALIDASI — angka token
+     * lama dibaca saat akun lain yang login dan tidak boleh lagi
+     * tampil sebagai token akun ini. Kartu lalu menampilkan "belum
+     * terbaca" yang jujur sampai cek token berikutnya berhasil.
+     */
+    @JavascriptInterface
+    fun onDetectedEmail(email: String, source: String) {
+        val clean = email.trim().take(100)
+        if (!isValidEmail(clean)) return
+        val info = DashboardStore.getAccountInfo(appContext, slotId)
+        if (info.detectedEmail == clean) return
+        val storedEmail = AccountStore(appContext).getEmail(slotId)
+        val drifted = shouldInvalidateTokenOnEmailChange(info.detectedEmail, clean, storedEmail)
+        DashboardStore.setDetectedEmail(appContext, slotId, clean)
+        // Email sesi live adalah kebenaran untuk slot ini — simpan
+        // juga sebagai email akun supaya auto-fill di halaman login
+        // berikutnya tidak menawarkan email lama yang sudah tidak
+        // dipakai. (Dashboard memakai detectedEmail dari file store
+        // lintas proses, bukan prefs ini — jadi tampilan tidak
+        // bergantung pada cache SharedPreferences per proses.)
+        if (storedEmail != clean) {
+            runCatching { AccountStore(appContext).setEmail(slotId, clean) }
+        }
+        if (drifted) {
+            DashboardStore.saveToken(
+                appContext, slotId,
+                DashboardStore.TokenInfo(
+                    remainingPct = -1,
+                    resetText = "",
+                    extraText = "",
+                    checkedAt = System.currentTimeMillis(),
+                    planName = "",
+                    diagnostic = "Email sesi berubah ($source) — token lama " +
+                        "tidak berlaku untuk akun ini. Buka akun untuk mengecek token.",
+                    origin = "",
+                ),
+            )
+        }
+    }
+
     @JavascriptInterface
     fun onAvatarFound(url: String) {
         if (url.isBlank()) return
@@ -54,5 +104,46 @@ class MuseAccountBridge(
                 // Abaikan: avatar gagal = fallback huruf awal.
             }
         }.start()
+    }
+
+    companion object {
+        /**
+         * Validasi email sederhana (v1.0.35, bug 6) — pure,
+         * unit-testable. Menolak string kosong / terlalu panjang /
+         * tanpa "@" atau domain yang sah, supaya teks halaman yang
+         * kebetulan mirip email tidak menimpa identitas slot.
+         */
+        fun isValidEmail(email: String): Boolean {
+            val clean = email.trim()
+            if (clean.isEmpty() || clean.length > 100) return false
+            return Regex("^[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\\.[A-Za-z]{2,}$").matches(clean)
+        }
+
+        /**
+         * Email yang tampil di kartu (v1.0.35, bug 6) — pure,
+         * unit-testable. Terdeksi dari sesi menang; bila belum ada,
+         * email tersimpan; bila keduanya kosong, "" (kartu menampilkan
+         * "Email belum terdeteksi", bukan email lama yang dipaksakan).
+         */
+        fun resolveDisplayEmail(detectedEmail: String, storedEmail: String): String =
+            detectedEmail.trim().ifBlank { storedEmail.trim() }
+
+        /**
+         * True bila token tersimpan harus diinvalidasi karena identitas
+         * sesi berganti (v1.0.35, bug 6) — pure, unit-testable:
+         * email terdeteksi berubah dari nilai lama yang sudah ada,
+         * ATAU pertama kali terdeteksi tapi berbeda dari email
+         * tersimpan (token lama dibaca saat akun lain yang login).
+         */
+        fun shouldInvalidateTokenOnEmailChange(
+            oldDetected: String,
+            newDetected: String,
+            storedEmail: String,
+        ): Boolean {
+            val clean = newDetected.trim()
+            if (clean.isEmpty() || clean == oldDetected.trim()) return false
+            if (oldDetected.isNotBlank()) return true
+            return storedEmail.isNotBlank() && storedEmail.trim() != clean
+        }
     }
 }

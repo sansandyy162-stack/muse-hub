@@ -146,6 +146,14 @@ object TokenJs {
                 var vmState = (d && (d.vm_state || d.vmState)) || (d && d.status) || '';
                 var vmName = (d && (d.vm_name || d.vmName)) || '';
                 callAccountBridge('onSessionStatus', [String(vmState), String(vmName), !!expired]);
+                // v1.0.35 (bug 6): email sesi live — sumber terpercaya
+                // untuk identitas slot (kartu dashboard sebelumnya hanya
+                // menampilkan email yang diketik manual saat tambah akun
+                // dan tidak pernah diperbarui dari sesi).
+                var email = (d && (d.email || d.user_email)) ||
+                  (d && d.user && d.user.email) ||
+                  (d && d.account && d.account.email) || '';
+                if (email) callAccountBridge('onDetectedEmail', [String(email), 'session']);
               }).catch(function() {
                 if (res.status === 401) callAccountBridge('onSessionStatus', ['', '', true]);
               });
@@ -1238,17 +1246,26 @@ object TokenJs {
     });
   };
 
-  // Auto-sync senyap: sekali per halaman, ~1,5 dtk setelah load (§2.1).
+  // Auto-sync senyap: sekali per halaman, sesudah halaman tenang
+  // (§2.1). v1.0.35 (bug 3): ditunda 1,5 dtk → 4 dtk supaya tidak
+  // berebut CPU/jaringan dengan hidrasi SPA saat masuk akun, dan
+  // dilewati bila token baru saja dicek (gate `shouldAutoSync` di
+  // bridge — bila bridge tidak menyediakan, gate dilewati dan cek
+  // jalan seperti biasa).
   function scheduleInitialSync() {
     if (window.__museInitialSyncScheduled) return;
     window.__museInitialSyncScheduled = true;
     setTimeout(function() {
+      try {
+        var b = window.MuseTokenBridge;
+        if (b && typeof b.shouldAutoSync === 'function' && !b.shouldAutoSync()) return;
+      } catch (e) {}
       fetchQuota().then(function(parsed) {
         deliverToken(parsed, isUsageDialogOpen());
       }).catch(function() {
         // Senyap: DOM fallback hanya lewat cek manual ("Cek token").
       });
-    }, 1500);
+    }, 4000);
   }
 
   // ------------------------------------------------------------------
@@ -1277,6 +1294,44 @@ object TokenJs {
     }
     return name;
   }
+  // v1.0.35 (bug 6): deteksi email sesi live dari halaman /settings.
+  // Hanya di /settings (halaman akun menampilkan email yang login)
+  // dan hanya dari baris yang mengandung kata "email" — supaya alamat
+  // lain (mis. support) tidak tertangkap. Email harus stabil di 2
+  // pindai berurutan sebelum dilaporkan ke bridge.
+  var lastSettingsEmail = '';
+  var lastSettingsEmailConfirmed = false;
+  var lastEmailScanAt = 0;
+  function findSettingsEmail(text) {
+    var lines = String(text || '').split('\n');
+    for (var i = 0; i < lines.length; i++) {
+      var line = lines[i];
+      if (!/email/i.test(line)) continue;
+      var m = line.match(/[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/);
+      if (m) return m[0];
+    }
+    return '';
+  }
+  function detectEmail() {
+    try {
+      if (!location.pathname || location.pathname.indexOf('/settings') !== 0) return;
+      var now = Date.now();
+      if (now - lastEmailScanAt < 5000) return;
+      lastEmailScanAt = now;
+      var text = (document.body && document.body.innerText) || '';
+      var email = findSettingsEmail(text);
+      if (!email) return;
+      if (email === lastSettingsEmail) {
+        if (!lastSettingsEmailConfirmed) {
+          lastSettingsEmailConfirmed = true;
+          callAccountBridge('onDetectedEmail', [email, 'settings']);
+        }
+      } else {
+        lastSettingsEmail = email;
+        lastSettingsEmailConfirmed = false;
+      }
+    } catch (e) {}
+  }
   // Observer langsung di elemen <title> (title ada di <head>;
   // observer body TIDAK melihat perubahannya — BUG 8 v0.35).
   try {
@@ -1302,7 +1357,7 @@ object TokenJs {
   }
   function detectAvatar() {
     var now = Date.now();
-    if (now - lastAvatarScanAt < 2000) return; // pindai max 1x/2 dtk
+    if (now - lastAvatarScanAt < 5000) return; // pindai max 1x/5 dtk (v1.0.35, bug 3 — dulu 1x/2 dtk)
     lastAvatarScanAt = now;
     var best = null, bestScore = 0;
     function consider(src, el) {
@@ -1339,13 +1394,16 @@ object TokenJs {
     }
   }
 
-  // Cek berkala 400 ms (BUG 8 v0.35) + sekali sesudah halaman tenang 2,5 dtk.
-  setInterval(function() { detectIdentity(); detectAvatar(); }, 400);
-  setTimeout(function() { detectIdentity(); detectAvatar(); }, 2500);
+  // Cek berkala (BUG 8 v0.35) + sekali sesudah halaman tenang 2,5 dtk.
+  // v1.0.35 (bug 3): 400 ms → 1500 ms — perubahan judul sudah
+  // ditangkap MutationObserver secara instan; interval hanya cadangan.
+  setInterval(function() { detectIdentity(); detectAvatar(); detectEmail(); }, 1500);
+  setTimeout(function() { detectIdentity(); detectAvatar(); detectEmail(); }, 2500);
 
   scheduleInitialSync();
   detectIdentity();
   detectAvatar();
+  detectEmail();
 })();
 """
 }

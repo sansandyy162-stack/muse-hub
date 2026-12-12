@@ -333,10 +333,22 @@ fun AccountCard(
                     fontWeight = FontWeight.Bold,
                 )
                 Text(
-                    text = account.email,
+                    // v1.0.35 (bug 6): email kosong = jujur belum
+                    // terdeteksi, bukan baris kosong.
+                    text = account.email.ifBlank { "Email belum terdeteksi" },
                     style = MaterialTheme.typography.bodyMedium,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
+                // v1.0.35 (bug 6): kapan token terakhir berhasil dicek
+                // — supaya angka yang sudah basi berhari-hari terlihat
+                // basi, bukan dikira angka akun yang sedang dipakai.
+                if (account.tokenCheckedAt > 0L) {
+                    Text(
+                        text = "Token dicek: ${formatRelativeTime(account.tokenCheckedAt)}",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
                 // v1.0.5: badge "Sesi berakhir" yang jelas bila akun
                 // perlu login ulang. Ketuk kartu tetap membuka sesi
                 // (halaman login) seperti biasa.

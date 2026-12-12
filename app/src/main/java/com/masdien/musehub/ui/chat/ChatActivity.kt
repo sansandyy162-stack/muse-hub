@@ -9,10 +9,12 @@ import android.content.Intent
 import android.content.IntentFilter
 import android.net.Uri
 import android.os.Bundle
+import android.os.Message
 import android.webkit.CookieManager
 import android.webkit.ValueCallback
 import android.webkit.WebChromeClient
 import android.webkit.WebChromeClient.FileChooserParams
+import android.webkit.WebResourceError
 import android.webkit.WebResourceRequest
 import android.webkit.WebView
 import android.webkit.WebViewClient
@@ -318,11 +320,18 @@ open class ChatActivity : ComponentActivity() {
             sessionMarkedOpen = true
         }
         resumeStartedAtMs = System.currentTimeMillis()
-        DashboardStore.markOpened(this, slotId)
+        // v1.0.35 (bug 3): bookkeeping sesi (tulis file JSON + kunci
+        // lintas proses, bisa spin sampai ~150 ms bila diperebutkan)
+        // JANGAN di main thread — jalur masuk akun tidak boleh
+        // menunggu I/O disk. `markSessionOpen` di onCreate tetap
+        // sinkron supaya tab akun ini langsung ada di bar tab.
+        kotlin.concurrent.thread(name = "session-bookkeeping", start = true) {
+            runCatching {
+                DashboardStore.markOpened(this@ChatActivity, slotId)
+                DashboardStore.recordLastActive(this@ChatActivity, slotId)
+            }
+        }
         BadgeHelper.syncBadge(this)
-        // v1.0.6: auto-sleep — catat terakhir aktif + mulai sapuan
-        // berkala (sesi ini dikecualikan sebagai foreground).
-        DashboardStore.recordLastActive(this, slotId)
         if (autoSleepScheduler == null) {
             autoSleepScheduler = AutoSleep.Scheduler(applicationContext, foregroundSlotId = slotId)
         }
@@ -333,12 +342,20 @@ open class ChatActivity : ComponentActivity() {
         super.onPause()
         if (resumeStartedAtMs > 0L) {
             val seconds = (System.currentTimeMillis() - resumeStartedAtMs) / 1000
-            if (seconds > 0) DashboardStore.addSessionSeconds(this, slotId, seconds)
             resumeStartedAtMs = 0L
+            // v1.0.35 (bug 3): seperti onResume — tulis file di thread
+            // latar, jangan tahan main thread saat sesi ditinggalkan.
+            kotlin.concurrent.thread(name = "session-bookkeeping", start = true) {
+                runCatching {
+                    if (seconds > 0) {
+                        DashboardStore.addSessionSeconds(this@ChatActivity, slotId, seconds)
+                    }
+                    DashboardStore.recordLastActive(this@ChatActivity, slotId)
+                }
+            }
         }
-        // v1.0.6: catat terakhir aktif + hentikan sapuan (activity lain
-        // yang mengambil alih — scheduler-nya yang lanjut menyapu).
-        DashboardStore.recordLastActive(this, slotId)
+        // v1.0.6: hentikan sapuan (activity lain yang mengambil alih
+        // — scheduler-nya yang lanjut menyapu).
         autoSleepScheduler?.stop()
         // Flush cookie ke disk setiap kali sesi ditinggalkan, supaya
         // login tidak hilang kalau proses dimatikan Android.
@@ -356,6 +373,7 @@ open class ChatActivity : ComponentActivity() {
             try { DashboardStore.markSessionClosed(this, slotId) } catch (e: Exception) { /* abaikan */ }
             sessionMarkedOpen = false
         }
+        try { destroyPopup() } catch (e: Exception) { /* abaikan */ }
         try { attachedWebView?.destroy() } catch (e: Exception) { /* abaikan */ }
         attachedWebView = null
         super.onDestroy()
@@ -391,17 +409,47 @@ open class ChatActivity : ComponentActivity() {
             javaScriptEnabled = true
             domStorageEnabled = true
             databaseEnabled = true
+            // v1.0.35 (bug 4): izinkan halaman membuka jendela baru
+            // (window.open / target=_blank — dipakai tombol connect
+            // seperti "Buka WhatsApp"); tanpa ini ketukan itu diam
+            // saja. URL jendela baru ditangkap onCreateWindow di
+            // bawah dan di-route seperti navigasi biasa.
+            setSupportMultipleWindows(true)
+            javaScriptCanOpenWindowsAutomatically = true
         }
         webView.webViewClient = ChatWebViewClient()
         webView.webChromeClient = ChatWebChromeClient()
-        injectBridges(webView)
+        // v1.0.35 (bug 3): di sini HANYA daftarkan interface bridge —
+        // JANGAN evaluasi JS apa pun di halaman kosong sebelum
+        // loadUrl (TOKEN_JS ~1350 baris + bridge lain dievaluasi
+        // sia-sia di about:blank, lalu diulang lagi di onPageFinished
+        // untuk dokumen muse.ai yang sebenarnya).
+        registerBridges(webView)
+    }
+
+    /**
+     * Daftarkan interface bridge saja (tanpa evaluasi JS) — dipakai
+     * [configureChatWebView] sebelum halaman dimuat (v1.0.35, bug 3:
+     * evaluasi JS di about:blank adalah kerja sia-sia di jalur masuk
+     * akun). Evaluasi JS-nya tetap di [injectBridges] saat
+     * `onPageFinished`. `TokenBridge.registerOnly` mendaftarkan
+     * `MuseTokenBridge` tanpa mengevaluasi TOKEN_JS; bridge lain
+     * memang hanya mendaftarkan interface di `inject()`-nya.
+     */
+    private fun registerBridges(webView: WebView) {
+        tokenBridge?.registerOnly(webView)
+        notifyBridge?.inject(webView)
+        downloadBridge?.inject(webView)
+        accountBridge?.inject(webView)
     }
 
     /**
      * Urutan inject di `onPageFinished` (audit §7.4, tanpa RELAY_JS):
      * ENTER_NEWLINE_JS → token → notify → download → identitas.
-     * Dipanggil juga langsung sesudah [configureChatWebView] supaya
-     * halaman yang sudah ter-load sebelum attach tetap ter-inject.
+     * Sejak v1.0.35 HANYA dipanggil dari `onPageFinished` —
+     * [configureChatWebView] hanya mendaftarkan interface lewat
+     * [registerBridges] (evaluasi JS di about:blank sebelum loadUrl
+     * adalah kerja sia-sia di jalur masuk akun, bug 3).
      *
      * Catatan: `TokenBridge.inject` mendaftarkan interface + mengevaluasi
      * TOKEN_JS sendiri. `NotifyBridge`/`DownloadBridge`/`MuseAccountBridge`
@@ -418,6 +466,79 @@ open class ChatActivity : ComponentActivity() {
         accountBridge?.inject(webView)
     }
 
+    // ------------------------------------------------------------------
+    // Routing link keluar WebView (v1.0.34 + v1.0.35, bug 4) — dipakai
+    // ChatWebViewClient DAN jendela popup (onCreateWindow): satu
+    // implementasi untuk semua jalur link keluar.
+    // ------------------------------------------------------------------
+
+    /**
+     * Route satu URL: false = muat di WebView; true = sudah ditangani
+     * (intent dilempar / diabaikan). URL lengkap TIDAK PERNAH dicatat
+     * (token di query bisa bocor ke log) — hanya skema.
+     */
+    private fun handleExternalLink(url: String): Boolean {
+        return when (val route = ExternalLinkRouter.route(url)) {
+            ExternalLinkRouter.Route.LoadInWebView -> false
+            is ExternalLinkRouter.Route.OpenExternal -> {
+                openExternal(route.url)
+                true
+            }
+            is ExternalLinkRouter.Route.OpenIntent -> {
+                openIntent(route)
+                true
+            }
+            ExternalLinkRouter.Route.Ignore -> true
+        }
+    }
+
+    private fun openExternal(url: String) {
+        val scheme = ExternalLinkRouter.schemeOf(url)
+        try {
+            val intent = Intent(Intent.ACTION_VIEW, Uri.parse(url)).apply {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            // SENGAJA tanpa resolveActivity: sejak Android 11,
+            // resolveActivity difilter aturan package-visibility
+            // dan bisa mengembalikan null padahal aplikasinya ada.
+            // startActivity tidak difilter — bila tidak ada
+            // penangan, ActivityNotFoundException yang bicara.
+            startActivity(intent)
+        } catch (e: Exception) {
+            android.util.Log.w("ExternalLink", "gagal membuka link skema=$scheme")
+            toastNoHandler()
+        }
+    }
+
+    private fun openIntent(route: ExternalLinkRouter.Route.OpenIntent) {
+        try {
+            val intent = Intent.parseUri(route.url, Intent.URI_INTENT_SCHEME).apply {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            startActivity(intent)
+        } catch (e: ActivityNotFoundException) {
+            // Intent tidak bisa di-resolve — pakai fallback URL
+            // http(s) bila ada; kalau tidak, toast.
+            val fallback = route.fallbackUrl
+            if (fallback != null) {
+                attachedWebView?.loadUrl(fallback)
+            } else {
+                toastNoHandler()
+            }
+        } catch (e: Exception) {
+            android.util.Log.w("ExternalLink", "intent tidak valid")
+            toastNoHandler()
+        }
+    }
+
+    private fun toastNoHandler() {
+        Toast.makeText(
+            this@ChatActivity,
+            "Tidak ada aplikasi yang bisa membuka link ini",
+            Toast.LENGTH_SHORT,
+        ).show()
+    }
+
     private inner class ChatWebViewClient : WebViewClient() {
         /**
          * v1.0.34: link skema non-http(s) JANGAN dimuat di WebView —
@@ -427,77 +548,52 @@ open class ChatActivity : ComponentActivity() {
          * bila tidak ada penangan, toast dan jangan memuat apa pun.
          * URL lengkap TIDAK PERNAH dicatat (token di query bisa
          * bocor ke log) — hanya skema.
+         *
+         * v1.0.35 (bug 4): gate `isForMainFrame` DICABUT untuk skema
+         * non-http(s) — deep-link yang dipicu iframe tersembunyi
+         * (pola umum pemicu skema kustom) sebelumnya lolos begitu
+         * saja dan gagal di dalam iframe tanpa intent apa pun.
+         * http(s)/about:/blob: tetap dimuat (di frame-nya sendiri).
          */
         override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean {
-            if (!request.isForMainFrame) return false
-            return handleExternalLink(view, request.url.toString())
+            val url = request.url.toString()
+            if (!ExternalLinkRouter.shouldInterceptSubframe(url) && !request.isForMainFrame) {
+                return false
+            }
+            return handleExternalLink(url)
         }
 
         @Suppress("DEPRECATION")
         override fun shouldOverrideUrlLoading(view: WebView, url: String): Boolean {
-            return handleExternalLink(view, url)
+            return handleExternalLink(url)
         }
 
-        private fun handleExternalLink(view: WebView, url: String): Boolean {
-            return when (val route = ExternalLinkRouter.route(url)) {
-                ExternalLinkRouter.Route.LoadInWebView -> false
-                is ExternalLinkRouter.Route.OpenExternal -> {
-                    openExternal(view, route.url)
-                    true
-                }
-                is ExternalLinkRouter.Route.OpenIntent -> {
-                    openIntent(view, route)
-                    true
-                }
-                ExternalLinkRouter.Route.Ignore -> true
+        /**
+         * v1.0.35 (bug 4): jaring pengaman — bila WebView TETAP
+         * mencoba memuat URL skema tak dikenal (rantai redirect /
+         * jalur yang lolos dari shouldOverrideUrlLoading), tangkap
+         * ERR_UNKNOWN_URL_SCHEME dan lempar intent seperti biasa
+         * daripada menampilkan halaman error. Hanya untuk error
+         * skema; error http(s) lain (mis. tanpa internet) dibiarkan
+         * apa adanya.
+         */
+        override fun onReceivedError(
+            view: WebView,
+            request: WebResourceRequest,
+            error: WebResourceError,
+        ) {
+            super.onReceivedError(view, request, error)
+            // ERR_UNKNOWN_URL_SCHEME dipetakan WebView ke
+            // ERROR_UNSUPPORTED_SCHEME (-10) — tidak ada konstanta
+            // ERROR_UNKNOWN_URL_SCHEME di WebViewClient.
+            if (error.errorCode != ERROR_UNSUPPORTED_SCHEME) {
+                return
             }
-        }
-
-        private fun openExternal(view: WebView, url: String) {
-            val scheme = ExternalLinkRouter.schemeOf(url)
-            try {
-                val intent = Intent(Intent.ACTION_VIEW, Uri.parse(url)).apply {
-                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                }
-                // SENGAJA tanpa resolveActivity: sejak Android 11,
-                // resolveActivity difilter aturan package-visibility
-                // dan bisa mengembalikan null padahal aplikasinya ada.
-                // startActivity tidak difilter — bila tidak ada
-                // penangan, ActivityNotFoundException yang bicara.
-                view.context.startActivity(intent)
-            } catch (e: Exception) {
-                android.util.Log.w("ExternalLink", "gagal membuka link skema=$scheme")
-                toastNoHandler()
+            val url = request.url.toString()
+            if (ExternalLinkRouter.schemeOf(url) in setOf("http", "https", "", "about", "blob")) {
+                return
             }
-        }
-
-        private fun openIntent(view: WebView, route: ExternalLinkRouter.Route.OpenIntent) {
-            try {
-                val intent = Intent.parseUri(route.url, Intent.URI_INTENT_SCHEME).apply {
-                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                }
-                view.context.startActivity(intent)
-            } catch (e: ActivityNotFoundException) {
-                // Intent tidak bisa di-resolve — pakai fallback URL
-                // http(s) bila ada; kalau tidak, toast.
-                val fallback = route.fallbackUrl
-                if (fallback != null) {
-                    view.loadUrl(fallback)
-                } else {
-                    toastNoHandler()
-                }
-            } catch (e: Exception) {
-                android.util.Log.w("ExternalLink", "intent tidak valid")
-                toastNoHandler()
-            }
-        }
-
-        private fun toastNoHandler() {
-            Toast.makeText(
-                this@ChatActivity,
-                "Tidak ada aplikasi yang bisa membuka link ini",
-                Toast.LENGTH_SHORT,
-            ).show()
+            handleExternalLink(url)
         }
 
         override fun onPageFinished(view: WebView, url: String?) {
@@ -532,7 +628,10 @@ open class ChatActivity : ComponentActivity() {
         }
     }
 
-    /** WebChromeClient: hanya untuk pemilih file (tombol + di chat). */
+    /** WebView sementara untuk jendela baru (onCreateWindow, v1.0.35) — dihancurkan sesudah URL-nya di-route. */
+    private var pendingPopupWebView: WebView? = null
+
+    /** WebChromeClient: pemilih file (tombol + di chat) + jendela baru (v1.0.35, bug 4). */
     private inner class ChatWebChromeClient : WebChromeClient() {
         override fun onShowFileChooser(
             webView: WebView,
@@ -551,6 +650,91 @@ open class ChatActivity : ComponentActivity() {
                 fileChooserCallback = null
                 false
             }
+        }
+
+        /**
+         * v1.0.35 (bug 4): halaman membuka jendela baru
+         * (`window.open` / `target="_blank"` — dipakai tombol connect
+         * seperti "Buka WhatsApp"). Tanpa ini, WebView diam saja dan
+         * user mengira connect "gagal terus". Jendela sementara
+         * dibuat hanya untuk menangkap URL-nya: http(s) dimuat di
+         * WebView akun utama, skema lain dilempar intent seperti
+         * navigasi biasa, lalu jendela sementara dihancurkan.
+         */
+        override fun onCreateWindow(
+            view: WebView,
+            isDialog: Boolean,
+            isUserGesture: Boolean,
+            resultMsg: Message,
+        ): Boolean {
+            val popup = WebView(view.context).apply {
+                settings.javaScriptEnabled = true
+                webViewClient = object : WebViewClient() {
+                    override fun shouldOverrideUrlLoading(
+                        v: WebView,
+                        request: WebResourceRequest,
+                    ): Boolean {
+                        val url = request.url.toString()
+                        return if (ExternalLinkRouter.route(url) ==
+                            ExternalLinkRouter.Route.LoadInWebView
+                        ) {
+                            attachedWebView?.loadUrl(url)
+                            destroyPopup()
+                            true
+                        } else {
+                            handleExternalLink(url)
+                            destroyPopup()
+                            true
+                        }
+                    }
+
+                    @Suppress("DEPRECATION")
+                    override fun shouldOverrideUrlLoading(v: WebView, url: String): Boolean {
+                        return if (ExternalLinkRouter.route(url) ==
+                            ExternalLinkRouter.Route.LoadInWebView
+                        ) {
+                            attachedWebView?.loadUrl(url)
+                            destroyPopup()
+                            true
+                        } else {
+                            handleExternalLink(url)
+                            destroyPopup()
+                            true
+                        }
+                    }
+
+                    override fun onPageFinished(v: WebView, url: String?) {
+                        // Bila shouldOverrideUrlLoading tidak dipanggil
+                        // (mis. about:blank → redirect), pindahkan URL
+                        // http(s) ke WebView utama lalu hancurkan popup.
+                        val u = url.orEmpty()
+                        if (u.startsWith("http://") || u.startsWith("https://")) {
+                            attachedWebView?.loadUrl(u)
+                        }
+                        destroyPopup()
+                    }
+                }
+            }
+            pendingPopupWebView = popup
+            (resultMsg.obj as? WebView.WebViewTransport)?.webView = popup
+            resultMsg.sendToTarget()
+            return true
+        }
+    }
+
+    /** Hancurkan jendela popup sementara sesudah URL-nya di-route (v1.0.35, bug 4). */
+    private fun destroyPopup() {
+        val popup = pendingPopupWebView ?: return
+        pendingPopupWebView = null
+        try {
+            popup.stopLoading()
+        } catch (e: Exception) {
+            // Abaikan.
+        }
+        try {
+            popup.destroy()
+        } catch (e: Exception) {
+            // Abaikan.
         }
     }
 

@@ -2,6 +2,7 @@ package com.masdien.musehub.core
 
 import com.masdien.musehub.core.ExternalLinkRouter.Route
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -89,10 +90,37 @@ class ExternalLinkRouterTest {
     fun schemeOfExposesSchemeOnlyNeverFullUrl() {
         // Negatif: URL lengkap berisi token TIDAK PERNAH bocor —
         // satu-satunya yang boleh dicatat adalah skema (+ host).
-        val url = "whatsapp://hatch-link/?token=bAKbfC5aRG9-_AAQLEwBxeB6KdqK6A_DqJwKFqVloVs"
+        val url = "whatsapp://hatch-link/?token=CONTOH-TOKEN-BUKAN-ASLI"
         assertEquals("whatsapp", ExternalLinkRouter.schemeOf(url))
         assertEquals("tel", ExternalLinkRouter.schemeOf("tel:+628123456789"))
         assertEquals("", ExternalLinkRouter.schemeOf("/settings"))
         assertEquals("", ExternalLinkRouter.schemeOf(""))
+    }
+
+    // --- v1.0.35 (bug 4): routing subframe (iframe) ---
+
+    @Test
+    fun subframeCustomSchemeIsIntercepted() {
+        // Deep-link via iframe tersembunyi (pola umum pemicu skema
+        // kustom) harus jadi intent, bukan dimuat di iframe.
+        assertTrue(
+            ExternalLinkRouter.shouldInterceptSubframe(
+                "whatsapp://hatch-link/?token=CONTOH-TOKEN-BUKAN-ASLI",
+            ),
+        )
+        assertTrue(ExternalLinkRouter.shouldInterceptSubframe("tel:+628123456789"))
+        assertTrue(ExternalLinkRouter.shouldInterceptSubframe("intent://x/#Intent;scheme=x;end"))
+        assertTrue(ExternalLinkRouter.shouldInterceptSubframe("javascript:alert(1)"))
+    }
+
+    @Test
+    fun subframeHttpStaysInFrame() {
+        // http(s)/about:/blob: di iframe tetap dimuat seperti biasa.
+        assertFalse(ExternalLinkRouter.shouldInterceptSubframe("https://muse.ai/chat"))
+        assertFalse(ExternalLinkRouter.shouldInterceptSubframe("http://example.com/x"))
+        assertFalse(ExternalLinkRouter.shouldInterceptSubframe("about:blank"))
+        assertFalse(ExternalLinkRouter.shouldInterceptSubframe("blob:https://muse.ai/abc"))
+        assertFalse(ExternalLinkRouter.shouldInterceptSubframe("/settings"))
+        assertFalse(ExternalLinkRouter.shouldInterceptSubframe(null))
     }
 }

@@ -52,9 +52,18 @@ object ExternalLinkRouter {
         }
     }
 
+    /**
+     * v1.0.35 (bug 4): true bila navigasi SUBFRAME (iframe) URL ini
+     * harus dicegat — skema non-http(s) di iframe (mis. iframe
+     * tersembunyi pemicu deep-link `whatsapp://hatch-link`) tidak
+     * boleh dimuat WebView; lempar intent ke aplikasi yang tepat.
+     * http(s) / about: / blob: / tanpa skema tetap dimuat di iframe
+     * seperti biasa.
+     */
+    fun shouldInterceptSubframe(url: String?): Boolean = route(url) != Route.LoadInWebView
+
     /** Skema huruf-kecil, atau "" bila tidak ada skema yang valid. */
-    fun schemeOf(url: String): String {
-        val colon = url.indexOf(':')
+    fun schemeOf(url: String): String {        val colon = url.indexOf(':')
         if (colon <= 0) return ""
         val raw = url.substring(0, colon)
         if (!raw.first().isLetter()) return ""

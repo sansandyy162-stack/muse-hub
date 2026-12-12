@@ -169,10 +169,19 @@ class AccountStore(context: Context) {
      * `MuseAccountBridge.onSessionStatus` — di luar file yang
      * boleh disentuh R4, lihat docs/r4-fix.md). Best-effort:
      * kegagalan tulis/hapus tidak dilempar.
+     * v1.0.35 (bug 6): email terdeteksi dari sesi lama ikut
+     * dibersihkan — email basi tidak boleh nyangkut di kartu.
+     * Email tersimpan (diketik manual) TIDAK dihapus: ia fallback
+     * bila sesi baru belum terdeteksi.
      */
     fun clearStaleIdentity(context: Context, slotId: String) {
         try {
             DashboardStore.setDetectedName(context, slotId, "")
+        } catch (e: Exception) {
+            // Diabaikan — pembersihan best-effort.
+        }
+        try {
+            DashboardStore.setDetectedEmail(context, slotId, "")
         } catch (e: Exception) {
             // Diabaikan — pembersihan best-effort.
         }

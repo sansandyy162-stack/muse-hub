@@ -175,6 +175,37 @@ class TokenBridge(
     }
 
     /**
+     * v1.0.35 (bug 3): daftarkan bridge SAJA tanpa mengevaluasi
+     * TOKEN_JS — dipakai [ChatActivity.configureChatWebView] sebelum
+     * halaman dimuat. Evaluasi JS di about:blank adalah kerja
+     * sia-sia di jalur masuk akun (TOKEN_JS dievaluasi lagi di
+     * `onPageFinished` untuk dokumen yang sebenarnya).
+     */
+    fun registerOnly(webView: WebView) {
+        this.webView = webView
+        mainHandler.post {
+            if (!bridgeAdded) {
+                webView.addJavascriptInterface(this, "MuseTokenBridge")
+                bridgeAdded = true
+            }
+        }
+    }
+
+    /**
+     * v1.0.35 (bug 3): gate auto-sync token senyap (dipanggil JS
+     * sebelum `fetchQuota()` awal). True bila token belum pernah
+     * terbaca atau terakhir dicek sudah lama — supaya masuk akun
+     * tidak selalu memicu pindai Turbopack + unduh chunk di saat
+     * halaman masih hydrate. Dipanggil dari thread JS WebView —
+     * baca file JSON kecil, aman di thread itu.
+     */
+    @JavascriptInterface
+    fun shouldAutoSync(): Boolean {
+        val last = DashboardStore.getToken(appContext, slotId).checkedAt
+        return decideAutoSync(last, System.currentTimeMillis())
+    }
+
+    /**
      * Catat halaman baru selesai dimuat — panggil dari `onPageFinished`
      * (v1.0.31). Halaman segar mereset dugaan bundle basi; bila cek
      * sesudahnya tetap "not found", flag disetel lagi oleh diagnostik.
@@ -691,6 +722,28 @@ class TokenBridge(
 
         /** Halaman dianggap basi bila dimuat lebih dari ini (v1.0.31). */
         const val PAGE_STALE_MS = 30L * 60L * 1000L
+
+        /**
+         * v1.0.35 (bug 3): jeda minimum antar auto-sync token senyap
+         * (15 menit). Masuk akun dengan token yang baru dicek tidak
+         * memicu lagi pindai Turbopack + unduh chunk di saat halaman
+         * masih hydrate.
+         */
+        const val AUTO_SYNC_MIN_INTERVAL_MS = 15L * 60L * 1000L
+
+        /**
+         * Keputusan auto-sync senyap — pure, unit-testable. True bila
+         * token belum pernah terbaca (`lastCheckedAtMs` <= 0) atau
+         * terakhir dicek sudah >= [minIntervalMs] lalu.
+         */
+        fun decideAutoSync(
+            lastCheckedAtMs: Long,
+            nowMs: Long,
+            minIntervalMs: Long = AUTO_SYNC_MIN_INTERVAL_MS,
+        ): Boolean {
+            if (lastCheckedAtMs <= 0L) return true
+            return nowMs - lastCheckedAtMs >= minIntervalMs
+        }
 
         /** Jeda minimum antar reload segar per akun (v1.0.31). */
         const val RELOAD_COOLDOWN_MS = 10L * 60L * 1000L

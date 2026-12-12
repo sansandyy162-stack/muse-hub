@@ -265,14 +265,19 @@ fun RoomChatScreen(
     ) { uri ->
         if (uri != null) {
             scope.launch {
-                val saved = runCatching {
+                val result = runCatching {
                     withContext(Dispatchers.IO) { savePickedUri(context, uri) }
-                }.getOrNull()
-                if (saved != null) {
-                    pendingAttachments = (pendingAttachments + saved)
-                        .take(MAX_PENDING_ATTACHMENTS)
-                } else {
-                    notice = "Gagal membaca gambar."
+                }.getOrElse { PickSaveResult.Failure(PickFailureReason.UNREADABLE) }
+                when (result) {
+                    is PickSaveResult.Success -> {
+                        pendingAttachments = (pendingAttachments + result.file)
+                            .take(MAX_PENDING_ATTACHMENTS)
+                    }
+                    is PickSaveResult.Failure -> {
+                        // v1.0.35 (bug 5): jangan diam-diam gagal —
+                        // beri tahu user penyebabnya supaya bisa bertindak.
+                        notice = pickFailureMessage(result.reason, isImage = true)
+                    }
                 }
             }
         }
@@ -282,14 +287,17 @@ fun RoomChatScreen(
     ) { uri ->
         if (uri != null) {
             scope.launch {
-                val saved = runCatching {
+                val result = runCatching {
                     withContext(Dispatchers.IO) { savePickedUri(context, uri) }
-                }.getOrNull()
-                if (saved != null) {
-                    pendingAttachments = (pendingAttachments + saved)
-                        .take(MAX_PENDING_ATTACHMENTS)
-                } else {
-                    notice = "Gagal membaca file."
+                }.getOrElse { PickSaveResult.Failure(PickFailureReason.UNREADABLE) }
+                when (result) {
+                    is PickSaveResult.Success -> {
+                        pendingAttachments = (pendingAttachments + result.file)
+                            .take(MAX_PENDING_ATTACHMENTS)
+                    }
+                    is PickSaveResult.Failure -> {
+                        notice = pickFailureMessage(result.reason, isImage = false)
+                    }
                 }
             }
         }
@@ -1003,35 +1011,125 @@ private fun buildAttachmentNote(attachments: List<RelayRoom.AttachedFile>): Stri
     }
 
 /**
+ * Hasil salinan file dari picker (v1.0.35, bug 5) — alasan gagal
+ * dibedakan supaya pesan ke user spesifik, bukan satu "Gagal
+ * membaca gambar." untuk semua penyebab.
+ */
+sealed interface PickSaveResult {
+    data class Success(val file: RelayRoom.AttachedFile) : PickSaveResult
+    data class Failure(val reason: PickFailureReason) : PickSaveResult
+}
+
+/** Penyebab gagal menyalin file dari picker (v1.0.35, bug 5). */
+enum class PickFailureReason {
+    /** Izin baca URI picker sudah kedaluwarsa — pilih lagi. */
+    PERMISSION,
+    /** Isi tidak bisa dibaca (mis. foto cloud belum terunduh). */
+    UNREADABLE,
+    /** File melebihi batas 200 MB. */
+    TOO_LARGE,
+    /** Gagal menulis ke Downloads. */
+    STORAGE,
+}
+
+/**
+ * Pesan kegagalan per alasan (v1.0.35, bug 5) — pure, unit-testable.
+ * [isImage] = true untuk pemilih gambar, false untuk pemilih file.
+ */
+internal fun pickFailureMessage(reason: PickFailureReason, isImage: Boolean): String {
+    val kind = if (isImage) "gambar" else "file"
+    return when (reason) {
+        PickFailureReason.PERMISSION ->
+            "Izin baca $kind kedaluwarsa — pilih lagi ${kind}nya."
+        PickFailureReason.UNREADABLE ->
+            if (isImage) {
+                "Gambar tidak bisa dibaca — mungkin belum terunduh dari cloud. " +
+                    "Buka dulu di galeri, lalu pilih lagi."
+            } else {
+                "File tidak bisa dibaca — coba pilih lagi."
+            }
+        PickFailureReason.TOO_LARGE -> "File terlalu besar (maks 200 MB)."
+        PickFailureReason.STORAGE ->
+            "Gagal menyimpan $kind — periksa ruang penyimpanan."
+    }
+}
+
+/**
+ * Nama file cadangan bila query metadata picker gagal (v1.0.35,
+ * bug 5) — dari segmen terakhir URI + ekstensi MIME. Pure,
+ * unit-testable. Sebelumnya query null langsung menggagalkan
+ * seluruh salinan walau isinya sebenarnya bisa dibaca.
+ */
+internal fun derivePickedFileName(uriString: String, mimeType: String): String {
+    val last = uriString.substringAfterLast('/').substringAfterLast(':').trim()
+    val base = last.ifBlank { "file" }
+    return DownloadSaver.sanitizeFilename(base, mimeType)
+}
+
+/**
  * Salin file yang dipilih dari picker ke subfolder "Muse Hub" di
  * Downloads (v1.0.20) dan kembalikan sebagai [RelayRoom.AttachedFile]
- * lokal (siap dilampirkan ke pesan + dibuka via openFile). Null bila
- * isi tidak bisa dibaca atau penyimpanan gagal. Stream diserahkan ke
- * [DownloadSaver.saveStreamToDownloads] (ditutup di sana).
+ * lokal (siap dilampirkan ke pesan + dibuka via openFile).
+ * Stream diserahkan ke [DownloadSaver.saveStreamToDownloads] (ditutup
+ * di sana).
+ *
+ * v1.0.35 (bug 5 — kenapa "kadang bisa, kadang tidak"):
+ * - `SIZE` dari `OpenableColumns` TIDAK dipakai sebagai kontrak byte
+ *   (`contentLength = -1`): untuk foto cloud/Google Photos, SIZE
+ *   adalah perkiraan — byte aktual bisa berbeda, dan pemeriksaan
+ *   "unduhan tidak lengkap" di `copyStream` melempar lalu salinan
+ *   gagal. Foto lokal (SIZE akurat) selalu lolos — makanya intermiten.
+ * - Query metadata yang gagal TIDAK LAGI menggagalkan salinan:
+ *   nama diambil dari URI + MIME.
+ * - `SecurityException` (izin URI kedaluwarsa) dibedakan dari isi
+ *   yang tidak bisa dibaca — pesan ke user spesifik per penyebab.
  */
-private suspend fun savePickedUri(context: Context, uri: Uri): RelayRoom.AttachedFile? {
+private suspend fun savePickedUri(context: Context, uri: Uri): PickSaveResult {
     val resolver = context.contentResolver
-    val (displayName, sizeBytes, mimeType) = resolver.query(
-        uri,
-        arrayOf(OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE),
-        null, null, null,
-    )?.use { cursor ->
-        if (!cursor.moveToFirst()) return@use null
-        val nameIdx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
-        val sizeIdx = cursor.getColumnIndex(OpenableColumns.SIZE)
-        Triple(
-            if (nameIdx >= 0) cursor.getString(nameIdx).orEmpty() else "",
-            if (sizeIdx >= 0) cursor.getLong(sizeIdx).takeIf { it > 0 } else null,
-            resolver.getType(uri).orEmpty(),
-        )
-    } ?: return null
-    val savedName = resolver.openInputStream(uri)?.use { input ->
+    var displayName = ""
+    var sizeBytes: Long? = null
+    var mimeType = ""
+    try {
+        resolver.query(
+            uri,
+            arrayOf(OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE),
+            null, null, null,
+        )?.use { cursor ->
+            if (cursor.moveToFirst()) {
+                val nameIdx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                val sizeIdx = cursor.getColumnIndex(OpenableColumns.SIZE)
+                if (nameIdx >= 0) displayName = cursor.getString(nameIdx).orEmpty()
+                if (sizeIdx >= 0) sizeBytes = cursor.getLong(sizeIdx).takeIf { it > 0 }
+            }
+        }
+    } catch (e: Exception) {
+        // Metadata gagal — lanjut dengan nama cadangan (bukan gagal).
+    }
+    try {
+        mimeType = resolver.getType(uri).orEmpty()
+    } catch (e: Exception) {
+        // Abaikan — MIME kosong ditangani di bawah.
+    }
+    if (sizeBytes != null && sizeBytes > DownloadSaver.MAX_REMOTE_DOWNLOAD_BYTES) {
+        return PickSaveResult.Failure(PickFailureReason.TOO_LARGE)
+    }
+    val fileName = displayName.ifBlank { derivePickedFileName(uri.toString(), mimeType) }
+    val input = try {
+        resolver.openInputStream(uri)
+    } catch (e: SecurityException) {
+        return PickSaveResult.Failure(PickFailureReason.PERMISSION)
+    } catch (e: Exception) {
+        return PickSaveResult.Failure(PickFailureReason.UNREADABLE)
+    } ?: return PickSaveResult.Failure(PickFailureReason.UNREADABLE)
+    val savedName = input.use {
         DownloadSaver.saveStreamToDownloads(
-            context, input, displayName.ifBlank { "file" },
+            context, it, fileName,
             mimeType.ifBlank { "*/*" },
-            contentLength = sizeBytes ?: -1L,
+            // SIZE picker tidak bisa dipercaya (lihat atas) — jangan
+            // pakai sebagai kontrak byte.
+            contentLength = -1L,
         )
-    } ?: return null
+    } ?: return PickSaveResult.Failure(PickFailureReason.STORAGE)
     // Jalur File API ke file yang sama (dipakai localPath — pola
     // yang sama dipakai TurnFileDetector + openFile).
     val localPath = File(
@@ -1040,10 +1138,12 @@ private suspend fun savePickedUri(context: Context, uri: Uri): RelayRoom.Attache
     ).absolutePath
     val savedSize = File(localPath).takeIf { it.isFile }?.length()?.takeIf { it > 0 }
         ?: sizeBytes
-    return RelayRoom.AttachedFile(
-        name = savedName,
-        sizeBytes = savedSize,
-        localPath = localPath,
+    return PickSaveResult.Success(
+        RelayRoom.AttachedFile(
+            name = savedName,
+            sizeBytes = savedSize,
+            localPath = localPath,
+        ),
     )
 }
 

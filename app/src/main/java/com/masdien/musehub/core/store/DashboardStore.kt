@@ -48,6 +48,8 @@ object DashboardStore {
     const val EXTRA_EXTRA_TEXT = "extraText"
     const val EXTRA_PLAN_NAME = "planName"
     const val EXTRA_DETECTED_NAME = "detectedName"
+    /** Email terdeteksi dari sesi live (v1.0.35, bug 6). */
+    const val EXTRA_DETECTED_EMAIL = "detectedEmail"
     const val EXTRA_SESSION_EXPIRED = "sessionExpired"
     const val EXTRA_UNREAD = "unread"
     const val EXTRA_REPLIES_TODAY = "repliesToday"
@@ -178,6 +180,15 @@ object DashboardStore {
         val vmName: String = "",
         val sessionExpired: Boolean = false,
         val updatedAt: Long = 0L,
+        /**
+         * Email terdeteksi dari SESI LIVE (v1.0.35, bug 6) — dari
+         * respons `/api/session` atau halaman /settings. Menang atas
+         * email tersimpan [AccountStore] (yang diketik manual saat
+         * tambah akun dan tidak pernah diverifikasi) saat ditampilkan
+         * di kartu. "" = belum terdeteksi (jujur kosong, bukan email
+         * lama yang dipaksakan).
+         */
+        val detectedEmail: String = "",
     )
 
     private fun acctFile(context: Context, slotId: String) =
@@ -189,6 +200,7 @@ object DashboardStore {
         put("vmName", a.vmName)
         put("sessionExpired", a.sessionExpired)
         put("updatedAt", a.updatedAt)
+        put("detectedEmail", a.detectedEmail)
     }.toString()
 
     private fun acctFromJson(s: String): AccountInfo? = try {
@@ -199,6 +211,7 @@ object DashboardStore {
             vmName = j.optString("vmName", ""),
             sessionExpired = j.optBoolean("sessionExpired", false),
             updatedAt = j.optLong("updatedAt", 0L),
+            detectedEmail = j.optString("detectedEmail", ""),
         )
     } catch (e: Exception) {
         null
@@ -211,6 +224,7 @@ object DashboardStore {
             putExtra(EXTRA_KIND, KIND_ACCT)
             putExtra(EXTRA_SLOT_ID, slotId)
             putExtra(EXTRA_DETECTED_NAME, info.detectedName)
+            putExtra(EXTRA_DETECTED_EMAIL, info.detectedEmail)
             putExtra(EXTRA_SESSION_EXPIRED, info.sessionExpired)
         }
         context.sendBroadcast(intent)
@@ -229,6 +243,18 @@ object DashboardStore {
         val cur = getAccountInfo(context, slotId)
         if (cur.detectedName == name) return false
         saveAccountInfo(context, slotId, cur.copy(detectedName = name, updatedAt = System.currentTimeMillis()))
+        return true
+    }
+
+    /**
+     * Set email terdeteksi dari sesi live (v1.0.35, bug 6); tulis
+     * hanya kalau berubah. "" = bersihkan (mis. sesi kedaluwarsa —
+     * email dari sesi lama tidak boleh nyangkut).
+     */
+    fun setDetectedEmail(context: Context, slotId: String, email: String): Boolean {
+        val cur = getAccountInfo(context, slotId)
+        if (cur.detectedEmail == email) return false
+        saveAccountInfo(context, slotId, cur.copy(detectedEmail = email, updatedAt = System.currentTimeMillis()))
         return true
     }
 

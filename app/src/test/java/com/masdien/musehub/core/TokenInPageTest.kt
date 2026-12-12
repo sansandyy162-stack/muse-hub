@@ -366,4 +366,23 @@ class TokenInPageTest {
             TokenBridge.sanitizeTokenDiagnostic("x".repeat(3000)).length,
         )
     }
+
+    @Test
+    fun v1035PayloadMarkersPresent() {
+        // v1.0.35: gate + tunda auto-sync (bug 3) dan deteksi email
+        // sesi live (bug 6) harus ada di payload JS yang dikirim.
+        val js = TokenJs.TOKEN_JS
+        listOf(
+            "shouldAutoSync",
+            "onDetectedEmail",
+            "findSettingsEmail",
+            "detectEmail",
+        ).forEach { marker ->
+            assertTrue("TOKEN_JS harus memuat $marker", js.contains(marker))
+        }
+        // Auto-sync ditunda sampai halaman tenang (bukan 1500 ms lagi).
+        assertTrue("auto-sync harus ditunda 4000 ms", js.contains("}, 4000);"))
+        // Polling identitas diperlambat (bukan 400 ms lagi).
+        assertTrue("interval identitas harus 1500 ms", js.contains("}, 1500);"))
+    }
 }

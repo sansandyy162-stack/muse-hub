@@ -6,6 +6,7 @@ import androidx.compose.ui.graphics.asImageBitmap
 import com.masdien.musehub.core.AccountRegistry
 import com.masdien.musehub.core.AccountStore
 import com.masdien.musehub.core.AvatarStore
+import com.masdien.musehub.core.MuseAccountBridge
 import com.masdien.musehub.core.parseExtraTotalLabel
 import com.masdien.musehub.core.parseExtraUsedPercent
 import com.masdien.musehub.core.store.DashboardStore
@@ -64,7 +65,13 @@ fun loadDashboardAccounts(context: Context, onlyOpenSessions: Boolean = false): 
                 info.detectedName.ifBlank { null },
                 sessionExpired = info.sessionExpired,
             ),
-            email = store.getEmail(entry.slotId),
+            // v1.0.35 (bug 6): email terdeteksi dari sesi live menang
+            // atas email yang diketik manual saat tambah akun — kartu
+            // menampilkan akun yang sedang dipakai, bukan email lama.
+            email = MuseAccountBridge.resolveDisplayEmail(
+                info.detectedEmail,
+                store.getEmail(entry.slotId),
+            ),
             // -1 = belum terbaca; kartu menanganinya secara eksplisit.
             freeTokenPercent = token.remainingPct,
             // null = belum terbaca — JANGAN di-coerce ke 0 (bug v1.0.0:
@@ -132,7 +139,12 @@ fun loadLightAccounts(context: Context, onlyOpenSessions: Boolean = false): List
                 detectedName = info?.detectedName?.ifBlank { null },
                 sessionExpired = info?.sessionExpired ?: false,
             ),
-            email = store.getEmail(entry.slotId),
+            // v1.0.35 (bug 6): sama seperti daftar lengkap — email
+            // sesi live menang atas email manual (lihat atas).
+            email = MuseAccountBridge.resolveDisplayEmail(
+                info?.detectedEmail.orEmpty(),
+                store.getEmail(entry.slotId),
+            ),
             // -1 / null = belum terbaca; tab bar tidak menampilkan token.
             freeTokenPercent = -1,
             extraTokenUsedPercent = null,
