@@ -27,18 +27,23 @@ class PickedFileHelperTest {
 
     @Test
     fun deriveNameFallsBackToFileWithMimeExtension() {
-        // Segmen terakhir tanpa nama file (ID media) → "file" +
-        // ekstensi dari MIME.
+        // Segmen terakhir URI adalah ID media tanpa nama file — ID itu
+        // dipakai sebagai nama + ekstensi dari MIME.
         assertEquals(
-            "file.jpg",
+            "12345.jpg",
             derivePickedFileName(
                 "content://com.google.android.apps.photos.contentprovider/12345",
                 "image/jpeg",
             ),
         )
         assertEquals(
-            "file.png",
+            "99.png",
             derivePickedFileName("content://media/external/images/media/99", "image/png"),
+        )
+        // URI tanpa segmen terakhir sama sekali → fallback "file".
+        assertEquals(
+            "file.jpg",
+            derivePickedFileName("content://media/external/images/media/", "image/jpeg"),
         )
     }
 
