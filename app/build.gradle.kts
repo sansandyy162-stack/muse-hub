@@ -28,8 +28,8 @@ android {
         // bisa memisahkan data dir WebView per akun, jadi tidak didukung.
         minSdk = 28
         targetSdk = 34
-        versionCode = 35
-        versionName = "1.0.35"
+        versionCode = 36
+        versionName = "1.0.36"
     }
 
     signingConfigs {
@@ -111,6 +111,11 @@ dependencies {
     // M2 (PoC native): OkHttp untuk REST Muse (auth_check, lease-vm,
     // token). Pin 4.12.0 — jangan naikkan tanpa cek ulang di CI.
     implementation("com.squareup.okhttp3:okhttp:4.12.0")
+
+    // v1.0.36: ProxyController untuk override proxy WebView per
+    // proses (fitur proxy ganti lokasi IP). Pin 1.12.1 — versi
+    // terakhir yang nyaman dengan compileSdk 34.
+    implementation("androidx.webkit:webkit:1.12.1")
 
     debugImplementation("androidx.compose.ui:ui-tooling")
     debugImplementation("androidx.compose.ui:ui-test-manifest")

@@ -6,7 +6,7 @@ import android.os.Looper
 import com.masdien.musehub.BuildConfig
 import org.json.JSONObject
 import java.net.HttpURLConnection
-import java.net.URL
+import com.masdien.musehub.core.proxy.ProxyRuntime
 
 /**
  * Cek update otomatis — dipanen dari Circle-Muse (audit-harvest.md §7.6).
@@ -256,7 +256,8 @@ object UpdateChecker {
     private fun fetchLatest(): UpdateInfo? {
         var connection: HttpURLConnection? = null
         return try {
-            connection = (URL(API_URL).openConnection() as HttpURLConnection).apply {
+            // v1.0.36: lewat proxy bila aktif — konsisten, tanpa jalur langsung diam-diam.
+            connection = ProxyRuntime.openConnection(API_URL).apply {
                 requestMethod = "GET"
                 setRequestProperty("Accept", "application/vnd.github+json")
                 connectTimeout = CONNECT_TIMEOUT_MS

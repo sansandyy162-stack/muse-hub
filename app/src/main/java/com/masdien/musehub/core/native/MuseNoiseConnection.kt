@@ -1,5 +1,6 @@
 package com.masdien.musehub.core.native
 
+import com.masdien.musehub.core.proxy.ProxyRuntime
 import java.io.ByteArrayOutputStream
 import java.io.IOException
 import java.security.SecureRandom
@@ -137,6 +138,11 @@ class OkHttpNoiseSocketFactory(
             .connectTimeout(12, TimeUnit.SECONDS)
             .readTimeout(0, TimeUnit.SECONDS)
             .writeTimeout(15, TimeUnit.SECONDS)
+            // v1.0.36: WSS Noise WAJIB lewat proxy yang sama dengan
+            // WebView bila proxy aktif (CONNECT tunnel lewat
+            // penerus lokal) — kalau tidak, IP asli bocor ke
+            // gateway Muse lewat jalur ini. Selector dinamis.
+            .proxySelector(ProxyRuntime.proxySelector())
             .build()
     }
 

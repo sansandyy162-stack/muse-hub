@@ -1,5 +1,6 @@
 package com.masdien.musehub.core.native
 
+import com.masdien.musehub.core.proxy.ProxyRuntime
 import java.io.IOException
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
@@ -84,6 +85,11 @@ class OkHttpMuseHttpClient(
         .connectTimeout(10, TimeUnit.SECONDS)
         .readTimeout(15, TimeUnit.SECONDS)
         .writeTimeout(15, TimeUnit.SECONDS)
+        // v1.0.36: REST native WAJIB lewat proxy yang sama dengan
+        // WebView bila proxy aktif — kalau tidak, IP asli bocor ke
+        // server Muse lewat jalur ini. Selector dinamis: dibaca
+        // ulang tiap koneksi, ikut setting terbaru.
+        .proxySelector(ProxyRuntime.proxySelector())
         .build()
 
     override fun post(request: HttpRequest): HttpResponse {

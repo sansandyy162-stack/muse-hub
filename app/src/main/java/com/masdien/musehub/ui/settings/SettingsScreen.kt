@@ -249,6 +249,11 @@ fun SettingsScreen(
                 }
             }
 
+            // ---- Proxy (ganti lokasi IP, v1.0.36) -------------------------
+            item {
+                ProxySettingsSection()
+            }
+
             // ---- Konfig testing --------------------------------------------
             item {
                 SettingsSection(title = "Konfig testing") {

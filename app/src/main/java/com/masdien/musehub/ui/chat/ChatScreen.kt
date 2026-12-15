@@ -67,8 +67,14 @@ fun ChatScreen(
      * loadUrl — untuk memasang setting + client + bridge
      * (ChatActivity.configureChatWebView). Tanpa hook ini inject
      * token/notifikasi/download tidak jalan.
+     *
+     * Return true = boleh loadUrl muse.ai sekarang. Return false
+     * (v1.0.36, gerbang proxy: override sedang dipasang atau proxy
+     * aktif tapi tidak bisa diterapkan) = JANGAN muat apa pun —
+     * ChatActivity yang memuat halaman sesudah gerbang terbuka
+     * atau menampilkan halaman error proxy.
      */
-    onWebViewCreated: (WebView) -> Unit = {},
+    onWebViewCreated: (WebView) -> Boolean = { true },
     /** Ketuk × di tab: akhiri WebView/sesi akun itu (hemat RAM, v1.0.5). */
     onTabClose: (Account) -> Unit = {},
     modifier: Modifier = Modifier,
@@ -171,9 +177,13 @@ fun ChatScreen(
                                     }
                                     // Hook integrasi v1: ChatActivity
                                     // memasang client + bridge di sini,
-                                    // SEBELUM halaman dimuat.
-                                    onWebViewCreated(this)
-                                    loadUrl("https://muse.ai")
+                                    // SEBELUM halaman dimuat. Return
+                                    // false = gerbang proxy menahan
+                                    // muat (v1.0.36) — ChatActivity
+                                    // yang memuat sesudahnya.
+                                    if (onWebViewCreated(this)) {
+                                        loadUrl("https://muse.ai")
+                                    }
                                 }
                             }
                             if (container.childCount == 0 || container.getChildAt(0) !== webView) {

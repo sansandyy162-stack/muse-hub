@@ -9,7 +9,7 @@ import android.provider.MediaStore
 import java.io.File
 import java.io.OutputStream
 import java.net.HttpURLConnection
-import java.net.URL
+import com.masdien.musehub.core.proxy.ProxyRuntime
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 
@@ -125,7 +125,8 @@ object DownloadSaver {
     ): String? {
         var connection: HttpURLConnection? = null
         return try {
-            connection = (URL(url).openConnection() as HttpURLConnection).apply {
+            // v1.0.36: lewat proxy bila aktif, sama seperti WebView.
+            connection = ProxyRuntime.openConnection(url).apply {
                 requestMethod = "GET"
                 instanceFollowRedirects = true
                 connectTimeout = 15_000

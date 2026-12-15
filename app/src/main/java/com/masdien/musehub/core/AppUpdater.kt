@@ -7,10 +7,10 @@ import android.os.Build
 import android.provider.Settings
 import androidx.core.content.FileProvider
 import com.masdien.musehub.core.RealFileRepository.Companion.APK_MIME_TYPE
+import com.masdien.musehub.core.proxy.ProxyRuntime
 import java.io.File
 import java.io.FileOutputStream
 import java.net.HttpURLConnection
-import java.net.URL
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
@@ -101,7 +101,8 @@ object AppUpdater {
     ): DownloadResult {
         var connection: HttpURLConnection? = null
         return try {
-            connection = (URL(url).openConnection() as HttpURLConnection).apply {
+            // v1.0.36: lewat proxy bila aktif — konsisten, tanpa jalur langsung diam-diam.
+            connection = ProxyRuntime.openConnection(url).apply {
                 requestMethod = "GET"
                 instanceFollowRedirects = true
                 setRequestProperty("Accept", "application/vnd.android.package-archive, */*")

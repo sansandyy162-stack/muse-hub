@@ -4,6 +4,7 @@ import android.app.Application
 import android.os.Build
 import android.util.Log
 import android.webkit.WebView
+import com.masdien.musehub.core.proxy.ProxyRuntime
 import com.masdien.musehub.core.suffixForProcessName
 
 /**
@@ -27,8 +28,10 @@ import com.masdien.musehub.core.suffixForProcessName
 class MuseHubApp : Application() {
     override fun onCreate() {
         super.onCreate()
+        var isAccountProcess = false
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
             val suffix = suffixForProcessName(Application.getProcessName())
+            isAccountProcess = suffix != null
             if (suffix != null) {
                 try {
                     WebView.setDataDirectorySuffix(suffix)
@@ -41,5 +44,11 @@ class MuseHubApp : Application() {
             }
             // Proses utama: suffix null → tidak set apa-apa.
         }
+        // v1.0.36: runtime proxy per proses — baca setting global,
+        // jalankan penerus lokal bila aktif, dan (hanya proses akun)
+        // pasang override proxy WebView sedini mungkin, sebelum
+        // activity/WebView pertama dibuat, supaya muat pertama
+        // muse.ai tidak sempat jalan tanpa proxy.
+        ProxyRuntime.init(this, isAccountProcess)
     }
 }

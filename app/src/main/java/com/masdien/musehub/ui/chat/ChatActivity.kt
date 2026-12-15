@@ -45,6 +45,8 @@ import com.masdien.musehub.core.NotifyJs
 import com.masdien.musehub.core.SessionProbe
 import com.masdien.musehub.core.TokenBridge
 import com.masdien.musehub.core.TokenProvider
+import com.masdien.musehub.core.proxy.ProxyRuntime
+import com.masdien.musehub.core.proxy.ProxySettingsStore
 import com.masdien.musehub.core.store.DashboardStore
 import com.masdien.musehub.ui.dashboard.loadDashboardAccounts
 import com.masdien.musehub.ui.dashboard.loadLightAccounts
@@ -146,6 +148,109 @@ open class ChatActivity : ComponentActivity() {
         }
     }
 
+    /**
+     * Halaman awal muse.ai sudah dimuat/ditangani (v1.0.36 gerbang
+     * proxy). False selagi muat ditahan gerbang proxy atau halaman
+     * error proxy yang tampil — supaya perubahan setting bisa
+     * memuat muse.ai begitu gerbang terbuka.
+     */
+    private var initialPageHandled = false
+
+    /** Throttle toast error proxy (jangan spam tiap error jaringan). */
+    private var lastProxyErrorToastAtMs = 0L
+
+    /**
+     * Setting proxy berubah (disimpan dari Setting, proses utama) —
+     * v1.0.36. Baca ulang + pasang ulang override di proses ini.
+     * Bila halaman awal masih ditahan gerbang, muat muse.ai begitu
+     * gerbang terbuka. Bila halaman sudah jalan, override baru
+     * berlaku untuk koneksi berikutnya; koneksi yang sudah terbentuk
+     * bisa tetap di jalur lama, jadi user diberi tahu untuk membuka
+     * ulang tab supaya berlaku penuh.
+     */
+    private val proxyChangeReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            if (intent?.action != ProxySettingsStore.ACTION_PROXY_CHANGED) return
+            ProxyRuntime.reload()
+            when (ProxyRuntime.webViewGate()) {
+                ProxyRuntime.WebViewGate.ALLOWED_DIRECT,
+                ProxyRuntime.WebViewGate.ALLOWED_PROXY -> {
+                    if (!initialPageHandled) {
+                        initialPageHandled = true
+                        attachedWebView?.loadUrl("https://muse.ai")
+                    } else {
+                        toastProxyChanged()
+                    }
+                }
+                ProxyRuntime.WebViewGate.PENDING -> {
+                    ProxyRuntime.applyWebViewOverride { gate -> onProxyGateResolved(gate) }
+                    if (initialPageHandled) toastProxyChanged()
+                }
+                ProxyRuntime.WebViewGate.BLOCKED_UNSUPPORTED,
+                ProxyRuntime.WebViewGate.BLOCKED_INVALID -> {
+                    if (!initialPageHandled) {
+                        attachedWebView?.let { showProxyBlockedPage(it) }
+                    } else {
+                        toastProxyChanged()
+                    }
+                }
+            }
+        }
+    }
+
+    private fun toastProxyChanged() {
+        Toast.makeText(
+            this,
+            "Setting proxy berubah — tutup & buka ulang tab ini supaya berlaku penuh.",
+            Toast.LENGTH_LONG,
+        ).show()
+    }
+
+    /** Gerbang proxy selesai dipasang (callback main thread). */
+    private fun onProxyGateResolved(gate: ProxyRuntime.WebViewGate) {
+        if (initialPageHandled) return
+        when (gate) {
+            ProxyRuntime.WebViewGate.ALLOWED_DIRECT,
+            ProxyRuntime.WebViewGate.ALLOWED_PROXY -> {
+                initialPageHandled = true
+                attachedWebView?.loadUrl("https://muse.ai")
+            }
+            ProxyRuntime.WebViewGate.PENDING -> {
+                // Masih memasang (setting berubah di tengah) — dorong lagi.
+                ProxyRuntime.applyWebViewOverride { onProxyGateResolved(it) }
+            }
+            ProxyRuntime.WebViewGate.BLOCKED_UNSUPPORTED,
+            ProxyRuntime.WebViewGate.BLOCKED_INVALID -> {
+                attachedWebView?.let { showProxyBlockedPage(it) }
+            }
+        }
+    }
+
+    /**
+     * Halaman error proxy (v1.0.36): proxy aktif tapi tidak bisa
+     * diterapkan — tab DIBLOKIR daripada memuat muse.ai lewat
+     * koneksi langsung (IP asli bocor tanpa user tahu).
+     */
+    private fun showProxyBlockedPage(webView: WebView) {
+        val reason = ProxyRuntime.blockReason()
+            .replace("&", "&amp;")
+            .replace("<", "&lt;")
+            .replace(">", "&gt;")
+        val html = """
+            <!DOCTYPE html>
+            <html><head><meta charset="utf-8">
+            <meta name="viewport" content="width=device-width, initial-scale=1">
+            </head>
+            <body style="font-family:sans-serif;padding:24px;line-height:1.5">
+            <h2>Proxy aktif, tab diblokir</h2>
+            <p>$reason</p>
+            <p>Selama proxy aktif, aplikasi tidak akan memakai koneksi
+            langsung — supaya lokasi IP tidak bocor tanpa kamu tahu.</p>
+            </body></html>
+        """.trimIndent()
+        webView.loadDataWithBaseURL(null, html, "text/html", "utf-8", null)
+    }
+
     /** Pemilih file WebView (tombol + attach di chat, audit §7.4). */
     private var fileChooserCallback: ValueCallback<Array<Uri>>? = null
     private val fileChooserLauncher =
@@ -223,6 +328,12 @@ open class ChatActivity : ComponentActivity() {
             this,
             sessionChangeReceiver,
             IntentFilter(DashboardStore.ACTION_DASHBOARD_CHANGED),
+            ContextCompat.RECEIVER_NOT_EXPORTED,
+        )
+        ContextCompat.registerReceiver(
+            this,
+            proxyChangeReceiver,
+            IntentFilter(ProxySettingsStore.ACTION_PROXY_CHANGED),
             ContextCompat.RECEIVER_NOT_EXPORTED,
         )
 
@@ -366,6 +477,7 @@ open class ChatActivity : ComponentActivity() {
         try { unregisterReceiver(closeReceiver) } catch (e: Exception) { /* abaikan */ }
         try { unregisterReceiver(tokenCheckReceiver) } catch (e: Exception) { /* abaikan */ }
         try { unregisterReceiver(sessionChangeReceiver) } catch (e: Exception) { /* abaikan */ }
+        try { unregisterReceiver(proxyChangeReceiver) } catch (e: Exception) { /* abaikan */ }
         // v1.0.5: cabut tanda sesi terbuka — tab akun ini hilang dari
         // bar tab di activity lain. WebView dihancurkan di bawah
         // (bebas RAM); data sesi (cookie, direktori WebView) tetap ada.
@@ -400,10 +512,17 @@ open class ChatActivity : ComponentActivity() {
      * Dipanggil LANGSUNG dari factory WebView [ChatScreen] (hook
      * `onWebViewCreated`), sebelum `loadUrl` — jadi tidak ada race
      * timing seperti jembatan pencarian-view sebelumnya.
+     *
+     * Return true = ChatScreen boleh `loadUrl` muse.ai sekarang.
+     * Return false (v1.0.36 gerbang proxy) = muat ditahan:
+     * override proxy sedang dipasang (halaman dimuat dari callback
+     * [onProxyGateResolved]) atau proxy aktif tapi tidak bisa
+     * diterapkan (halaman error proxy ditampilkan di sini) — dalam
+     * kedua kasus muse.ai TIDAK dimuat lewat koneksi langsung.
      */
     @SuppressLint("SetJavaScriptEnabled")
-    fun configureChatWebView(webView: WebView) {
-        if (attachedWebView === webView) return
+    fun configureChatWebView(webView: WebView): Boolean {
+        if (attachedWebView === webView) return initialPageHandled
         attachedWebView = webView
         webView.settings.apply {
             javaScriptEnabled = true
@@ -425,6 +544,27 @@ open class ChatActivity : ComponentActivity() {
         // sia-sia di about:blank, lalu diulang lagi di onPageFinished
         // untuk dokumen muse.ai yang sebenarnya).
         registerBridges(webView)
+
+        // v1.0.36: gerbang proxy — baca setting segar dari disk
+        // (bisa berubah selagi proses ini hidup di background),
+        // lalu putuskan boleh muat sekarang atau ditahan.
+        ProxyRuntime.reload()
+        return when (ProxyRuntime.webViewGate()) {
+            ProxyRuntime.WebViewGate.ALLOWED_DIRECT,
+            ProxyRuntime.WebViewGate.ALLOWED_PROXY -> {
+                initialPageHandled = true
+                true
+            }
+            ProxyRuntime.WebViewGate.PENDING -> {
+                ProxyRuntime.applyWebViewOverride { gate -> onProxyGateResolved(gate) }
+                false
+            }
+            ProxyRuntime.WebViewGate.BLOCKED_UNSUPPORTED,
+            ProxyRuntime.WebViewGate.BLOCKED_INVALID -> {
+                showProxyBlockedPage(webView)
+                false
+            }
+        }
     }
 
     /**
@@ -583,6 +723,30 @@ open class ChatActivity : ComponentActivity() {
             error: WebResourceError,
         ) {
             super.onReceivedError(view, request, error)
+            // v1.0.36: proxy aktif + error jaringan di frame utama
+            // (proxy mati/menolak auth → tunnel gagal) — beri tahu
+            // user penyebabnya, jangan cuma halaman error generik
+            // WebView. Aplikasi TIDAK jatuh ke koneksi langsung.
+            if (request.isForMainFrame && ProxyRuntime.isProxyEnabled() &&
+                error.errorCode in setOf(
+                    ERROR_CONNECT,
+                    ERROR_TIMEOUT,
+                    ERROR_HOST_LOOKUP,
+                    ERROR_IO,
+                )
+            ) {
+                val now = System.currentTimeMillis()
+                if (now - lastProxyErrorToastAtMs > 10_000) {
+                    lastProxyErrorToastAtMs = now
+                    Toast.makeText(
+                        this@ChatActivity,
+                        "Proxy tidak terjangkau atau menolak koneksi — " +
+                            "periksa server proxy dan setting proxy, " +
+                            "atau matikan proxy di Setting.",
+                        Toast.LENGTH_LONG,
+                    ).show()
+                }
+            }
             // ERR_UNKNOWN_URL_SCHEME dipetakan WebView ke
             // ERROR_UNSUPPORTED_SCHEME (-10) — tidak ada konstanta
             // ERROR_UNKNOWN_URL_SCHEME di WebViewClient.

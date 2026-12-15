@@ -12,7 +12,7 @@ import android.webkit.CookieManager
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.net.HttpURLConnection
-import java.net.URL
+import com.masdien.musehub.core.proxy.ProxyRuntime
 
 /**
  * Simpan/muat avatar akun — sesuai audit §7.2.
@@ -100,7 +100,8 @@ object AvatarStore {
     private fun fetchBytes(url: String): ByteArray? {
         var connection: HttpURLConnection? = null
         return try {
-            connection = (URL(url).openConnection() as HttpURLConnection).apply {
+            // v1.0.36: lewat proxy bila aktif (cookie sesi akun — IP asli jangan bocor).
+            connection = ProxyRuntime.openConnection(url).apply {
                 connectTimeout = TIMEOUT_MS
                 readTimeout = TIMEOUT_MS
                 instanceFollowRedirects = true
