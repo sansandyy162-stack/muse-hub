@@ -5,7 +5,7 @@ import android.os.Handler
 import android.os.Looper
 import androidx.webkit.ProxyConfig
 import androidx.webkit.ProxyController
-import androidx.webkit.WebKitFeature
+import androidx.webkit.WebViewFeature
 import java.io.IOException
 import java.net.HttpURLConnection
 import java.net.InetSocketAddress
@@ -106,7 +106,7 @@ object ProxyRuntime {
 
     /** True bila provider WebView HP ini mendukung PROXY_OVERRIDE. */
     fun isProxyOverrideSupported(): Boolean = try {
-        WebKitFeature.isFeatureSupported(WebKitFeature.PROXY_OVERRIDE)
+        WebViewFeature.isFeatureSupported(WebViewFeature.PROXY_OVERRIDE)
     } catch (e: Exception) {
         false
     }
