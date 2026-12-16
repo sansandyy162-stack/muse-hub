@@ -15,6 +15,11 @@ import java.net.SocketAddress
 import java.net.URI
 import java.net.URL
 import java.util.concurrent.Executor
+import com.masdien.musehub.core.vpn.EffectiveRoute
+import com.masdien.musehub.core.vpn.VpnState
+import com.masdien.musehub.core.vpn.VpnStateStore
+import com.masdien.musehub.core.vpn.VpnStatus
+import com.masdien.musehub.core.vpn.resolveRoute
 
 /**
  * Runtime proxy per proses (v1.0.36).
@@ -63,6 +68,10 @@ object ProxyRuntime {
     @Volatile
     private var settings: ProxySettings = ProxySettings.DISABLED
 
+    /** Keadaan VPN Psiphon (v1.0.37), dibaca segar dari disk. */
+    @Volatile
+    private var vpnState: VpnState = VpnState.OFF
+
     private var forwarder: LocalProxyForwarder? = null
     private var forwarderFingerprint: String? = null
     private var forwarderError: String? = null
@@ -91,8 +100,10 @@ object ProxyRuntime {
     fun reload() {
         val context = appContext ?: return
         val fresh = ProxySettingsStore.load(context)
+        val freshVpn = VpnStateStore.loadState(context)
         synchronized(lock) {
             settings = fresh
+            vpnState = freshVpn
         }
         ensureForwarder()
         if (accountProcess) {
@@ -102,7 +113,37 @@ object ProxyRuntime {
 
     fun currentSettings(): ProxySettings = settings
 
-    fun isProxyEnabled(): Boolean = settings.enabled
+    /** True bila rute non-langsung aktif (proxy user ATAU VPN Psiphon). */
+    fun isProxyEnabled(): Boolean = routeEnabled()
+
+    fun currentVpnState(): VpnState = vpnState
+
+    /** Baca ulang keadaan VPN dari disk (service menulis dari proses utama). */
+    private fun refreshVpnState() {
+        val context = appContext ?: return
+        vpnState = VpnStateStore.loadState(context)
+    }
+
+    fun effectiveRoute(): EffectiveRoute =
+        resolveRoute(vpnState.desiredOn, settings.enabled)
+
+    private fun routeEnabled(): Boolean =
+        effectiveRoute() != EffectiveRoute.DIRECT
+
+    /** Sidik jari rute efektif untuk deteksi pasang ulang override. */
+    private fun routeFingerprint(): String = when (effectiveRoute()) {
+        EffectiveRoute.PSIPHON_VPN ->
+            "vpn|${vpnState.localHttpPort}|${vpnState.status}"
+        EffectiveRoute.USER_PROXY -> "proxy|" + settings.fingerprint()
+        EffectiveRoute.DIRECT -> "direct"
+    }
+
+    /** Port proxy lokal rute efektif; -1 bila belum siap/mati. */
+    private fun routeLocalPort(): Int = when (effectiveRoute()) {
+        EffectiveRoute.PSIPHON_VPN -> vpnState.localHttpPort
+        EffectiveRoute.USER_PROXY -> localForwarderPort()
+        EffectiveRoute.DIRECT -> -1
+    }
 
     /** True bila provider WebView HP ini mendukung PROXY_OVERRIDE. */
     fun isProxyOverrideSupported(): Boolean = try {
@@ -122,7 +163,7 @@ object ProxyRuntime {
     fun ensureForwarder() {
         synchronized(lock) {
             val current = settings
-            if (!current.isUsable) {
+            if (vpnState.desiredOn || !current.isUsable) {
                 stopForwarderLocked()
                 return
             }
@@ -171,9 +212,10 @@ object ProxyRuntime {
      * supaya kegagalan terlihat dan IP asli tidak bocor.
      */
     fun nativeProxy(): Proxy? {
-        if (!settings.enabled) return null
+        refreshVpnState()
+        if (!routeEnabled()) return null
         ensureForwarder()
-        val port = localForwarderPort()
+        val port = routeLocalPort()
         val targetPort = if (port > 0) port else DEAD_PORT
         return Proxy(Proxy.Type.HTTP, InetSocketAddress("127.0.0.1", targetPort))
     }
@@ -228,13 +270,18 @@ object ProxyRuntime {
      * ALLOWED_PROXY/BLOCKED_*.
      */
     fun webViewGate(): WebViewGate {
+        refreshVpnState()
         val current = settings
-        if (!current.enabled) return WebViewGate.ALLOWED_DIRECT
-        if (current.validationErrors().isNotEmpty()) return WebViewGate.BLOCKED_INVALID
+        if (!routeEnabled()) return WebViewGate.ALLOWED_DIRECT
+        if (effectiveRoute() == EffectiveRoute.USER_PROXY &&
+            current.validationErrors().isNotEmpty()
+        ) {
+            return WebViewGate.BLOCKED_INVALID
+        }
         ensureForwarder()
-        if (localForwarderPort() <= 0) return WebViewGate.BLOCKED_INVALID
+        if (routeLocalPort() <= 0) return WebViewGate.BLOCKED_INVALID
         if (!isProxyOverrideSupported()) return WebViewGate.BLOCKED_UNSUPPORTED
-        return if (overrideAppliedFingerprint == current.fingerprint()) {
+        return if (overrideAppliedFingerprint == routeFingerprint()) {
             WebViewGate.ALLOWED_PROXY
         } else {
             WebViewGate.PENDING
@@ -244,6 +291,22 @@ object ProxyRuntime {
     /** Penjelasan blokir untuk halaman error WebView (tanpa kredensial). */
     fun blockReason(): String {
         val current = settings
+        if (effectiveRoute() == EffectiveRoute.PSIPHON_VPN) {
+            return when {
+                vpnState.status == VpnStatus.ERROR ->
+                    "VPN Psiphon error: ${vpnState.error} " +
+                        "Tab diblokir supaya IP asli tidak bocor. " +
+                        "Putuskan VPN di Setting untuk koneksi langsung."
+                routeLocalPort() <= 0 ->
+                    "VPN Psiphon sedang menyambung. Tab ditahan supaya " +
+                        "IP asli tidak bocor; coba lagi setelah terhubung."
+                !isProxyOverrideSupported() ->
+                    "Provider WebView di HP ini tidak mendukung proxy " +
+                        "override, jadi tab akun diblokir selama VPN aktif " +
+                        "supaya IP asli tidak bocor."
+                else -> "VPN Psiphon aktif tapi belum siap. Coba buka ulang tab ini."
+            }
+        }
         return when {
             current.validationErrors().isNotEmpty() ->
                 "Setting proxy tidak valid: " +
@@ -273,7 +336,7 @@ object ProxyRuntime {
         val mainExecutor = Executor { runnable ->
             Handler(Looper.getMainLooper()).post(runnable)
         }
-        if (!current.enabled) {
+        if (!routeEnabled()) {
             synchronized(lock) {
                 overrideAppliedFingerprint = null
                 overrideApplying = false
@@ -307,8 +370,8 @@ object ProxyRuntime {
             overrideApplying = true
             pendingOverrideCallbacks += onDone
         }
-        val port = localForwarderPort()
-        val fingerprint = current.fingerprint()
+        val port = routeLocalPort()
+        val fingerprint = routeFingerprint()
         val config = ProxyConfig.Builder()
             .addProxyRule("http://127.0.0.1:$port")
             .addBypassRule("localhost")
@@ -321,7 +384,7 @@ object ProxyRuntime {
                     overrideApplying = false
                     // Hanya tandai terpasang bila setting tidak
                     // berubah selagi pemasangan berjalan.
-                    if (settings.fingerprint() == fingerprint) {
+                    if (routeFingerprint() == fingerprint) {
                         overrideAppliedFingerprint = fingerprint
                     }
                     callbacks = pendingOverrideCallbacks.toList()

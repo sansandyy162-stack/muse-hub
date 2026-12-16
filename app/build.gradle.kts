@@ -28,8 +28,15 @@ android {
         // bisa memisahkan data dir WebView per akun, jadi tidak didukung.
         minSdk = 28
         targetSdk = 34
-        versionCode = 36
-        versionName = "1.0.36"
+        versionCode = 37
+        versionName = "1.0.37"
+        // v1.0.37: Psiphon membawa libgojni.so per ABI (~31 MB/ABI).
+        // Batasi ke ABI HP modern + emulator x86_64 supaya APK tidak
+        // membengkak empat kali lipat; armeabi-v7a dipertahankan
+        // untuk HP 32-bit.
+        ndk {
+            abiFilters += listOf("arm64-v8a", "armeabi-v7a", "x86_64")
+        }
     }
 
     signingConfigs {
@@ -116,6 +123,11 @@ dependencies {
     // proses (fitur proxy ganti lokasi IP). Pin 1.12.1 — versi
     // terakhir yang nyaman dengan compileSdk 34.
     implementation("androidx.webkit:webkit:1.12.1")
+
+    // v1.0.37: tunnel Psiphon resmi (GPL-3.0, lihat NOTICE.md).
+    // AAR siap pakai dari repo Maven Psiphon-Labs; pola proxy HTTP
+    // lokal resmi (sample TunneledWebView), bukan VpnService.
+    implementation("ca.psiphon:psiphontunnel:2.0.44")
 
     debugImplementation("androidx.compose.ui:ui-tooling")
     debugImplementation("androidx.compose.ui:ui-test-manifest")

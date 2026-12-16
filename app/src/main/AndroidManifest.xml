@@ -115,6 +115,16 @@
             android:foregroundServiceType="dataSync"
             android:exported="false" />
 
+        <!-- v1.0.37: VPN Psiphon (tunnel di dalam aplikasi, proses
+             utama). Foreground service dataSync + notifikasi persisten
+             dengan tombol Putuskan. Bukan VpnService sistem: library
+             Psiphon resmi memakai proxy HTTP lokal; hanya lalu lintas
+             Muse Hub yang diarahkan ke tunnel. -->
+        <service
+            android:name=".core.vpn.PsiphonVpnService"
+            android:foregroundServiceType="dataSync"
+            android:exported="false" />
+
         <!-- FileProvider untuk membuka/membagikan file download.
              CATATAN: file res/xml/file_paths.xml dibuat pekerja lain;
              referensi @xml/file_paths di bawah ditulis apa adanya. -->

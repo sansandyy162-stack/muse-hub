@@ -249,6 +249,11 @@ fun SettingsScreen(
                 }
             }
 
+            // ---- VPN Psiphon (v1.0.37) ----------------------------------
+            item {
+                VpnSettingsSection()
+            }
+
             // ---- Proxy (ganti lokasi IP, v1.0.36) -------------------------
             item {
                 ProxySettingsSection()

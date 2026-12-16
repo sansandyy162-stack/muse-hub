@@ -170,7 +170,9 @@ open class ChatActivity : ComponentActivity() {
      */
     private val proxyChangeReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
-            if (intent?.action != ProxySettingsStore.ACTION_PROXY_CHANGED) return
+            if (intent?.action != ProxySettingsStore.ACTION_PROXY_CHANGED &&
+                intent?.action != com.masdien.musehub.core.vpn.VpnStateStore.ACTION_VPN_CHANGED
+            ) return
             ProxyRuntime.reload()
             when (ProxyRuntime.webViewGate()) {
                 ProxyRuntime.WebViewGate.ALLOWED_DIRECT,
@@ -333,7 +335,9 @@ open class ChatActivity : ComponentActivity() {
         ContextCompat.registerReceiver(
             this,
             proxyChangeReceiver,
-            IntentFilter(ProxySettingsStore.ACTION_PROXY_CHANGED),
+            IntentFilter(ProxySettingsStore.ACTION_PROXY_CHANGED).apply {
+                addAction(com.masdien.musehub.core.vpn.VpnStateStore.ACTION_VPN_CHANGED)
+            },
             ContextCompat.RECEIVER_NOT_EXPORTED,
         )
 

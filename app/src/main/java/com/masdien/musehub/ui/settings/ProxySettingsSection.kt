@@ -174,6 +174,15 @@ fun ProxySettingsSection() {
             Button(
                 onClick = {
                     val settings = formSettings()
+                    if (settings.enabled &&
+                        com.masdien.musehub.core.vpn.VpnStateStore
+                            .loadState(context).desiredOn
+                    ) {
+                        statusText = "VPN Psiphon sedang menyala — proxy manual " +
+                            "dan VPN saling eksklusif. Putuskan VPN dulu di " +
+                            "seksi VPN (Psiphon) bila mau memakai proxy ini."
+                        return@Button
+                    }
                     val errors = settings.validationErrors()
                     if (errors.isNotEmpty()) {
                         statusText = errors.joinToString(" ")
