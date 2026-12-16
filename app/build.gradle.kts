@@ -35,7 +35,7 @@ android {
         // membengkak empat kali lipat; armeabi-v7a dipertahankan
         // untuk HP 32-bit.
         ndk {
-            abiFilters += listOf("arm64-v8a", "armeabi-v7a", "x86_64")
+            abiFilters += listOf("arm64-v8a", "armeabi-v7a")
         }
     }
 
@@ -90,6 +90,12 @@ android {
     }
 
     packaging {
+        // v1.0.37: kompres libgojni.so Psiphon di dalam APK (legacy
+        // packaging) — tanpa ini .so disimpan mentah ~31 MB per ABI
+        // dan APK membengkak ke ~146 MB.
+        jniLibs {
+            useLegacyPackaging = true
+        }
         resources {
             excludes += "/META-INF/{AL2.0,LGPL2.1}"
         }
